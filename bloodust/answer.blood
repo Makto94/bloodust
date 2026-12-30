@@ -32,10 +32,12 @@ pub struct Answers {
     refused: Option<Failure>,
     /// PostgreSQL refused a statement because its table changed: only a new connection prepares it again.
     outdated: bool,
+    /// True when a non-Sync-terminated (`expect_sync == false`) read hit `'E'` and already consumed `'Z'`.
+    aborted_batch: bool,
 }
 
 fn Answers.new() -> Answers {
-    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(131_072), next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
+    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(131_072), next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false, aborted_batch: false }
 }
 
 /// How many questions were answered: as many as were asked.
@@ -146,18 +148,30 @@ enum Reading { NotYet, Whole, Broken }
 /// Reads on from where it stopped until `ReadyForQuery`. `asked` are the statements the oldest request asked.
 @overflow(wrap)
 fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
-    a.read_on_core(false, 0, asked)
+    a.read_on_core(false, 0, asked, true)
+}
+
+/// Reads on with explicit `expect_sync` mode: when `false`, stops at the last command's `'C'`/`'I'` unless `'E'` arrives.
+@overflow(wrap)
+fn Answers.read_on_mode(mut a: Answers, asked: [u32], expect_sync: bool) -> Reading {
+    a.read_on_core(false, 0, asked, expect_sync)
 }
 
 /// Fast path for a single-question request (no slice indirection).
 @overflow(wrap)
 fn Answers.read_on_one(mut a: Answers, stmt: u32) -> Reading {
-    a.read_on_core(true, stmt, [])
+    a.read_on_core(true, stmt, [], true)
+}
+
+/// Fast path for a single-question request with explicit `expect_sync` mode.
+@overflow(wrap)
+fn Answers.read_on_one_mode(mut a: Answers, stmt: u32, expect_sync: bool) -> Reading {
+    a.read_on_core(true, stmt, [], expect_sync)
 }
 
 @inline
 @overflow(wrap)
-priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32]) -> Reading {
+priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32], expect_sync: bool) -> Reading {
     let expected = if single { 1 } else { asked.len() }
     let data = a.data.view_of()
     let have = data.len()
@@ -196,12 +210,17 @@ priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32
                 let last = a.parts.len() - 1
                 a.parts[last].tag_at = start + 5
                 a.parts[last].tag_len = size - 4
+                if !expect_sync && a.refused is .None && a.parts.len() == expected {
+                    a.next = end
+                    return .Whole
+                }
             }
             'E' => {
                 let body = data[start + 5..end]
                 // The name of the routine is never translated, the message is.
                 if field(body, 'R') == "RevalidateCachedQuery" { a.outdated = true }
                 if a.refused is .None { a.refused = .Some(.Refused { code: field(body, 'C'), message: field(body, 'M') }) }
+                if !expect_sync { a.aborted_batch = true }
             }
             'Z' => {
                 a.next = end
@@ -209,7 +228,13 @@ priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32
                 if size != 5 || data[start + 5] != 'I' { return .Broken }
                 return if a.refused is .None && a.parts.len() != expected { .Broken } else { .Whole }
             }
-            'I' | 'N' | 'S' | 'A' | 'n' | '3' => {}
+            'I' => {
+                if !expect_sync && a.refused is .None && a.parts.len() == expected {
+                    a.next = end
+                    return .Whole
+                }
+            }
+            'N' | 'S' | 'A' | 'n' | '3' => {}
             _ => {
                 a.next = start
                 return .Broken
@@ -225,6 +250,7 @@ fn Answers.forget(mut a: Answers) {
     a.parts.clear()
     a.refused = .None
     a.outdated = false
+    a.aborted_batch = false
     if a.next == a.data.len() {
         a.data.clear()
         a.next = 0

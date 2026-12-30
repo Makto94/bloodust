@@ -219,6 +219,34 @@ test "templates encode zero-param and one-int4 statements with compact binary re
     assert b1[0] == 'B' && u16_at(b1, 13) == 2 && u16_at(b1, 15) == 1 && u16_at(b1, 17) == 0 && b1[19] == 'E'
 }
 
+test "batched read_on_mode stops at CommandComplete without Sync and consumes Sync on Error" {
+    let a = fresh()
+    // Three pipelined single-statement replies sharing one ReadyForQuery('Z').
+    for id in [1u32, 2, 3] {
+        frame(mut a.data, '2', b"")
+        row(mut a.data, id, "ok")
+        frame(mut a.data, 'C', b"SELECT 1\0")
+    }
+    frame(mut a.data, 'Z', b"I")
+    assert a.read_on_one_mode(0, false) == .Whole && !a.aborted_batch && a.int(0, 0, 0) == .Some(1)
+    a.forget()
+    assert a.read_on_one_mode(0, false) == .Whole && !a.aborted_batch && a.int(0, 0, 0) == .Some(2)
+    a.forget()
+    assert a.read_on_one_mode(0, true) == .Whole && !a.aborted_batch && a.int(0, 0, 0) == .Some(3)
+    a.forget()
+    assert a.next == 0 && a.data.len() == 0
+
+    // Error mid-batch must consume through 'Z' and flag aborted_batch = true.
+    let e = fresh()
+    frame(mut e.data, 'E', b"SERROR\0C22P02\0Mbad input\0\0")
+    assert e.read_on_one_mode(0, false) == .NotYet
+    frame(mut e.data, 'Z', b"I")
+    assert e.read_on_one_mode(0, false) == .Whole && e.aborted_batch
+    assert e.refused == .Some(.Refused { code: "22P02", message: "bad input" })
+    e.forget()
+    assert !e.aborted_batch && e.data.len() == 0
+}
+
 test "int4_pair fast path decodes positive and negative binary int4 pairs" {
     let a = Answers.new()
     a.known = [Statement { params: [OID_INT4], columns: [.Int, .Int] }]

@@ -77,7 +77,8 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
     let settled: u64 = 0
     while s.links[at].entries.len() > 0 {
         let gone = s.links[at].lost > 0
-        if !gone {
+        let skipped = !gone && s.links[at].batch_skip
+        if !gone && !skipped {
             match s.links[at].read_oldest() {
                 .NotYet => break,
                 .Broken => {
@@ -89,20 +90,26 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
             }
         }
         let .Some(entry) = s.links[at].entries.pop_front() else { break }
-        let Entry { conn, call, .. } = move entry
+        let Entry { conn, call, ends_sync, .. } = move entry
         s.waiting -= 1
         settled += 1
         if gone {
             s.links[at].lost -= 1
             let failure: Failure = if s.links[at].timed_out { .TimedOut } else { .Lost }
             s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+        } else if skipped {
+            if ends_sync { s.links[at].batch_skip = false }
+            s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, .Lost)) })
         } else if s.links[at].answers.refused is .Some(failure) {
             s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
             let outdated = s.links[at].answers.outdated
+            let aborted = s.links[at].answers.aborted_batch
             s.links[at].answers.forget()
             if outdated {
                 s.links[at].trouble = "a table changed: its statements are prepared again"
                 s.links[at].hang_up(now)
+            } else if !ends_sync && aborted {
+                s.links[at].batch_skip = true
             }
         } else {
             let next = App.answer(call, s.links[at].answers, mut s.questions)

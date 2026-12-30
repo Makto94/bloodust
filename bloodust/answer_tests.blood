@@ -152,3 +152,90 @@ test "a table that changed is recognised in any language, other refusals are not
     frame(mut a.data, 'Z', b"I")
     assert a.read_on([0]) == .Whole && !a.outdated
 }
+
+test "int4 pair arrays encode in native binary PG wire format" {
+    let q = Questions.new([Statement { params: [OID_INT4_ARRAY, OID_INT4_ARRAY], columns: [] }])
+    let a: [i32] = [1, -2]
+    let b: [i32] = [42, 999]
+    q.ask_int4_pair_arrays(0, a, b)
+    assert !q.misasked()
+    let bytes = q.bytes.view_of()
+    // 'B', len(96 = 4+1+3+4+2+40+40+2), total Bind bytes = 97, 'E' at 97.
+    assert bytes[0] == 'B' && u32_at(bytes, 1) == 96
+    assert bytes[5] == 0 && bytes[6] == 's' && bytes[7] == '0' && bytes[8] == 0
+    // 1 format code = binary (1), 2 params
+    assert u16_at(bytes, 9) == 1 && u16_at(bytes, 11) == 1 && u16_at(bytes, 13) == 2
+    // First array header: len=36, ndim=1, has_null=0, oid=23, dim=2, lbound=1
+    assert u32_at(bytes, 15) == 36 && u32_at(bytes, 19) == 1 && u32_at(bytes, 23) == 0
+    assert u32_at(bytes, 27) == OID_INT4.to_u64() && u32_at(bytes, 31) == 2 && u32_at(bytes, 35) == 1
+    // First array elements: 1, -2
+    assert u32_at(bytes, 39) == 4 && u32_at(bytes, 43) == 1
+    assert u32_at(bytes, 47) == 4 && u32_at(bytes, 51) == 0xffff_fffe
+    // Second array header & elements: 42, 999
+    assert u32_at(bytes, 55) == 36 && u32_at(bytes, 79) == 4 && u32_at(bytes, 83) == 42
+    assert u32_at(bytes, 87) == 4 && u32_at(bytes, 91) == 999
+    // 0 result cols + Execute
+    assert u16_at(bytes, 95) == 0 && bytes[97] == 'E'
+    // Wrong param OIDs are refused cleanly.
+    let bad = Questions.new(known())
+    bad.ask_int4_pair_arrays(0, a, b)
+    assert bad.misasked() && bad.bytes.len() == 0
+}
+
+test "per-shard RNG produces distinct values and survives reset" {
+    let q = Questions.new([])
+    assert !q.is_seeded()
+    q.seed_rng(12345)
+    assert q.is_seeded()
+    let v1 = q.next_u64()
+    q.reset()
+    assert q.is_seeded()
+    let v2 = q.next_u64()
+    let v3 = q.next_u64()
+    assert v1 != v2 && v2 != v3 && v1 != v3
+}
+
+test "templates encode zero-param and one-int4 statements with compact binary result format" {
+    let stmts: Vec<Statement> = [
+        Statement { params: [OID_INT4], columns: [.Int, .Int] },
+        Statement { params: [], columns: [.Int, .Text] },
+    ]
+    let q = Questions.new(stmts)
+    // OneInt4 with all-binary columns uses compact [0, 1, 0, 1] result format (4 bytes).
+    q.ask(0, [.Int(42)])
+    let b0 = q.bytes.view_of()
+    // 'B', len(26), 0, "s0\0", 1, 1, 1, 4, 42, 1, 1, 'E'...
+    assert b0[0] == 'B' && u32_at(b0, 1) == 26
+    assert u32_at(b0, 19) == 42
+    assert u16_at(b0, 23) == 1 && u16_at(b0, 25) == 1 && b0[27] == 'E'
+    // Negative int4 patches two's complement properly.
+    q.reset()
+    q.ask(0, [.Int(-7)])
+    assert u32_at(q.bytes.view_of(), 19) == 0xffff_fff9
+    // ZeroParam with mixed columns emits explicit result format codes.
+    q.reset()
+    q.ask(1, [])
+    let b1 = q.bytes.view_of()
+    assert b1[0] == 'B' && u16_at(b1, 13) == 2 && u16_at(b1, 15) == 1 && u16_at(b1, 17) == 0 && b1[19] == 'E'
+}
+
+test "int4_pair fast path decodes positive and negative binary int4 pairs" {
+    let a = Answers.new()
+    a.known = [Statement { params: [OID_INT4], columns: [.Int, .Int] }]
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, '2', b"")
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(2)
+    body.push_u32_be(4)
+    body.push_u32_be(7)
+    body.push_u32_be(4)
+    body.push_u32_be(0xffff_fffb) // -5
+    frame(mut wire, 'D', body.view_of())
+    frame(mut wire, 'C', b"SELECT 1\0")
+    frame(mut wire, 'Z', b"I")
+    a.data.push_bytes(wire.view_of())
+    assert a.read_on_one(0) == .Whole
+    assert a.int4_pair(0, 0) == .Some((7, -5))
+    assert a.changed(0) == 1
+    assert a.int4_pair(0, 1) == .None
+}

@@ -14,12 +14,17 @@ pub struct Call {
     /// What [[Questions.remember]] kept: 0 and empty on the first answer.
     pub step: u32,
     pub carry: str,
+    /// Compact integer carry from [[Questions.remember_ints]].
+    pub carry_ints: Vec<i32> = Vec.new(),
 }
 
 struct Entry {
     conn: http.ConnId,
     call: Call,
-    asked: Vec<u32>,
+    /// Inline statement index when `asked_count == 1` (zero heap allocation on `/db`, `/fortunes`).
+    asked_one: u32,
+    asked_count: u32,
+    asked_extra: Vec<u32>,
     due: u64,
     /// The edition of [[Questions.known]] its questions were written in.
     edition: u64,
@@ -42,6 +47,8 @@ struct Target {
 struct Link {
     /// How long a request may wait on this link.
     timeout_ms: u64,
+    /// Maximum allowed buffered answer size on this link.
+    max_answer: u64,
     fd: i32,
     phase: Phase,
     retry_at: u64,
@@ -66,7 +73,7 @@ struct Link {
 
 fn Link.new(timeout_ms: u64) -> Link {
     Link {
-        timeout_ms, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
+        timeout_ms, max_answer: 67_108_864, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
         lost: 0, timed_out: false, trouble: "", told: "",
     }
@@ -80,12 +87,20 @@ fn Link.lose_all(mut l: Link) {
     l.ask_at = 0
 }
 
-/// Whether PostgreSQL sent a reply nobody asked for. Notices and settings may come at any time.
+/// Whether PostgreSQL sent a reply nobody asked for. Notices, settings and notifications may come at any time.
 fn Link.has_stray_reply(l: Link) -> bool {
+    if l.phase != .Ready || l.entries.len() > 0 { return false }
     let data = l.answers.data.view_of()
-    if l.phase != .Ready || l.entries.len() > 0 || data.len() <= l.answers.next { return false }
-    let tag = data[l.answers.next]
-    tag != 'N' && tag != 'S' && tag != 'A'
+    loop (at: u64 = l.answers.next) {
+        if data.len() <= at { return false }
+        let tag = data[at]
+        if tag != 'N' && tag != 'S' && tag != 'A' { return true }
+        if data.len() < at + 5 { return false }
+        let size = u32_at(data, at + 1)
+        if size < 4 || size > pg.MAX_MESSAGE_LEN { return true }
+        if data.len() < at + 1 + size { return false }
+        continue(at + 1 + size)
+    }
 }
 
 /// The connection is gone: every entry is lost, in order.
@@ -148,6 +163,7 @@ fn dial_for(path: str, dialer: Dialer) needs { std.sys.Unix, std.sys.Net } {
 /// Goes on with the socket the dialer made.
 fn Link.adopt(mut l: Link, target: Target, dialed: Dialed, now: u64) needs { std.sys.Net } {
     l.fd = dialed.fd
+    l.max_answer = target.max_answer
     l.give_up_at = now + target.connect_ms * 1_000_000
     try {
         if dialed.fd < 0 { fail Trouble { text: dialed.trouble.clone() } }
@@ -171,6 +187,7 @@ fn Link.keep(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble 
 
 /// Starts a connection. The answer comes on a later turn.
 fn Link.dial(mut l: Link, target: Target, now: u64) needs { std.sys.Net, std.sys.Unix } {
+    l.max_answer = target.max_answer
     l.give_up_at = now + target.connect_ms * 1_000_000
     l.open(target) catch {
         e => {
@@ -310,11 +327,12 @@ fn Link.exchange(mut l: Link, fd: std.os.Fd, target: Target, mut questions: Ques
 /// Hangs up a resting connection that PostgreSQL closed meanwhile, so the next request finds out before it is sent.
 fn Link.look_alive(mut l: Link, now: u64) needs { std.sys.Net } {
     if l.phase != .Ready || l.entries.len() > 0 { return }
+    l.answers.compact()
     let fd: std.os.Fd = std.os.from_raw(l.fd)
     let closed = try { std.sys.Net.recv_upto(fd, mut l.answers.data, READ_MAX)? == 0 } catch { e => !would_block(e) }
     let _ = std.os.into_raw(move fd)
-    if closed || l.has_stray_reply() {
-        l.trouble = "PostgreSQL closed the connection"
+    if closed || l.answers.data.len() > l.max_answer || l.has_stray_reply() {
+        l.trouble = if l.answers.data.len() > l.max_answer { "an answer is larger than Options.max_answer" } else { "PostgreSQL closed the connection" }
         l.hang_up(now)
     }
 }
@@ -420,9 +438,15 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
     }
     l.ask.push_bytes(q.bytes.view_of())
     l.ask.push_str("S\0\0\0\x04")
+    let n = q.asked.len()
+    let (asked_one, asked_extra): (u32, Vec<u32>) = if n == 1 {
+        (q.asked[0], Vec.new())
+    } else {
+        (0, std.mem.take(mut q.asked))
+    }
     l.entries.push_back(Entry {
-        conn, due, edition: q.edition, asked: std.mem.take(mut q.asked),
-        call: Call { route, step: q.step, carry: std.mem.take(mut q.carry) },
+        conn, due, edition: q.edition, asked_one, asked_count: n.to_u32(), asked_extra,
+        call: Call { route, step: q.step, carry: std.mem.take(mut q.carry), carry_ints: std.mem.take(mut q.carry_ints) },
     })
     q.reset()
 }
@@ -431,5 +455,6 @@ fn Link.read_oldest(mut l: Link) -> Reading {
     let .Some(oldest) = l.entries.front() else { return .NotYet }
     if l.phase != .Ready { return .NotYet }
     if oldest.edition != l.edition { return .Broken }
-    l.answers.read_on(oldest.asked)
+    if oldest.asked_count == 1 { return l.answers.read_on_one(oldest.asked_one) }
+    l.answers.read_on(oldest.asked_extra)
 }

@@ -42,6 +42,7 @@ priv enum TmplKind { General, ZeroParam, OneInt4 }
 priv struct StmtTemplate {
     kind: TmplKind,
     header: Vec<u8>,
+    pair_arr_hdr: Vec<u8>,
     res_fmt: Vec<u8>,
     full: Vec<u8>,
     val_off: u64,
@@ -81,6 +82,18 @@ priv fn build_templates(known: [Statement]) -> Vec<StmtTemplate> {
         hdr.push_byte(0)
         let header = std.bytes.Bytes.into_vec(move hdr)
         let res_fmt = build_res_fmt(stmt.columns)
+        let pair_arr_hdr: Vec<u8> = if stmt.params.len() == 2
+            && stmt.params[0] == OID_INT4_ARRAY && stmt.params[1] == OID_INT4_ARRAY {
+            let ph = std.bytes.Bytes.with_capacity(header.len() + 6)
+            ph.push_bytes(header)
+            // 1 format code applies to all parameters: 1 (binary), followed by 2 parameters.
+            ph.push_u16_be(1)
+            ph.push_u16_be(1)
+            ph.push_u16_be(2)
+            std.bytes.Bytes.into_vec(move ph)
+        } else {
+            Vec.new()
+        }
         if stmt.params.len() == 0 {
             let b = std.bytes.Bytes.with_capacity(header.len() + res_fmt.len() + 14)
             b.push_bytes(header)
@@ -89,7 +102,7 @@ priv fn build_templates(known: [Statement]) -> Vec<StmtTemplate> {
             b.push_bytes(res_fmt)
             close_frame(mut b, 1)
             b.push_str("E\0\0\0\t\0\0\0\0\0")
-            out.push(StmtTemplate { kind: .ZeroParam, header, res_fmt, full: std.bytes.Bytes.into_vec(move b), val_off: 0 })
+            out.push(StmtTemplate { kind: .ZeroParam, header, pair_arr_hdr, res_fmt, full: std.bytes.Bytes.into_vec(move b), val_off: 0 })
         } else if stmt.params.len() == 1 && stmt.params[0] == OID_INT4 {
             let b = std.bytes.Bytes.with_capacity(header.len() + res_fmt.len() + 26)
             b.push_bytes(header)
@@ -102,9 +115,9 @@ priv fn build_templates(known: [Statement]) -> Vec<StmtTemplate> {
             b.push_bytes(res_fmt)
             close_frame(mut b, 1)
             b.push_str("E\0\0\0\t\0\0\0\0\0")
-            out.push(StmtTemplate { kind: .OneInt4, header, res_fmt, full: std.bytes.Bytes.into_vec(move b), val_off })
+            out.push(StmtTemplate { kind: .OneInt4, header, pair_arr_hdr, res_fmt, full: std.bytes.Bytes.into_vec(move b), val_off })
         } else {
-            out.push(StmtTemplate { kind: .General, header, res_fmt, full: Vec.new(), val_off: 0 })
+            out.push(StmtTemplate { kind: .General, header, pair_arr_hdr, res_fmt, full: Vec.new(), val_off: 0 })
         }
     }
     out
@@ -129,7 +142,7 @@ pub struct Questions {
 pub fn Questions.new(known: Vec<Statement>) -> Questions {
     let templates = build_templates(known)
     Questions {
-        known: known.clone(), templates, edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(),
+        known: known.clone(), templates, edition: 1, bytes: std.bytes.Bytes.with_capacity(2048), asked: Vec.with_capacity(64),
         step: 0, carry: "", carry_ints: Vec.new(), slow: false, rng: 0,
     }
 }
@@ -230,17 +243,21 @@ pub fn Questions.ask_int4_pair_arrays(mut q: Questions, index: u64, a: [i32], b:
         return
     }
     let start = q.bytes.len()
-    if index < q.templates.len() {
-        q.bytes.push_bytes(q.templates[index].header)
+    if index < q.templates.len() && q.templates[index].pair_arr_hdr.len() > 0 {
+        q.bytes.push_bytes(q.templates[index].pair_arr_hdr)
     } else {
-        q.bytes.push_str("B\0\0\0\0\0s")
-        q.bytes.push_u64(index)
-        q.bytes.push_byte(0)
+        if index < q.templates.len() {
+            q.bytes.push_bytes(q.templates[index].header)
+        } else {
+            q.bytes.push_str("B\0\0\0\0\0s")
+            q.bytes.push_u64(index)
+            q.bytes.push_byte(0)
+        }
+        // 1 format code applies to all parameters: 1 (binary).
+        q.bytes.push_u16_be(1)
+        q.bytes.push_u16_be(1)
+        q.bytes.push_u16_be(2)
     }
-    // 1 format code applies to all parameters: 1 (binary).
-    q.bytes.push_u16_be(1)
-    q.bytes.push_u16_be(1)
-    q.bytes.push_u16_be(2)
     push_int4_array(mut q.bytes, a)
     push_int4_array(mut q.bytes, b)
     if index < q.templates.len() {

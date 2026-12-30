@@ -305,6 +305,41 @@ test "a short parameter description is refused" {
     }
 }
 
+test "multi-query asked_buf slab preserves statement lists and compacts safely" {
+    let l = Link.new(1000)
+    l.phase = .Ready
+    l.edition = 1
+    let q = Questions.new([
+        Statement { params: [OID_INT4], columns: [.Int] },
+        Statement { params: [OID_INT4], columns: [.Int] },
+    ])
+    // Push 300 mixed multi-query (20 items) and single-query requests, popping older ones as we go.
+    for round in 0..300 {
+        if round % 3 == 0 {
+            q.ask(0, [.Int(round.to_i64())])
+        } else {
+            for k in 0..20 {
+                q.ask(k % 2, [.Int((round * 20 + k).to_i64())])
+            }
+        }
+        l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+        if l.entries.len() > 8 {
+            let .Some(front) = l.entries.front() else { assert false }
+            let want_parts: u64 = front.asked_count.to_u64()
+            for p in 0..want_parts {
+                frame(mut l.answers.data, '2', b"")
+                frame(mut l.answers.data, 'C', b"SELECT 1\0")
+            }
+            frame(mut l.answers.data, 'Z', b"I")
+            assert l.read_oldest() == .Whole
+            assert l.answers.parts() == want_parts
+            l.answers.forget()
+            let _ = l.entries.pop_front()
+        }
+    }
+    assert l.asked_buf.len() < 4096
+}
+
 test "past max_waiting a request is told at once" {
     let s = Shard.new(Options { links: 1 })
     let pace = Pace { quick: 1, max_waiting: 1, nap_step_ns: 1, nap_max_ns: 1 }

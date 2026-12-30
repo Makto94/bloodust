@@ -35,7 +35,7 @@ pub struct Answers {
 }
 
 fn Answers.new() -> Answers {
-    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(65_536), next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
+    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(131_072), next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
 }
 
 /// How many questions were answered: as many as were asked.
@@ -159,25 +159,40 @@ fn Answers.read_on_one(mut a: Answers, stmt: u32) -> Reading {
 @overflow(wrap)
 priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32]) -> Reading {
     let expected = if single { 1 } else { asked.len() }
+    let data = a.data.view_of()
+    let have = data.len()
+    let start = a.next
     loop {
-        let start = a.next
-        let have = a.data.len()
-        if have < start + 5 { return .NotYet }
-        let data = a.data.view_of()
+        if have < start + 5 {
+            a.next = start
+            return .NotYet
+        }
         let size = u32_at(data, start + 1)
-        if size < 4 || size > pg.MAX_MESSAGE_LEN { return .Broken }
+        if size < 4 || size > pg.MAX_MESSAGE_LEN {
+            a.next = start
+            return .Broken
+        }
         let end = start + 1 + size
-        if have < end { return .NotYet }
+        if have < end {
+            a.next = start
+            return .NotYet
+        }
         match data[start] {
             'D' => a.rows.push(Span { at: start + 5, size: size - 4 }),
             '2' => {
                 let idx = a.parts.len()
-                if idx >= expected { return .Broken }
+                if idx >= expected {
+                    a.next = start
+                    return .Broken
+                }
                 let stmt = if single { one } else { asked[idx] }
                 a.parts.push(Part { statement: stmt, first: a.rows.len(), tag_at: 0, tag_len: 0 })
             }
             'C' => {
-                if a.parts.len() == 0 { return .Broken }
+                if a.parts.len() == 0 {
+                    a.next = start
+                    return .Broken
+                }
                 let last = a.parts.len() - 1
                 a.parts[last].tag_at = start + 5
                 a.parts[last].tag_len = size - 4
@@ -195,9 +210,12 @@ priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32
                 return if a.refused is .None && a.parts.len() != expected { .Broken } else { .Whole }
             }
             'I' | 'N' | 'S' | 'A' | 'n' | '3' => {}
-            _ => return .Broken,
+            _ => {
+                a.next = start
+                return .Broken
+            }
         }
-        a.next = end
+        start = end
     }
 }
 
@@ -227,11 +245,11 @@ fn Answers.wipe(mut a: Answers) {
     a.next = 0
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn u16_at(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn u32_at(data: [u8], at: u64) -> u64 { (u16_at(data, at) << 16) | u16_at(data, at + 2) }
 

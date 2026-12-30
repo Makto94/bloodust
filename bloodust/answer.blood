@@ -19,7 +19,7 @@ pub enum Failure {
 @derive(Copy)
 struct Span { at: u64, size: u64 }
 @derive(Copy)
-struct Part { statement: u32, first: u64, changed: u64 }
+struct Part { statement: u32, first: u64, tag_at: u64, tag_len: u64 }
 
 /// The replies to one request, question by question.
 pub struct Answers {
@@ -42,16 +42,28 @@ fn Answers.new() -> Answers {
 pub fn Answers.parts(a: Answers) -> u64 { a.parts.len() }
 
 /// How many rows question `part` returned.
+@inline
+@overflow(wrap)
 pub fn Answers.count(a: Answers, part: u64) -> u64 {
     if part >= a.parts.len() { return 0 }
     let end = if part + 1 < a.parts.len() { a.parts[part + 1].first } else { a.rows.len() }
     end - a.parts[part].first
 }
 
-/// How many rows question `part` inserted, updated, deleted or selected.
-pub fn Answers.changed(a: Answers, part: u64) -> u64 { if part < a.parts.len() { a.parts[part].changed } else { 0 } }
+/// How many rows question `part` inserted, updated, deleted or selected (parsed lazily from the CommandTag).
+@inline
+@overflow(wrap)
+pub fn Answers.changed(a: Answers, part: u64) -> u64 {
+    if part >= a.parts.len() { return 0 }
+    let p = a.parts[part]
+    if p.tag_len == 0 { return 0 }
+    let data = a.data.view_of()
+    last_number(data[p.tag_at..p.tag_at + p.tag_len])
+}
 
 /// The raw bytes of one cell: `None` for NULL and for a cell that does not exist.
+@inline
+@overflow(wrap)
 pub fn Answers.cell(a: Answers, part: u64, row: u64, column: u64) -> Option<[u8]> from { a } {
     if row >= a.count(part) { return .None }
     let span = a.rows[a.parts[part].first + row]
@@ -69,12 +81,37 @@ pub fn Answers.cell(a: Answers, part: u64, row: u64, column: u64) -> Option<[u8]
     }
 }
 
+/// Fast path for a 2-column binary int4 row (e.g. `SELECT id, randomnumber`): single bounds check, direct BE reads.
+@inline
+@overflow(wrap)
+pub fn Answers.int4_pair(a: Answers, part: u64, row: u64) -> Option<(i64, i64)> {
+    if row >= a.count(part) { return .None }
+    let p = a.parts[part]
+    let span = a.rows[p.first + row]
+    let data = a.data.view_of()
+    if span.size == 18 && u16_at(data, span.at) == 2
+        && u32_at(data, span.at + 2) == 4 && u32_at(data, span.at + 10) == 4 {
+        let cols = a.known[p.statement.to_u64()].columns
+        if cols.len() >= 2 && cols[0] == .Int && cols[1] == .Int {
+            let c0 = u32_at(data, span.at + 6).to_i32().to_i64()
+            let c1 = u32_at(data, span.at + 14).to_i32().to_i64()
+            return .Some((c0, c1))
+        }
+    }
+    let .Some(c0) = a.int(part, row, 0) else { return .None }
+    let .Some(c1) = a.int(part, row, 1) else { return .None }
+    .Some((c0, c1))
+}
+
+@inline
 priv fn Answers.kind(a: Answers, part: u64, column: u64) -> Kind {
     let known = a.known[a.parts[part].statement.to_u64()].columns
     if column < known.len() { known[column] } else { .Text }
 }
 
 /// An integer column, or a text column that holds one.
+@inline
+@overflow(wrap)
 pub fn Answers.int(a: Answers, part: u64, row: u64, column: u64) -> Option<i64> {
     let .Some(cell) = a.cell(part, row, column) else { return .None }
     if a.kind(part, column) == .Int { return .Some(int_of(cell)) }
@@ -107,7 +144,21 @@ pub fn Answers.float(a: Answers, part: u64, row: u64, column: u64) -> Option<f64
 enum Reading { NotYet, Whole, Broken }
 
 /// Reads on from where it stopped until `ReadyForQuery`. `asked` are the statements the oldest request asked.
+@overflow(wrap)
 fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
+    a.read_on_core(false, 0, asked)
+}
+
+/// Fast path for a single-question request (no slice indirection).
+@overflow(wrap)
+fn Answers.read_on_one(mut a: Answers, stmt: u32) -> Reading {
+    a.read_on_core(true, stmt, [])
+}
+
+@inline
+@overflow(wrap)
+priv fn Answers.read_on_core(mut a: Answers, single: bool, one: u32, asked: [u32]) -> Reading {
+    let expected = if single { 1 } else { asked.len() }
     loop {
         let start = a.next
         let have = a.data.len()
@@ -120,13 +171,16 @@ fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
         match data[start] {
             'D' => a.rows.push(Span { at: start + 5, size: size - 4 }),
             '2' => {
-                if a.parts.len() >= asked.len() { return .Broken }
-                a.parts.push(Part { statement: asked[a.parts.len()], first: a.rows.len(), changed: 0 })
+                let idx = a.parts.len()
+                if idx >= expected { return .Broken }
+                let stmt = if single { one } else { asked[idx] }
+                a.parts.push(Part { statement: stmt, first: a.rows.len(), tag_at: 0, tag_len: 0 })
             }
             'C' => {
                 if a.parts.len() == 0 { return .Broken }
                 let last = a.parts.len() - 1
-                a.parts[last].changed = last_number(data[start + 5..end])
+                a.parts[last].tag_at = start + 5
+                a.parts[last].tag_len = size - 4
             }
             'E' => {
                 let body = data[start + 5..end]
@@ -138,7 +192,7 @@ fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
                 a.next = end
                 // A statement that opens a transaction would leave the next requests inside it.
                 if size != 5 || data[start + 5] != 'I' { return .Broken }
-                return if a.refused is .None && a.parts.len() != asked.len() { .Broken } else { .Whole }
+                return if a.refused is .None && a.parts.len() != expected { .Broken } else { .Whole }
             }
             'I' | 'N' | 'S' | 'A' | 'n' | '3' => {}
             _ => return .Broken,
@@ -173,16 +227,26 @@ fn Answers.wipe(mut a: Answers) {
     a.next = 0
 }
 
+@inline
+@overflow(wrap)
 fn u16_at(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
 
+@inline
+@overflow(wrap)
 fn u32_at(data: [u8], at: u64) -> u64 { (u16_at(data, at) << 16) | u16_at(data, at + 2) }
 
 /// A big-endian two's complement integer of 2, 4 or 8 bytes.
+@inline
+@overflow(wrap)
 priv fn int_of(cell: [u8]) -> i64 {
-    if cell.len() == 0 { return 0 }
-    let n: i64 = if cell[0] >= 128 { -1 } else { 0 }
-    for i in 0..cell.len() { n = (n << 8) | cell[i].to_i64() }
-    n
+    let n = cell.len()
+    if n == 4 { return u32_at(cell, 0).to_i32().to_i64() }
+    if n == 8 { return (u32_at(cell, 0).to_i64() << 32) | u32_at(cell, 4).to_i64() }
+    if n == 2 { return u16_at(cell, 0).to_i16().to_i64() }
+    if n == 0 { return 0 }
+    let v: i64 = if cell[0] >= 128 { -1 } else { 0 }
+    for i in 0..n { v = (v << 8) | cell[i].to_i64() }
+    v
 }
 
 /// The last number of a command tag: `INSERT 0 3` is 3, `CREATE TABLE` is 0.

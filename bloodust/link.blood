@@ -21,7 +21,10 @@ pub struct Call {
 struct Entry {
     conn: http.ConnId,
     call: Call,
-    asked: Vec<u32>,
+    /// Inline statement index when `asked_count == 1` (zero heap allocation on `/db`, `/fortunes`).
+    asked_one: u32,
+    asked_count: u32,
+    asked_extra: Vec<u32>,
     due: u64,
     /// The edition of [[Questions.known]] its questions were written in.
     edition: u64,
@@ -435,8 +438,14 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
     }
     l.ask.push_bytes(q.bytes.view_of())
     l.ask.push_str("S\0\0\0\x04")
+    let n = q.asked.len()
+    let (asked_one, asked_extra): (u32, Vec<u32>) = if n == 1 {
+        (q.asked[0], Vec.new())
+    } else {
+        (0, std.mem.take(mut q.asked))
+    }
     l.entries.push_back(Entry {
-        conn, due, edition: q.edition, asked: std.mem.take(mut q.asked),
+        conn, due, edition: q.edition, asked_one, asked_count: n.to_u32(), asked_extra,
         call: Call { route, step: q.step, carry: std.mem.take(mut q.carry), carry_ints: std.mem.take(mut q.carry_ints) },
     })
     q.reset()
@@ -446,5 +455,6 @@ fn Link.read_oldest(mut l: Link) -> Reading {
     let .Some(oldest) = l.entries.front() else { return .NotYet }
     if l.phase != .Ready { return .NotYet }
     if oldest.edition != l.edition { return .Broken }
-    l.answers.read_on(oldest.asked)
+    if oldest.asked_count == 1 { return l.answers.read_on_one(oldest.asked_one) }
+    l.answers.read_on(oldest.asked_extra)
 }

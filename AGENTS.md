@@ -39,6 +39,13 @@ question's place in `ask`. `rows.count(part)` is how many rows came back, `rows.
 **Between `ask` and `answer`:** `call.route` is the route. Keep anything else with `q.remember(step, text)`; it comes back as
 `call.step` and `call.carry`.
 
+**Sending a page:** `http.Response.text(200, PAGE.clone()).with_content_type("text/html; charset=utf-8")`, with
+`const PAGE: str = r#"..."#`. `Response.html` wants an `html.Html`, not a `str`. Escape what people typed, or fill the page
+with `textContent`.
+
+**Being reachable:** it listens on 127.0.0.1 only, so put a proxy with HTTPS in front. `Options { addr: 0, .. }` listens on every
+address. There is no login: whoever reaches the port can call every route.
+
 ## Rules that keep data right
 
 1. **Each round is its own transaction.** Questions asked together in `ask` succeed or fail together. What `answer` asks is a
@@ -48,8 +55,11 @@ question's place in `ask`. `rows.count(part)` is how many rows came back, `rows.
    409, and an impossible value or a missing reference into 400.
 3. **Compare and write in one statement** when a decision depends on a row:
    `UPDATE account SET cents = cents - $$2 WHERE id = $$1 AND cents >= $$2`, then look at `rows.changed(0)`.
-4. `Lost` and `TimedOut` mean a write **may** have happened. Do not repeat it blindly.
-5. An index out of bounds or an overflow in a handler ends the whole process. Use `get_cloned`, `??` and `parse_*`, and run it
+4. **Moving between two rows** is one `ask` with two questions: first `SELECT ... WHERE ... ORDER BY id FOR UPDATE` on both
+   rows, so that two moves in opposite directions cannot block each other, then `WITH t AS (UPDATE ... AND qty >= $$3
+   RETURNING ...) UPDATE ...`. It worked if `rows.changed(1) == 1`.
+5. `Lost` and `TimedOut` mean a write **may** have happened. Do not repeat it blindly.
+6. An index out of bounds or an overflow in a handler ends the whole process. Use `get_cloned`, `??` and `parse_*`, and run it
    under something that restarts it.
 
 ## Check your work

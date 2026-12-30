@@ -15,6 +15,7 @@ priv const UR_TAG_PG_RECV: u64 = 3
 priv const UR_TAG_PG_POLL: u64 = 4
 priv const UR_TAG_TIMEOUT: u64 = 5
 priv const UR_TAG_CANCEL: u64 = 6
+priv const UR_TAG_PG_SEND: u64 = 7
 priv const UR_GEN_MASK: u64 = 0x03ff_ffff
 priv const UR_SLOT_MASK: u64 = 0xffff_ffff
 
@@ -141,7 +142,7 @@ priv fn ur_cancel(mut ring: std.sys.Uring, mut pending_cancel: Vec<u64>, target_
         ring.push_cancel_recv(target_ud, cud)
     } else if t == UR_TAG_ACCEPT {
         ring.push_cancel_accept(target_ud, cud)
-    } else if t == UR_TAG_HTTP_SEND {
+    } else if t == UR_TAG_HTTP_SEND || t == UR_TAG_PG_SEND {
         ring.push_cancel_send(target_ud, cud)
     } else {
         ring.push_cancel_raw(target_ud, cud)
@@ -152,7 +153,7 @@ priv fn ur_cancel(mut ring: std.sys.Uring, mut pending_cancel: Vec<u64>, target_
         ring.push_cancel_recv(target_ud, cud)
     } else if t == UR_TAG_ACCEPT {
         ring.push_cancel_accept(target_ud, cud)
-    } else if t == UR_TAG_HTTP_SEND {
+    } else if t == UR_TAG_HTTP_SEND || t == UR_TAG_PG_SEND {
         ring.push_cancel_send(target_ud, cud)
     } else {
         ring.push_cancel_raw(target_ud, cud)
@@ -161,7 +162,7 @@ priv fn ur_cancel(mut ring: std.sys.Uring, mut pending_cancel: Vec<u64>, target_
 }
 
 @derive(Copy)
-struct RetiringFd { fd: i32, ud: u64 }
+struct RetiringFd { fd: i32, recv_ud: u64, send_ud: u64, recv_live: bool, send_live: bool }
 
 struct UrCtx {
     gen_next: u64,
@@ -176,6 +177,12 @@ struct UrCtx {
     pg_recv_ud: Vec<u64>,
     pg_use_poll: Vec<bool>,
     pg_need_write: Vec<bool>,
+    pg_send_inflight: Vec<bool>,
+    pg_send_ud: Vec<u64>,
+    pg_send_sent: Vec<u64>,
+    pg_send_buf: Vec<std.bytes.Bytes>,
+    pg_send_partial: Vec<std.bytes.Bytes>,
+    pg_send_partial_at: Vec<u64>,
     pg_retiring: Vec<RetiringFd>,
 }
 
@@ -184,12 +191,24 @@ priv fn UrCtx.new(nlinks: u64) -> UrCtx {
     let pg_recv_ud: Vec<u64> = Vec.with_capacity(nlinks)
     let pg_use_poll: Vec<bool> = Vec.with_capacity(nlinks)
     let pg_need_write: Vec<bool> = Vec.with_capacity(nlinks)
+    let pg_send_inflight: Vec<bool> = Vec.with_capacity(nlinks)
+    let pg_send_ud: Vec<u64> = Vec.with_capacity(nlinks)
+    let pg_send_sent: Vec<u64> = Vec.with_capacity(nlinks)
+    let pg_send_buf: Vec<std.bytes.Bytes> = Vec.with_capacity(nlinks)
+    let pg_send_partial: Vec<std.bytes.Bytes> = Vec.with_capacity(nlinks)
+    let pg_send_partial_at: Vec<u64> = Vec.with_capacity(nlinks)
     for _ in 0..nlinks {
         pg_recv_armed.push(false)
         pg_recv_ud.push(0)
         // Use push_recv_mshot on PG (0 recvfrom syscalls) and coalesce all chunks per CQE batch before settle_link!
         pg_use_poll.push(false)
         pg_need_write.push(false)
+        pg_send_inflight.push(false)
+        pg_send_ud.push(0)
+        pg_send_sent.push(0)
+        pg_send_buf.push(std.bytes.Bytes.with_capacity(32_768))
+        pg_send_partial.push(std.bytes.Bytes.new())
+        pg_send_partial_at.push(0)
     }
     UrCtx {
         gen_next: 1,
@@ -198,6 +217,7 @@ priv fn UrCtx.new(nlinks: u64) -> UrCtx {
         pending_rearm: Vec.with_capacity(64),
         pending_cancel: Vec.with_capacity(32),
         pg_recv_armed, pg_recv_ud, pg_use_poll, pg_need_write,
+        pg_send_inflight, pg_send_ud, pg_send_sent, pg_send_buf, pg_send_partial, pg_send_partial_at,
         pg_retiring: Vec.new(),
     }
 }
@@ -257,21 +277,28 @@ priv fn ur_arm_pg_recv(mut ring: std.sys.Uring, mut ctx: UrCtx, r: Reactor, at: 
 
 priv fn ur_hang_up_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, at: u64) needs { std.sys.Net } {
     let fd = r.shard.links[at].fd
-    if fd >= 0 && ctx.pg_recv_armed[at] {
-        let ud = ctx.pg_recv_ud[at]
+    let recv_live = ctx.pg_recv_armed[at]
+    let send_live = ctx.pg_send_inflight[at]
+    let recv_ud = ctx.pg_recv_ud[at]
+    let send_ud = ctx.pg_send_ud[at]
+    ctx.pg_recv_armed[at] = false
+    ctx.pg_recv_ud[at] = 0
+    ctx.pg_send_inflight[at] = false
+    ctx.pg_send_ud[at] = 0
+    ctx.pg_send_sent[at] = 0
+    ctx.pg_need_write[at] = false
+    ctx.pg_send_partial[at].clear()
+    ctx.pg_send_partial_at[at] = 0
+    ctx.pg_send_buf[at].clear()
+    if fd >= 0 && (recv_live || send_live) {
         ur_shutdown_rdwr(ring, fd)
-        ur_cancel(mut ring, mut ctx.pending_cancel, ud)
-        ctx.pg_retiring.push(RetiringFd { fd, ud })
-        ctx.pg_recv_armed[at] = false
-        ctx.pg_recv_ud[at] = 0
-        ctx.pg_need_write[at] = false
+        if recv_live { ur_cancel(mut ring, mut ctx.pending_cancel, recv_ud) }
+        if send_live { ur_cancel(mut ring, mut ctx.pending_cancel, send_ud) }
+        ctx.pg_retiring.push(RetiringFd { fd, recv_ud, send_ud, recv_live, send_live })
         r.shard.links[at].fd = -1
         r.shard.links[at].drop_all(r.now_ns)
         return
     }
-    ctx.pg_recv_armed[at] = false
-    ctx.pg_recv_ud[at] = 0
-    ctx.pg_need_write[at] = false
     r.shard.links[at].hang_up(r.now_ns)
 }
 
@@ -351,35 +378,78 @@ priv fn ur_flush_pg_writes(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: React
             ctx.pg_need_write[at] = false
             continue
         }
-        let is_ready = r.shard.links[at].phase == .Ready
-        let unsent = if is_ready {
-            r.shard.links[at].ask.len() - r.shard.links[at].ask_at
-        } else {
-            r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+        if r.shard.links[at].phase != .Ready {
+            let unsent = r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+            if unsent == 0 {
+                ctx.pg_need_write[at] = false
+                continue
+            }
+            let fd = std.os.from_raw(r.shard.links[at].fd)
+            let res = try { send_some(fd, mut r.shard.links[at].hello, mut r.shard.links[at].hello_at)? }
+            let _ = std.os.into_raw(move fd)
+            match res {
+                .Err(e) => {
+                    r.shard.links[at].trouble = e.text.clone()
+                    ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                }
+                .Ok(_) => {
+                    let rem = r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+                    ctx.pg_need_write[at] = rem > 0
+                }
+            }
+            continue
         }
-        if unsent == 0 {
+        // Async io_uring push_send for ready PG connections (0 sendto syscalls; auto-coalesces while in flight).
+        if ctx.pg_send_inflight[at] {
             ctx.pg_need_write[at] = false
             continue
         }
-        let fd = std.os.from_raw(r.shard.links[at].fd)
-        let res = if is_ready {
-            try { send_some(fd, mut r.shard.links[at].ask, mut r.shard.links[at].ask_at)? }
-        } else {
-            try { send_some(fd, mut r.shard.links[at].hello, mut r.shard.links[at].hello_at)? }
+        let has_partial = ctx.pg_send_partial[at].len() > ctx.pg_send_partial_at[at]
+        let has_ask = r.shard.links[at].ask.len() > r.shard.links[at].ask_at
+        if !has_partial && !has_ask {
+            ctx.pg_need_write[at] = false
+            continue
         }
-        let _ = std.os.into_raw(move fd)
-        match res {
-            .Err(e) => {
-                r.shard.links[at].trouble = e.text.clone()
-                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+        let from: u64 = 0
+        let send_owned = if has_partial {
+            from = ctx.pg_send_partial_at[at]
+            ctx.pg_send_partial_at[at] = 0
+            std.mem.replace<std.bytes.Bytes>(mut ctx.pg_send_partial[at], std.bytes.Bytes.new())
+        } else {
+            from = r.shard.links[at].ask_at
+            r.shard.links[at].ask_at = 0
+            let swap_buf = std.mem.replace<std.bytes.Bytes>(mut ctx.pg_send_buf[at], std.bytes.Bytes.new())
+            std.mem.replace<std.bytes.Bytes>(mut r.shard.links[at].ask, move swap_buf)
+        }
+        let g = ur_next_gen(mut ctx.gen_next)
+        let ud = ur_ud(UR_TAG_PG_SEND, g, at)
+        let f = std.os.from_raw(r.shard.links[at].fd)
+        let pushed = match std.sys.Net.native_fd(f) {
+            .Some(nat) => ring.push_send(nat, move send_owned, from, ud),
+            .None => std.sys.UringSendPush.Empty { buf: move send_owned },
+        }
+        let _ = std.os.into_raw(move f)
+        match move pushed {
+            .Queued => {
+                ctx.pg_send_inflight[at] = true
+                ctx.pg_send_ud[at] = ud
+                ctx.pg_send_sent[at] = from
+                ctx.pg_need_write[at] = false
             }
-            .Ok(_) => {
-                let rem = if is_ready {
-                    r.shard.links[at].ask.len() - r.shard.links[at].ask_at
+            .Empty { buf } => {
+                buf.clear()
+                if ctx.pg_send_buf[at].len() == 0 {
+                    ctx.pg_send_buf[at] = move buf
                 } else {
-                    r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+                    r.put_buf(move buf)
                 }
-                ctx.pg_need_write[at] = rem > 0
+                ctx.pg_need_write[at] = false
+            }
+            .Full { buf } => {
+                ctx.pg_send_partial[at] = move buf
+                ctx.pg_send_partial_at[at] = from
+                ctx.pg_need_write[at] = true
+                ur_flush_sq(mut ring)
             }
         }
     }
@@ -456,8 +526,27 @@ priv fn ur_housekeep_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor,
 
 priv fn ur_check_retiring_pg(mut ctx: UrCtx, ud: u64, more: bool) -> bool needs { std.sys.Net } {
     for i in 0..ctx.pg_retiring.len() {
-        if ctx.pg_retiring[i].ud == ud {
+        if ctx.pg_retiring[i].recv_live && ctx.pg_retiring[i].recv_ud == ud {
             if !more {
+                ctx.pg_retiring[i].recv_live = false
+                if !ctx.pg_retiring[i].send_live {
+                    ur_close_raw(ctx.pg_retiring[i].fd)
+                    let last = ctx.pg_retiring.len() - 1
+                    if i < last { ctx.pg_retiring[i] = ctx.pg_retiring[last] }
+                    let _ = ctx.pg_retiring.try_pop()
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn ur_check_retiring_pg_send(mut ctx: UrCtx, ud: u64) -> bool needs { std.sys.Net } {
+    for i in 0..ctx.pg_retiring.len() {
+        if ctx.pg_retiring[i].send_live && ctx.pg_retiring[i].send_ud == ud {
+            ctx.pg_retiring[i].send_live = false
+            if !ctx.pg_retiring[i].recv_live {
                 ur_close_raw(ctx.pg_retiring[i].fd)
                 let last = ctx.pg_retiring.len() - 1
                 if i < last { ctx.pg_retiring[i] = ctx.pg_retiring[last] }
@@ -536,6 +625,60 @@ priv fn ur_drain_all_cqes(
                     ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
                 }
             }
+            continue
+        }
+
+        if tag == UR_TAG_PG_SEND {
+            let tx_buf = if has_buf {
+                let b = if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
+                ring.recycle_buf((cqe.flags >> 16).to_u16())
+                b
+            } else {
+                if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
+            }
+            if ur_check_retiring_pg_send(mut ctx, cqe.user_data) {
+                r.put_buf(move tx_buf)
+                continue
+            }
+            let at = slot_u64
+            if at >= r.shard.links.len() || !ctx.pg_send_inflight[at] || ctx.pg_send_ud[at] != cqe.user_data {
+                r.put_buf(move tx_buf)
+                continue
+            }
+            ctx.pg_send_inflight[at] = false
+            ctx.pg_send_ud[at] = 0
+            if r.shard.links[at].fd < 0 || r.shard.links[at].phase != .Ready {
+                tx_buf.clear()
+                ctx.pg_send_buf[at] = move tx_buf
+                ctx.pg_send_sent[at] = 0
+                continue
+            }
+            if cqe.res == UR_ERR_EAGAIN || cqe.res == UR_ERR_EINTR {
+                ctx.pg_send_partial[at] = move tx_buf
+                ctx.pg_send_partial_at[at] = ctx.pg_send_sent[at]
+                ctx.pg_send_sent[at] = 0
+                ctx.pg_need_write[at] = true
+                continue
+            }
+            if cqe.res <= 0 {
+                tx_buf.clear()
+                ctx.pg_send_buf[at] = move tx_buf
+                ctx.pg_send_sent[at] = 0
+                r.shard.links[at].trouble = "PostgreSQL send error"
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                continue
+            }
+            let sent = ctx.pg_send_sent[at] + cqe.res.to_u64()
+            if sent < tx_buf.len() {
+                ctx.pg_send_partial[at] = move tx_buf
+                ctx.pg_send_partial_at[at] = sent
+                ctx.pg_send_sent[at] = 0
+                ctx.pg_need_write[at] = true
+                continue
+            }
+            tx_buf.clear()
+            ctx.pg_send_buf[at] = move tx_buf
+            ctx.pg_send_sent[at] = 0
             continue
         }
 

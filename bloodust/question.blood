@@ -5,6 +5,7 @@ pub const OID_BYTEA: u32 = 17
 pub const OID_INT8: u32 = 20
 pub const OID_INT2: u32 = 21
 pub const OID_INT4: u32 = 23
+pub const OID_INT4_ARRAY: u32 = 1007
 
 /// One parameter. Integers travel in binary when the statement expects an integer, everything else as text,
 /// so PostgreSQL parses dates, numerics and enums by its own rules.
@@ -45,20 +46,49 @@ pub struct Questions {
     asked: Vec<u32>,
     step: u32,
     carry: str,
+    carry_ints: Vec<i32>,
     slow: bool,
+    rng: u64,
 }
 
 pub fn Questions.new(known: Vec<Statement>) -> Questions {
-    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false }
+    Questions {
+        known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(),
+        step: 0, carry: "", carry_ints: Vec.new(), slow: false, rng: 0,
+    }
 }
 
 /// How many questions have been asked since the last request.
 pub fn Questions.count(q: Questions) -> u64 { q.asked.len() }
 
+/// Whether this shard's PRNG has been seeded yet.
+pub fn Questions.is_seeded(q: Questions) -> bool { q.rng != 0 }
+
+/// Seeds this shard's per-reactor PRNG state with a non-zero value.
+pub fn Questions.seed_rng(mut q: Questions, seed: u64) {
+    q.rng = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed }
+}
+
+/// Fast per-reactor SplitMix64 PRNG (zero atomic instructions, zero cross-core contention).
+@overflow(wrap)
+pub fn Questions.next_u64(mut q: Questions) -> u64 {
+    let z = q.rng + 0x9e37_79b9_7f4a_7c15
+    q.rng = if z == 0 { 1 } else { z }
+    let x = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let y = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb
+    y ^ (y >> 31)
+}
+
 /// Keeps `step` and `carry` until the answer comes: [[Call]] gives them back.
 pub fn Questions.remember(mut q: Questions, step: u32, move carry: str) {
     q.step = step
     q.carry = move carry
+}
+
+/// Keeps `step` and compact integer carry values until the answer comes: [[Call.carry_ints]] gives them back.
+pub fn Questions.remember_ints(mut q: Questions, step: u32, move carry_ints: Vec<i32>) {
+    q.step = step
+    q.carry_ints = move carry_ints
 }
 
 /// Sends this request to the slow links, if there are any: a query that may take long must not stand in front of the
@@ -88,6 +118,45 @@ pub fn Questions.ask(mut q: Questions, index: u64, values: [Value]) {
     q.asked.push(index.to_u32())
 }
 
+/// Asks a statement expecting two `int4[]` (`_int4`, OID 1007) parameters encoded natively in PostgreSQL binary array format.
+pub fn Questions.ask_int4_pair_arrays(mut q: Questions, index: u64, a: [i32], b: [i32]) {
+    if index >= q.known.len() || q.known[index].params.len() != 2
+        || q.known[index].params[0] != OID_INT4_ARRAY || q.known[index].params[1] != OID_INT4_ARRAY {
+        q.asked.push(MISASKED)
+        return
+    }
+    let start = q.bytes.len()
+    q.bytes.push_str("B\0\0\0\0\0s")
+    q.bytes.push_u64(index)
+    q.bytes.push_byte(0)
+    // 1 format code applies to all parameters: 1 (binary).
+    q.bytes.push_u16_be(1)
+    q.bytes.push_u16_be(1)
+    q.bytes.push_u16_be(2)
+    push_int4_array(mut q.bytes, a)
+    push_int4_array(mut q.bytes, b)
+    let columns = q.known[index].columns.len()
+    q.bytes.push_u16_be(columns.to_u16())
+    for i in 0..columns { q.bytes.push_u16_be(if q.known[index].columns[i] == .Text { 0 } else { 1 }) }
+    close_frame(mut q.bytes, start + 1)
+    q.bytes.push_str("E\0\0\0\t\0\0\0\0\0")
+    q.asked.push(index.to_u32())
+}
+
+priv fn push_int4_array(mut out: std.bytes.Bytes, xs: [i32]) {
+    let n = xs.len()
+    out.push_u32_be((20 + 8 * n).to_u32())
+    out.push_u32_be(1) // ndim
+    out.push_u32_be(0) // has_null
+    out.push_u32_be(OID_INT4)
+    out.push_u32_be(n.to_u32()) // dim[0]
+    out.push_u32_be(1) // lbound[0]
+    for i in 0..n {
+        out.push_u32_be(4)
+        out.push_u32_be((xs[i].to_i64() & 0xffff_ffff).to_u32())
+    }
+}
+
 priv const MISASKED: u32 = 0xffff_ffff
 
 fn Questions.misasked(q: Questions) -> bool { q.asked.contains(MISASKED) }
@@ -106,6 +175,7 @@ fn Questions.reset(mut q: Questions) {
     q.asked.clear()
     q.step = 0
     q.carry = ""
+    q.carry_ints.clear()
     q.slow = false
 }
 
@@ -173,5 +243,5 @@ priv fn close_frame(mut out: std.bytes.Bytes, at: u64) {
 
 /// A stand-in that owns no memory.
 fn Questions.empty() -> Questions {
-    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false }
+    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", carry_ints: Vec.new(), slow: false, rng: 0 }
 }

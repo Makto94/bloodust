@@ -25,17 +25,83 @@ fn page(content_type: str, move body: str) -> http.Response {
 
 fn json_page(move body: str) -> http.Response { page("application/json", move body) }
 
-fn draw(seed: std.sync.Shared<std.sync.Atomic<u64>>) -> i64 {
-    let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(seed, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(0x9e37_79b9_7f4a_7c15, .Relaxed) })
-    (std.hash.mix64(n) % 10_000).to_i64() + 1
+fn ensure_rng(seed: std.sync.Shared<std.sync.Atomic<u64>>, mut q: bloodust.Questions) {
+    if !q.is_seeded() {
+        let s = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(seed, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(0x9e37_79b9_7f4a_7c15, .Relaxed) })
+        q.seed_rng(s)
+    }
 }
 
-/// The number after `name=` in a query, if it is one.
+fn draw(mut q: bloodust.Questions) -> i64 {
+    ((q.next_u64() % 10_000) + 1).to_i64()
+}
+
+/// The integer value of query parameter `name` (e.g. `"q="` or `"id="`), anywhere among `&`-separated pairs.
 fn number(query: [u8], name: str) -> Option<i64> {
-    let text = std.text.from_utf8_slice(query) ?? return .None
-    if !text.starts_with(name) { return .None }
-    let n = std.num.parse_i64(text[name.len()..text.len()]) ?? return .None
-    .Some(n)
+    let key_len = name.len()
+    let qlen = query.len()
+    loop (start: u64 = 0) {
+        if start >= qlen { return .None }
+        let end = start
+        while end < qlen && query[end] != '&' { end += 1 }
+        if end - start > key_len && starts_with_bytes(query[start..end], name) {
+            let val = std.text.from_utf8_slice(query[start + key_len..end]) ?? return .None
+            let n = std.num.parse_i64(val) ?? return .None
+            return .Some(n)
+        }
+        continue(end + 1)
+    }
+}
+
+priv fn starts_with_bytes(seg: [u8], prefix: str) -> bool {
+    if seg.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if seg[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+/// Draws `count` strictly unique IDs in `1..=10_000` sorted ascending so row locks never deadlock or collide.
+fn draw_unique_sorted_ids(mut q: bloodust.Questions, count: u64) -> Vec<i32> {
+    let ids: Vec<i32> = Vec.with_capacity(count)
+    if count <= 64 {
+        while ids.len() < count {
+            let id = draw(mut q).to_i32()
+            let pos: u64 = 0
+            let dup = false
+            while pos < ids.len() {
+                if ids[pos] == id {
+                    dup = true
+                    break
+                }
+                if ids[pos] > id { break }
+                pos += 1
+            }
+            if dup { continue }
+            ids.push(id)
+            let j = ids.len() - 1
+            while j > pos {
+                ids[j] = ids[j - 1]
+                j -= 1
+            }
+            ids[pos] = id
+        }
+        return ids
+    }
+    let seen: Vec<u64> = Vec.with_capacity(157)
+    for _ in 0..157 { seen.push(0) }
+    while ids.len() < count {
+        let id = draw(mut q).to_i32()
+        let idx = (id - 1).to_u64()
+        let word = idx >> 6
+        let one: u64 = 1
+        let bit = one << (idx & 63)
+        if (seen[word] & bit) != 0 { continue }
+        seen[word] = seen[word] | bit
+        ids.push(id)
+    }
+    ids.sort()
+    ids
 }
 
 fn how_many(req: http.Request) -> u64 {
@@ -97,34 +163,26 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
         ]
     }
     fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
+        ensure_rng(seed, mut q)
         match req.route_id() {
             R_DB => {
                 let query = req.query()
-                let id = if query.len() == 0 { draw(seed) } else { number(query, "id=") ?? return .Reply(http.Response.status(400)) }
+                let id = if query.len() == 0 { draw(mut q) } else { number(query, "id=") ?? return .Reply(http.Response.status(400)) }
                 q.ask(WORLD, [.Int(id)])
             }
             R_FORTUNES => q.ask(FORTUNES, []),
             R_UPDATES => {
-                // Drawn once, sorted, so that two requests lock rows in the same order.
-                let ids: Vec<i64> = Vec.new()
-                for _ in 0..how_many(req) { ids.push(draw(seed)) }
-                ids.sort()
-                let (wanted, fresh) = ("{", "{")
+                // Drawn unique and sorted ascending so updates never conflict and always lock rows in order.
+                let ids = draw_unique_sorted_ids(mut q, how_many(req))
+                let fresh: Vec<i32> = Vec.with_capacity(ids.len())
                 for i in 0..ids.len() {
-                    q.ask(WORLD, [.Int(ids[i])])
-                    if i > 0 {
-                        wanted.push(",")
-                        fresh.push(",")
-                    }
-                    wanted.push("${ids[i]}")
-                    fresh.push("${draw(seed)}")
+                    q.ask(WORLD, [.Int(ids[i].to_i64())])
+                    fresh.push(draw(mut q).to_i32())
                 }
-                wanted.push("}")
-                fresh.push("}")
-                q.ask(UPDATE, [.Text(wanted), .Text(fresh.clone())])
-                q.remember(0, move fresh)
+                q.ask_int4_pair_arrays(UPDATE, ids, fresh)
+                q.remember_ints(0, move fresh)
             }
-            _ => { for _ in 0..how_many(req) { q.ask(WORLD, [.Int(draw(seed))]) } }
+            _ => { for _ in 0..how_many(req) { q.ask(WORLD, [.Int(draw(mut q))]) } }
         }
         .Wait
     }
@@ -136,9 +194,10 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
             }
             R_FORTUNES => .Reply(fortunes_page(rows)),
             R_UPDATES => {
-                let numbers = call.carry[1..call.carry.len() - 1].clone().split(",")
-                let worlds: Vec<World> = Vec.new()
-                for i in 0..numbers.len() { worlds.push(World { id: rows.int(i, 0, 0) ?? 0, randomNumber: std.num.parse_i64(numbers[i]) ?? 0 }) }
+                let worlds: Vec<World> = Vec.with_capacity(call.carry_ints.len())
+                for i in 0..call.carry_ints.len() {
+                    worlds.push(World { id: rows.int(i, 0, 0) ?? 0, randomNumber: call.carry_ints[i].to_i64() })
+                }
                 .Reply(json_page(std.json.encode(worlds)))
             }
             _ => {

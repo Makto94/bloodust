@@ -167,6 +167,9 @@ process never had to restart. While PostgreSQL is away requests get 503, and aft
 ```sh
 git clone https://github.com/Makto94/blood-vs-rust && (cd blood-vs-rust && WORK=$PWD/work bash run/setup.sh)
 export RIVALS=$PWD/blood-vs-rust/work
+git clone https://github.com/Makto94/bloodust && git clone https://github.com/yp3y5akh0v/vortex
+(cd vortex && git checkout -q 6b5395534b6f6daac5e01d497bc4433b8d7809bd && bash ../bloodust/bench/vortex-local.sh &&
+  podman build -t localhost/vortex:local -f vortex.dockerfile .)
 cd bloodust/bench
 ./compare.sh up && ./compare.sh build
 ./compare.sh round 1 dust_unix_uring vortex_unix_7 axum_unix
@@ -174,8 +177,8 @@ cd bloodust/bench
 ./compare.sh down
 ```
 
-It needs Linux x86-64 with 6 cores, root and podman. The head of [`compare.sh`](bench/compare.sh) says how to build
-vortex. `URL="/queries?q=20"` changes the test. `checks` compares 6,400 answers with the table.
+It needs Linux x86-64 with 6 cores, root and podman. On a kernel that accepts `IORING_REGISTER_PBUF_RING`, also try
+vortex without our changes, over TCP (`vortex_7`): that number would be worth knowing. `URL="/queries?q=20"` changes the test. `checks` compares 6,400 answers with the table.
 
 ## License
 

@@ -127,71 +127,7 @@ priv fn run_shards(target: Target, options: Options, stop: std.sync.WaitFlag, ov
 
 priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
     needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
-    let shard = Shard.new(options)
-    let dialer = Dialer.new(shard.links.len())
-    defer dialer.close()
-    shard.links[0].open_first(target, dialer, mut shard.questions)?
-    let cell = std.sync.Shared.new_mutex<Shard>(move shard)
-    defer cell.release_mutex()
-    let settings = http.ServerConfig {
-        addr: options.addr, port: options.port, reuseport: options.reactors > 1, max_conns: options.max_conns, config: options.http,
-        drain_ms: options.drain_ms,
-    }
-    let pace = Pace {
-        quick: options.links, max_waiting: options.max_waiting, nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns,
-    }
-    let wake: std.sync.Channel<http.OffloadWake> = std.sync.Channel.new(1)
-    defer wake.close_drain(|move w| w.release())
-    let ended: Option<str> = provide { http.SseHub.None, Lane(target.clone(), dialer, pace, cell, wake), http.Ticker.None, http.PipeLane.None, Gate } {
-        scope {
-            let dialing = fork { dial_for(target.path, dialer) }
-            let reason = serve_http(move settings, stop, over)
-            std.tasks.Task.cancel(move dialing)
-            reason
-        }
-    }
-    if ended is .Some(reason) { fail Stopped { reason } }
-}
-
-priv fn serve_http(move settings: http.ServerConfig, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
-    -> Option<str> needs { http.Exchange, http.SseHub, http.WorkerLane, http.Ticker, http.PipeLane, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    let (server, handle) = http.BoundServer.bind(move settings) catch { e => return .Some("cannot listen: ${std.text.show(e.kind)}") }
-    defer handle.release()
-    let ended = std.sync.WaitFlag.new()
-    defer ended.close()
-    scope {
-        let watching = fork { stop_with(handle, stop, over, ended) }
-        let reason = run_http(move server)
-        ended.notify_all()
-        watching.join_ok()
-        reason
-    }
-}
-
-/// Passes `stop`, or the end of another reactor, on to this one.
-priv fn stop_with(handle: http.ServerHandle, stop: std.sync.WaitFlag, over: std.sync.WaitFlag, ended: std.sync.WaitFlag) {
-    while !ended.wait_timeout(200_000_000) {
-        if stop.is_set() || over.is_set() {
-            handle.shutdown()
-            return
-        }
-    }
-}
-
-priv fn run_http(move server: http.BoundServer)
-    -> Option<str> needs { http.Exchange, http.SseHub, http.WorkerLane, http.Ticker, http.PipeLane, std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    try {
-        server.run()?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some("http: ${std.text.show(kind)}"),
-        http.RouteConflict.Duplicate { path, .. } => .Some("two routes for $path"),
-        http.RouteConflict.InvalidPattern { path, reason, .. } => .Some("route $path: $reason"),
-        http.RouteConflict.DuplicateRouteId { id } => .Some("two routes with id $id"),
-        http.RouteConflict.AmbiguousParam { first_path, second_path, .. } | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } =>
-            .Some("$first_path and $second_path are ambiguous"),
-        http.RouteConflict.BacktrackLimitExceeded { .. } => .Some("the routes are too ambiguous"),
-    }
+    run_unified_reactor(target, options, stop, over)?
 }
 
 /// Connects before serving, and waits for it.

@@ -98,6 +98,8 @@ pub struct Options {
     pub http: http.Config = http.Config {},
     pub nap_step_ns: u64 = 8_000,
     pub nap_max_ns: u64 = 200_000,
+    /// Opt-in cross-request read-only `Sync` batching (default `false`: strict 1-`Sync`-per-request).
+    pub batch_sync: bool = false,
 }
 
 /// The server could not start, or a reactor stopped.

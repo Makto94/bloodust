@@ -207,7 +207,8 @@ priv fn Reactor.new(
     let seq_queues: Vec<std.VecDeque<u64>> = Vec.with_capacity(nlinks)
     let pg_fds: Vec<i32> = Vec.with_capacity(nlinks)
     let pg_write_armed: Vec<bool> = Vec.with_capacity(nlinks)
-    for _ in 0..nlinks {
+    for at in 0..nlinks {
+        if options.batch_sync { shard.links[at].batch_sync = true }
         seq_queues.push(std.VecDeque.new<u64>())
         pg_fds.push(-1)
         pg_write_armed.push(false)
@@ -451,7 +452,8 @@ fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net 
     let settled: u64 = 0
     while r.shard.links[at].entries.len() > 0 {
         let gone = r.shard.links[at].lost > 0
-        if !gone {
+        let skipped = !gone && r.shard.links[at].batch_skip
+        if !gone && !skipped {
             match r.shard.links[at].read_oldest() {
                 .NotYet => break,
                 .Broken => {
@@ -464,20 +466,26 @@ fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net 
         }
         let .Some(entry) = r.shard.links[at].entries.pop_front() else { break }
         let seq = r.seq_queues[at].pop_front() ?? 0
-        let Entry { conn, call, .. } = move entry
+        let Entry { conn, call, ends_sync, .. } = move entry
         r.shard.waiting -= 1
         settled += 1
         if gone {
             r.shard.links[at].lost -= 1
             let failure: Failure = if r.shard.links[at].timed_out { .TimedOut } else { .Lost }
             r.deliver_reply(conn, seq, App.failed(call, failure))
+        } else if skipped {
+            if ends_sync { r.shard.links[at].batch_skip = false }
+            r.deliver_reply(conn, seq, App.failed(call, .Lost))
         } else if r.shard.links[at].answers.refused is .Some(failure) {
             r.deliver_reply(conn, seq, App.failed(call, failure))
             let outdated = r.shard.links[at].answers.outdated
+            let aborted = r.shard.links[at].answers.aborted_batch
             r.shard.links[at].answers.forget()
             if outdated {
                 r.shard.links[at].trouble = "a table changed: its statements are prepared again"
                 r.shard.links[at].hang_up(r.now_ns)
+            } else if !ends_sync && aborted {
+                r.shard.links[at].batch_skip = true
             }
         } else {
             let idx = conn.slot.to_u64()
@@ -889,6 +897,7 @@ priv fn Reactor.poll_flush_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u6
     needs { std.sys.Net, std.sys.Poll } {
     if r.shard.links[at].fd < 0 || r.shard.links[at].phase == .Down || r.shard.links[at].phase == .Dialing { return }
     let is_ready = r.shard.links[at].phase == .Ready
+    if is_ready { r.shard.links[at].finish_batch() }
     let unsent = if is_ready {
         r.shard.links[at].ask.len() - r.shard.links[at].ask_at
     } else {

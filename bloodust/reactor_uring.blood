@@ -405,6 +405,7 @@ priv fn ur_flush_pg_writes(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: React
             continue
         }
         let has_partial = ctx.pg_send_partial[at].len() > ctx.pg_send_partial_at[at]
+        if !has_partial { r.shard.links[at].finish_batch() }
         let has_ask = r.shard.links[at].ask.len() > r.shard.links[at].ask_at
         if !has_partial && !has_ask {
             ctx.pg_need_write[at] = false

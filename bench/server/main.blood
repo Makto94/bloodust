@@ -366,8 +366,12 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
                 let query = req.query()
                 let id = if query.len() == 0 { draw(mut q) } else { number(query, "id=") ?? return .Reply(http.Response.status(400)) }
                 q.ask(WORLD, [.Int(id)])
+                q.read_only()
             }
-            R_FORTUNES => q.ask(FORTUNES, []),
+            R_FORTUNES => {
+                q.ask(FORTUNES, [])
+                q.read_only()
+            }
             R_UPDATES => {
                 // Drawn unique and sorted ascending so updates never conflict and always lock rows in order.
                 let ids = draw_unique_sorted_ids(mut q, how_many(req))
@@ -379,7 +383,10 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
                 q.ask_int4_pair_arrays(UPDATE, ids, fresh)
                 q.remember_ints(0, move fresh)
             }
-            _ => { for _ in 0..how_many(req) { q.ask(WORLD, [.Int(draw(mut q))]) } }
+            _ => {
+                for _ in 0..how_many(req) { q.ask(WORLD, [.Int(draw(mut q))]) }
+                q.read_only()
+            }
         }
         .Wait
     }
@@ -541,10 +548,28 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let options = bloodust.Options {
         addr: http.ANY_ADDR, port: env_u64("PORT", 8080).to_u16(), reactors: env_u64("REACTORS", 1), links: env_u64("LINKS", 1),
         timeout_ms: env_u64("TIMEOUT_MS", 5000), nap_step_ns: env_u64("NAP_STEP_NS", 8_000), nap_max_ns: env_u64("NAP_MAX_NS", 200_000),
+        batch_sync: env_u64("BATCH_SYNC", 0) != 0,
     }
+    let train_ms = env_u64("TRAIN_MS", 0)
     let seed = std.sync.Shared.new_atomic<u64>(std.sys.Clock.now())
     defer seed.release_atomic()
-    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, Bench(seed) } { try bloodust.serve(move database, options) }
+    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, Bench(seed) } {
+        if train_ms > 0 {
+            let stop = std.sync.WaitFlag.new()
+            defer stop.close()
+            scope {
+                let timer = fork {
+                    std.sys.Clock.sleep(std.time.millis(train_ms.to_i64()))
+                    stop.notify_all()
+                }
+                let res = try bloodust.serve_until(move database, options, stop)
+                timer.join_ok()
+                res
+            }
+        } else {
+            try bloodust.serve(move database, options)
+        }
+    }
     if ended is .Err(e) {
         std.sys.Stdio.eprintln("bench: ${e.reason}")
         return 1

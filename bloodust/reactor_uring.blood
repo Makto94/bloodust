@@ -175,6 +175,7 @@ struct UrCtx {
     pending_cancel: Vec<u64>,
     pg_recv_armed: Vec<bool>,
     pg_recv_ud: Vec<u64>,
+    pg_recv_gen: Vec<u64>,
     pg_use_poll: Vec<bool>,
     pg_need_write: Vec<bool>,
     pg_send_inflight: Vec<bool>,
@@ -189,6 +190,7 @@ struct UrCtx {
 priv fn UrCtx.new(nlinks: u64) -> UrCtx {
     let pg_recv_armed: Vec<bool> = Vec.with_capacity(nlinks)
     let pg_recv_ud: Vec<u64> = Vec.with_capacity(nlinks)
+    let pg_recv_gen: Vec<u64> = Vec.with_capacity(nlinks)
     let pg_use_poll: Vec<bool> = Vec.with_capacity(nlinks)
     let pg_need_write: Vec<bool> = Vec.with_capacity(nlinks)
     let pg_send_inflight: Vec<bool> = Vec.with_capacity(nlinks)
@@ -200,6 +202,7 @@ priv fn UrCtx.new(nlinks: u64) -> UrCtx {
     for _ in 0..nlinks {
         pg_recv_armed.push(false)
         pg_recv_ud.push(0)
+        pg_recv_gen.push(0)
         // Use push_recv_mshot on PG (0 recvfrom syscalls) and coalesce all chunks per CQE batch before settle_link!
         pg_use_poll.push(false)
         pg_need_write.push(false)
@@ -216,7 +219,7 @@ priv fn UrCtx.new(nlinks: u64) -> UrCtx {
         timeout_armed: false, timeout_ud: 0,
         pending_rearm: Vec.with_capacity(64),
         pending_cancel: Vec.with_capacity(32),
-        pg_recv_armed, pg_recv_ud, pg_use_poll, pg_need_write,
+        pg_recv_armed, pg_recv_ud, pg_recv_gen, pg_use_poll, pg_need_write,
         pg_send_inflight, pg_send_ud, pg_send_sent, pg_send_buf, pg_send_partial, pg_send_partial_at,
         pg_retiring: Vec.new(),
     }
@@ -265,12 +268,14 @@ priv fn ur_arm_pg_recv(mut ring: std.sys.Uring, mut ctx: UrCtx, r: Reactor, at: 
         if ur_push_poll_fd(mut ring, fd, ud) {
             ctx.pg_recv_armed[at] = true
             ctx.pg_recv_ud[at] = ud
+            ctx.pg_recv_gen[at] = r.shard.links[at].fd_gen
         }
     } else {
         let ud = ur_ud(UR_TAG_PG_RECV, g, at)
         if ur_push_recv_fd(mut ring, fd, ud) {
             ctx.pg_recv_armed[at] = true
             ctx.pg_recv_ud[at] = ud
+            ctx.pg_recv_gen[at] = r.shard.links[at].fd_gen
         }
     }
 }
@@ -296,6 +301,7 @@ priv fn ur_hang_up_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, a
         if send_live { ur_cancel(mut ring, mut ctx.pending_cancel, send_ud) }
         ctx.pg_retiring.push(RetiringFd { fd, recv_ud, send_ud, recv_live, send_live })
         r.shard.links[at].fd = -1
+        r.shard.links[at].fd_gen += 1
         r.shard.links[at].drop_all(r.now_ns)
         return
     }
@@ -519,6 +525,9 @@ priv fn ur_housekeep_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor,
             let _ = r.settle_link(at)
         }
         r.shard.tell(at)
+        if r.shard.links[at].fd < 0 || r.shard.links[at].fd_gen != ctx.pg_recv_gen[at] {
+            ctx.pg_recv_armed[at] = false
+        }
         if r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
             ur_arm_pg_recv(mut ring, mut ctx, r, at)
         }

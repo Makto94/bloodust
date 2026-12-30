@@ -414,3 +414,21 @@ layer Mute: App {
     fn trouble(_what: str) {}
     fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
 }
+
+test "fd_gen increments monotonically across dial and hang_up" {
+    provide { std.sys.Host, crypto.Unaudited } {
+        let peer = Peer.open()?
+        let target = over_tcp(peer.port)
+        let l = Link.new(1000)
+        assert l.fd_gen == 0
+        l.dial(target, 0)
+        let g1 = l.fd_gen
+        assert g1 >= 1 && l.fd >= 0
+        let far = peer.say(std.bytes.Bytes.new())?
+        l.hang_up(10)
+        let g2 = l.fd_gen
+        assert g2 > g1 && l.fd < 0
+        shut(far)
+        shut(peer.listener)
+    }
+}

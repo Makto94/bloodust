@@ -54,6 +54,7 @@ struct Link {
     /// Maximum allowed buffered answer size on this link.
     max_answer: u64,
     fd: i32,
+    fd_gen: u64,
     phase: Phase,
     retry_at: u64,
     /// When a handshake that is still running has failed.
@@ -86,7 +87,7 @@ struct Link {
 
 fn Link.new(timeout_ms: u64) -> Link {
     Link {
-        timeout_ms, max_answer: 67_108_864, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
+        timeout_ms, max_answer: 67_108_864, fd: -1, fd_gen: 0, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(65_536), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
         asked_buf: Vec.with_capacity(4096), asked_base: 0,
         batch_sync: false, pending_sync: false, batch_count: 0, batch_skip: false,
@@ -139,6 +140,7 @@ fn Link.hang_up(mut l: Link, now: u64) needs { std.sys.Net } {
     if l.fd >= 0 {
         std.sys.Net.close(std.os.from_raw(l.fd)) ?? ()
         l.fd = -1
+        l.fd_gen += 1
     }
     l.drop_all(now)
 }
@@ -183,6 +185,7 @@ fn dial_for(path: str, dialer: Dialer) needs { std.sys.Unix, std.sys.Net } {
 /// Goes on with the socket the dialer made.
 fn Link.adopt(mut l: Link, target: Target, dialed: Dialed, now: u64) needs { std.sys.Net } {
     l.fd = dialed.fd
+    l.fd_gen += 1
     l.max_answer = target.max_answer
     l.give_up_at = now + target.connect_ms * 1_000_000
     try {
@@ -221,17 +224,22 @@ fn Link.open(mut l: Link, target: Target) needs { std.sys.Net, std.sys.Unix } fa
     if target.path.len() > 0 {
         let fd = std.sys.Unix.connect(target.path) catch { e => fail of_io(e) }
         l.fd = std.os.into_raw(move fd)
+        l.fd_gen += 1
         return l.keep(target)?
     }
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(target.ip), target.config.port)
     let started = std.sys.Net.connect_start(address) catch { e => fail of_io(e) }
     match move started {
-        .Connected { fd } => l.fd = std.os.into_raw(move fd),
+        .Connected { fd } => {
+            l.fd = std.os.into_raw(move fd)
+            l.fd_gen += 1
+        }
         .InProgress { fd } => {
             // Linux and macOS answer "would block" to a send on a socket still connecting, so nobody has to watch
             // for the moment it is ready. This call only turns Nagle's delay off.
             let checked = try std.sys.Net.connect_finish(fd)
             l.fd = std.os.into_raw(move fd)
+            l.fd_gen += 1
             if checked is .Err(e) { fail of_io(e) }
         }
     }

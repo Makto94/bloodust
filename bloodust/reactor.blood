@@ -161,6 +161,7 @@ struct Reactor {
     next_seq: u64,
     seq_queues: Vec<std.VecDeque<u64>>,
     pg_fds: Vec<i32>,
+    pg_fd_gens: Vec<u64>,
     pg_write_armed: Vec<bool>,
     ready_tx: Vec<u32>,
     buf_pool: Vec<std.bytes.Bytes>,
@@ -206,11 +207,13 @@ priv fn Reactor.new(
     let nlinks = shard.links.len()
     let seq_queues: Vec<std.VecDeque<u64>> = Vec.with_capacity(nlinks)
     let pg_fds: Vec<i32> = Vec.with_capacity(nlinks)
+    let pg_fd_gens: Vec<u64> = Vec.with_capacity(nlinks)
     let pg_write_armed: Vec<bool> = Vec.with_capacity(nlinks)
     for at in 0..nlinks {
         if options.batch_sync { shard.links[at].batch_sync = true }
         seq_queues.push(std.VecDeque.new<u64>())
         pg_fds.push(-1)
+        pg_fd_gens.push(0)
         pg_write_armed.push(false)
     }
     let pace = Pace {
@@ -234,7 +237,7 @@ priv fn Reactor.new(
         max_conns: options.max_conns,
         max_head, max_headers, max_body,
         next_seq: 1,
-        seq_queues, pg_fds, pg_write_armed,
+        seq_queues, pg_fds, pg_fd_gens, pg_write_armed,
         ready_tx: Vec.with_capacity(128),
         buf_pool: Vec.with_capacity(64),
         scratch: std.bytes.Bytes.with_capacity(4096),
@@ -879,9 +882,13 @@ fn Reactor.free_conn_slot(mut r: Reactor, slot: u32) needs { std.sys.Net } {
 
 priv fn Reactor.poll_sync_pg_fd(mut r: Reactor, mut poller: std.sys.Poller, at: u64) needs { std.sys.Poll } {
     let want = r.shard.links[at].fd
+    let want_gen = r.shard.links[at].fd_gen
     let have = r.pg_fds[at]
-    if want == have { return }
-    if have >= 0 {
+    let have_gen = r.pg_fd_gens[at]
+    if want == have && want_gen == have_gen { return }
+    // Only deregister `have` if it is still a distinct descriptor; if the OS closed the old fd
+    // inside `Link.hang_up` and later reused the same fd number, epoll already removed the old one.
+    if have >= 0 && (want < 0 || have != want) {
         std.sys.Poll.deregister(mut poller, have) ?? ()
         r.pg_write_armed[at] = false
     }
@@ -891,6 +898,7 @@ priv fn Reactor.poll_sync_pg_fd(mut r: Reactor, mut poller: std.sys.Poller, at: 
         r.pg_write_armed[at] = false
     }
     r.pg_fds[at] = want
+    r.pg_fd_gens[at] = want_gen
 }
 
 priv fn Reactor.poll_flush_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64)
@@ -942,12 +950,13 @@ priv fn Reactor.poll_flush_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u6
 
 priv fn Reactor.poll_hang_up_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64)
     needs { std.sys.Net, std.sys.Poll } {
-    if r.pg_fds[at] >= 0 {
+    if r.pg_fds[at] >= 0 && r.pg_fds[at] == r.shard.links[at].fd && r.pg_fd_gens[at] == r.shard.links[at].fd_gen {
         std.sys.Poll.deregister(mut poller, r.pg_fds[at]) ?? ()
-        r.pg_fds[at] = -1
-        r.pg_write_armed[at] = false
     }
+    r.pg_fds[at] = -1
+    r.pg_write_armed[at] = false
     r.shard.links[at].hang_up(r.now_ns)
+    r.pg_fd_gens[at] = r.shard.links[at].fd_gen
 }
 
 priv fn Reactor.poll_read_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64)
@@ -994,6 +1003,7 @@ priv fn Reactor.poll_read_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64
     } else {
         let _ = r.settle_link(at)
     }
+    r.poll_sync_pg_fd(mut poller, at)
     r.shard.tell(at)
 }
 
@@ -1085,6 +1095,7 @@ priv fn Reactor.poll_housekeep_pg(mut r: Reactor, mut poller: std.sys.Poller, di
         if r.shard.links[at].lost > 0 {
             let _ = r.settle_link(at)
         }
+        r.poll_sync_pg_fd(mut poller, at)
         r.shard.tell(at)
     }
 }

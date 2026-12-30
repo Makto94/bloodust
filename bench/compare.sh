@@ -33,6 +33,9 @@ arm() { case $1 in
   vortex_*) vortex 0 "${1#vortex_}" ;;
   axum_unix) READY=/db; PORT=8000; start $IMG /b/axum-pg -v "$B/bin:/b:ro" -e POSTGRES_URL="postgres://$U@%2Fvar%2Frun%2Fpostgresql/hello_world" -e POSTGRES_MIN_POOL_SIZE=56 -e POSTGRES_MAX_POOL_SIZE=56 ;;
   axum_tcp) READY=/db; PORT=8000; start $IMG /b/axum-pg -v "$B/bin:/b:ro" -e POSTGRES_URL="postgres://$U@127.0.0.1/hello_world" -e POSTGRES_MIN_POOL_SIZE=56 -e POSTGRES_MAX_POOL_SIZE=56 ;;
+  pool_unix) READY=/db; PORT=8000; start $IMG /b/axum-pg-pool -v "$B/bin:/b:ro" -e POSTGRES_URL="postgres://$U@%2Fvar%2Frun%2Fpostgresql/hello_world" -e POSTGRES_MIN_POOL_SIZE=56 -e POSTGRES_MAX_POOL_SIZE=56 ;;
+  pool_tcp) READY=/db; PORT=8000; start $IMG /b/axum-pg-pool -v "$B/bin:/b:ro" -e POSTGRES_URL="postgres://$U@127.0.0.1/hello_world" -e POSTGRES_MIN_POOL_SIZE=56 -e POSTGRES_MAX_POOL_SIZE=56 ;;
+  blood_tcp) READY=/db; PORT=8000; start $IMG "/b/tfb-blood db" -v "$B/bin:/b:ro" -e SHARDS=2 -e WORKERS=16 -e POOL=32 -e POSTGRES_URL="postgres://$U@127.0.0.1/hello_world?sslmode=disable" ;;
   json) READY=/json; PORT=8000; start $IMG "/b/tfb-blood web" -v "$B/bin:/b:ro" -e SHARDS=2 ;;
 esac; }
 measure() { # arm round

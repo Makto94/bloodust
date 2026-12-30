@@ -1,0 +1,15 @@
+namespace bloodust
+
+fn refused(code: str) -> u16 { plain_failure(.Refused { code: code.clone(), message: "" }).status }
+
+test "only somebody else's row is a conflict" {
+    assert refused("23505") == 409 && refused("23P01") == 409
+    // A missing reference, a null, a check: the request is wrong, and asking again will not help.
+    assert refused("23503") == 400 && refused("23502") == 400 && refused("23514") == 400 && refused("22P02") == 400
+    assert refused("57014") == 504 && refused("42804") == 500
+}
+
+test "only this machine needs no warning about encryption" {
+    assert is_local("/var/run/postgresql") && is_local("127.0.0.1") && is_local("localhost")
+    assert !is_local("10.0.0.5") && !is_local("db.example.com")
+}

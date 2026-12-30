@@ -1,0 +1,61 @@
+round=1 strict arm=dust_unix_uring path=/queries?q=20 rps=4416 app_us=262.4 pg_us=444.9 app_cores=1.16 pg_cores=1.97 p50=52159 p99=169848 errors=0
+round=1 arm=axum_unix path=/queries?q=20 rps=4182 app_us=353.5 pg_us=478.6 app_cores=1.48 pg_cores=2.00 p50=58250 p99=102145 errors=0
+round=1 arm=dust_unix_uring path=/queries?q=20 rps=8139 app_us=118.3 pg_us=244.9 app_cores=0.96 pg_cores=1.99 p50=30489 p99=43182 errors=0
+round=1 strict arm=dust_tcp_uring path=/queries?q=20 rps=3052 app_us=301.0 pg_us=660.7 app_cores=0.92 pg_cores=2.02 p50=80605 p99=134233 errors=0
+round=1 arm=axum_tcp path=/queries?q=20 rps=2615 app_us=489.3 pg_us=772.9 app_cores=1.28 pg_cores=2.02 p50=96218 p99=162960 errors=0
+round=1 arm=dust_tcp_uring path=/queries?q=20 rps=7917 app_us=124.4 pg_us=252.9 app_cores=0.98 pg_cores=2.00 p50=32246 p99=40401 errors=0
+round=1 strict arm=dust_unix_uring path=/updates?q=20 rps=3032 app_us=279.8 pg_us=659.1 app_cores=0.85 pg_cores=2.00 p50=81742 p99=130344 errors=0
+round=1 arm=axum_unix path=/updates?q=20 rps=1983 app_us=651.4 pg_us=1005.1 app_cores=1.29 pg_cores=1.99 p50=115924 p99=301566 errors=0
+round=1 arm=dust_unix_uring path=/updates?q=20 rps=4152 app_us=231.3 pg_us=481.5 app_cores=0.96 pg_cores=2.00 p50=58158 p99=102179 errors=0
+round=1 strict arm=dust_tcp_uring path=/updates?q=20 rps=2190 app_us=376.7 pg_us=916.8 app_cores=0.83 pg_cores=2.01 p50=110604 p99=200354 errors=0
+round=1 arm=axum_tcp path=/updates?q=20 rps=1659 app_us=718.5 pg_us=1209.9 app_cores=1.19 pg_cores=2.01 p50=146760 p99=266162 errors=0
+round=1 arm=dust_tcp_uring path=/updates?q=20 rps=4381 app_us=191.8 pg_us=455.7 app_cores=0.84 pg_cores=2.00 p50=55115 p99=98868 errors=0
+round=2 arm=dust_unix_uring path=/queries?q=20 rps=7884 app_us=126.7 pg_us=251.8 app_cores=1.00 pg_cores=1.99 p50=31007 p99=69655 errors=0
+round=2 arm=axum_unix path=/queries?q=20 rps=3673 app_us=393.4 pg_us=538.9 app_cores=1.45 pg_cores=1.98 p50=64213 p99=206630 errors=0
+round=2 strict arm=dust_unix_uring path=/queries?q=20 rps=4710 app_us=237.9 pg_us=422.3 app_cores=1.12 pg_cores=1.99 p50=52964 p99=90008 errors=0
+round=2 arm=dust_tcp_uring path=/queries?q=20 rps=7386 app_us=131.6 pg_us=270.4 app_cores=0.97 pg_cores=2.00 p50=33746 p99=48810 errors=0
+round=2 arm=axum_tcp path=/queries?q=20 rps=2390 app_us=542.7 pg_us=838.9 app_cores=1.30 pg_cores=2.01 p50=104425 p99=179470 errors=0
+round=2 strict arm=dust_tcp_uring path=/queries?q=20 rps=2716 app_us=362.3 pg_us=741.2 app_cores=0.98 pg_cores=2.01 p50=91237 p99=160020 errors=0
+round=2 arm=dust_unix_uring path=/updates?q=20 rps=4156 app_us=205.6 pg_us=479.2 app_cores=0.85 pg_cores=1.99 p50=57813 p99=126571 errors=0
+round=2 arm=axum_unix path=/updates?q=20 rps=2474 app_us=474.3 pg_us=802.6 app_cores=1.17 pg_cores=1.99 p50=98561 p99=159094 errors=0
+round=2 strict arm=dust_unix_uring path=/updates?q=20 rps=3032 app_us=279.8 pg_us=660.7 app_cores=0.85 pg_cores=2.00 p50=82242 p99=109317 errors=0
+round=2 arm=dust_tcp_uring path=/updates?q=20 rps=4290 app_us=211.7 pg_us=466.1 app_cores=0.91 pg_cores=2.00 p50=56289 p99=110912 errors=0
+round=2 arm=axum_tcp path=/updates?q=20 rps=1771 app_us=652.7 pg_us=1133.1 app_cores=1.16 pg_cores=2.01 p50=138974 p99=187855 errors=0
+round=2 strict arm=dust_tcp_uring path=/updates?q=20 rps=2222 app_us=344.4 pg_us=904.9 app_cores=0.77 pg_cores=2.01 p50=112100 p99=158909 errors=0
+round=3 strict arm=dust_unix_uring path=/queries?q=20 rps=5041 app_us=197.5 pg_us=397.6 app_cores=1.00 pg_cores=2.00 p50=50277 p99=68610 errors=0
+round=3 arm=axum_unix path=/queries?q=20 rps=3838 app_us=369.8 pg_us=521.2 app_cores=1.42 pg_cores=2.00 p50=64166 p99=112979 errors=0
+round=3 arm=dust_unix_uring path=/queries?q=20 rps=7537 app_us=135.1 pg_us=263.2 app_cores=1.02 pg_cores=1.98 p50=32729 p99=54435 errors=0
+round=3 strict arm=dust_tcp_uring path=/queries?q=20 rps=3014 app_us=285.0 pg_us=668.9 app_cores=0.86 pg_cores=2.02 p50=84371 p99=114520 errors=0
+round=3 arm=axum_tcp path=/queries?q=20 rps=2483 app_us=495.7 pg_us=815.5 app_cores=1.23 pg_cores=2.02 p50=100441 p99=153046 errors=0
+round=3 arm=dust_tcp_uring path=/queries?q=20 rps=3681 app_us=312.7 pg_us=495.9 app_cores=1.15 pg_cores=1.83 p50=48814 p99=549332 errors=0
+round=3 strict arm=dust_unix_uring path=/updates?q=20 rps=2987 app_us=349.5 pg_us=669.5 app_cores=1.04 pg_cores=2.00 p50=80370 p99=159480 errors=0
+round=3 arm=axum_unix path=/updates?q=20 rps=2126 app_us=572.5 pg_us=939.1 app_cores=1.22 pg_cores=2.00 p50=113618 p99=232031 errors=0
+round=3 arm=dust_unix_uring path=/updates?q=20 rps=4081 app_us=237.6 pg_us=479.4 app_cores=0.97 pg_cores=1.96 p50=57794 p99=118550 errors=0
+round=3 strict arm=dust_tcp_uring path=/updates?q=20 rps=2071 app_us=400.7 pg_us=942.3 app_cores=0.83 pg_cores=1.95 p50=114113 p99=270862 errors=0
+round=3 arm=axum_tcp path=/updates?q=20 rps=1634 app_us=692.8 pg_us=1213.9 app_cores=1.13 pg_cores=1.98 p50=148568 p99=267736 errors=0
+round=3 arm=dust_tcp_uring path=/updates?q=20 rps=4378 app_us=201.4 pg_us=455.3 app_cores=0.88 pg_cores=1.99 p50=56454 p99=123327 errors=0
+round=4 arm=dust_unix_uring path=/queries?q=20 rps=7629 app_us=130.4 pg_us=261.5 app_cores=1.00 pg_cores=2.00 p50=32978 p99=49647 errors=0
+round=4 arm=axum_unix path=/queries?q=20 rps=3901 app_us=370.4 pg_us=512.9 app_cores=1.45 pg_cores=2.00 p50=60469 p99=205147 errors=0
+round=4 strict arm=dust_unix_uring path=/queries?q=20 rps=4935 app_us=221.3 pg_us=402.9 app_cores=1.09 pg_cores=1.99 p50=51060 p99=73365 errors=0
+round=4 arm=dust_tcp_uring path=/queries?q=20 rps=7613 app_us=123.3 pg_us=262.5 app_cores=0.94 pg_cores=2.00 p50=32534 p99=52376 errors=0
+round=4 arm=axum_tcp path=/queries?q=20 rps=2547 app_us=497.8 pg_us=789.4 app_cores=1.27 pg_cores=2.01 p50=98150 p99=160238 errors=0
+round=4 strict arm=dust_tcp_uring path=/queries?q=20 rps=2948 app_us=296.7 pg_us=683.6 app_cores=0.87 pg_cores=2.02 p50=83472 p99=143518 errors=0
+round=4 arm=dust_unix_uring path=/updates?q=20 rps=5174 app_us=159.6 pg_us=386.7 app_cores=0.83 pg_cores=2.00 p50=47232 p99=78735 errors=0
+round=4 arm=axum_unix path=/updates?q=20 rps=2054 app_us=620.1 pg_us=943.5 app_cores=1.27 pg_cores=1.94 p50=101384 p99=524773 errors=0
+round=4 strict arm=dust_unix_uring path=/updates?q=20 rps=3268 app_us=271.8 pg_us=612.1 app_cores=0.89 pg_cores=2.00 p50=75854 p99=124723 errors=0
+round=4 arm=dust_tcp_uring path=/updates?q=20 rps=4950 app_us=166.4 pg_us=403.8 app_cores=0.82 pg_cores=2.00 p50=49321 p99=78837 errors=0
+round=4 arm=axum_tcp path=/updates?q=20 rps=1654 app_us=687.3 pg_us=1209.6 app_cores=1.14 pg_cores=2.00 p50=148973 p99=234521 errors=0
+round=4 strict arm=dust_tcp_uring path=/updates?q=20 rps=2100 app_us=399.0 pg_us=961.1 app_cores=0.84 pg_cores=2.02 p50=118592 p99=168475 errors=0
+round=5 strict arm=dust_unix_uring path=/queries?q=20 rps=4699 app_us=231.0 pg_us=425.8 app_cores=1.09 pg_cores=2.00 p50=52189 p99=149767 errors=0
+round=5 arm=axum_unix path=/queries?q=20 rps=3859 app_us=370.1 pg_us=520.3 app_cores=1.43 pg_cores=2.01 p50=63472 p99=111717 errors=0
+round=5 arm=dust_unix_uring path=/queries?q=20 rps=7126 app_us=164.5 pg_us=278.4 app_cores=1.17 pg_cores=1.98 p50=32842 p99=85139 errors=0
+round=5 strict arm=dust_tcp_uring path=/queries?q=20 rps=2902 app_us=330.5 pg_us=692.7 app_cores=0.96 pg_cores=2.01 p50=84853 p99=154495 errors=0
+round=5 arm=axum_tcp path=/queries?q=20 rps=2622 app_us=486.3 pg_us=760.4 app_cores=1.28 pg_cores=1.99 p50=96719 p99=133959 errors=0
+round=5 arm=dust_tcp_uring path=/queries?q=20 rps=6726 app_us=150.5 pg_us=293.9 app_cores=1.01 pg_cores=1.98 p50=36021 p99=61544 errors=0
+round=5 strict arm=dust_unix_uring path=/updates?q=20 rps=3003 app_us=295.3 pg_us=663.9 app_cores=0.89 pg_cores=1.99 p50=82809 p99=164508 errors=0
+round=5 arm=axum_unix path=/updates?q=20 rps=2350 app_us=502.5 pg_us=849.1 app_cores=1.18 pg_cores=2.00 p50=104583 p99=171626 errors=0
+round=5 arm=dust_unix_uring path=/updates?q=20 rps=4530 app_us=173.8 pg_us=440.0 app_cores=0.79 pg_cores=1.99 p50=55510 p99=73536 errors=0
+round=5 strict arm=dust_tcp_uring path=/updates?q=20 rps=1988 app_us=476.7 pg_us=1015.2 app_cores=0.95 pg_cores=2.02 p50=121636 p99=281336 errors=0
+round=5 arm=axum_tcp path=/updates?q=20 rps=1795 app_us=628.0 pg_us=1114.2 app_cores=1.13 pg_cores=2.00 p50=139658 p99=170725 errors=0
+round=5 arm=dust_tcp_uring path=/updates?q=20 rps=4623 app_us=176.3 pg_us=433.6 app_cores=0.81 pg_cores=2.00 p50=54977 p99=74495 errors=0
+done

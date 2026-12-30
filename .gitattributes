@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.mp4 binary
 *.png binary
+bench/** linguist-vendored
+video/** linguist-vendored

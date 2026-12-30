@@ -1,0 +1,94 @@
+/// Tables of a restaurant: which are free, book one, cancel. Nobody can book what is taken.
+///
+/// psql -f examples/booking/schema.sql
+/// DATABASE_URL=postgres://me@127.0.0.1/me blood run booking.main
+/// curl "localhost:8080/free?day=2027-01-15&hour=19:30"
+/// curl -d '{"seat": 1, "day": "2027-01-15", "hour": "19:30", "name": "Ada"}' localhost:8080/bookings
+/// curl -X DELETE localhost:8080/bookings/1
+namespace booking
+
+const FREE: u32 = 1
+const BOOK: u32 = 2
+const CANCEL: u32 = 3
+
+/// What the query string of `/free` must hold. A missing or malformed value is a 400.
+@derive(http.Query)
+struct When { day: str, hour: str }
+
+@derive(std.Json)
+struct Wanted { seat: i64, day: str, hour: str, name: str }
+
+@derive(Copy, std.Json)
+struct Seat { id: i64, places: i64 }
+
+@derive(Copy, std.Json)
+struct Booked { id: i64 }
+
+fn when(req: http.Request) -> Option<When> {
+    let text = std.text.from_utf8_slice(req.query()) ?? return .None
+    (try http.parse_query<When>(text)).ok()
+}
+
+layer Booking: bloodust.App needs { std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        bloodust.on(mut b, .Get, "/free", FREE)?
+        bloodust.on(mut b, .Post, "/bookings", BOOK)?
+        bloodust.on(mut b, .Delete, "/bookings/{id}", CANCEL)?
+    }
+    fn statements() -> Vec<str> {
+        [
+            "SELECT id, places FROM seat WHERE NOT EXISTS (SELECT 1 FROM booking WHERE seat = seat.id AND day = $$1 AND hour = $$2) ORDER BY id",
+            "INSERT INTO booking (seat, day, hour, name) VALUES ($$1, $$2, $$3, $$4) RETURNING id",
+            "DELETE FROM booking WHERE id = $$1",
+        ]
+    }
+    fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
+        match req.route_id() {
+            FREE => {
+                let .Some(w) = when(req) else { return .Reply(http.Response.status(400)) }
+                q.ask(0, [.Text(w.day.clone()), .Text(w.hour.clone())])
+            }
+            BOOK => {
+                let .Ok(w) = try req.json<Wanted>() else { return .Reply(http.Response.status(400)) }
+                q.ask(1, [.Int(w.seat), .Text(w.day.clone()), .Text(w.hour.clone()), .Text(w.name.clone())])
+            }
+            _ => {
+                let id = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
+                q.ask(2, [.Int(id)])
+            }
+        }
+        .Wait
+    }
+    fn answer(call: bloodust.Call, rows: bloodust.Answers, mut _q: bloodust.Questions) -> bloodust.Next {
+        match call.route {
+            FREE => {
+                let seats: Vec<Seat> = []
+                for i in 0..rows.count(0) { seats.push(Seat { id: rows.int(0, i, 0) ?? 0, places: rows.int(0, i, 1) ?? 0 }) }
+                .Reply(http.Response.json(200, seats))
+            }
+            BOOK => .Reply(http.Response.json(201, Booked { id: rows.int(0, 0, 0) ?? 0 })),
+            _ => .Reply(http.Response.status(if rows.changed(0) == 1 { 204 } else { 404 })),
+        }
+    }
+    /// 409 when the seat is taken, 400 when the seat, the day or the name cannot be: PostgreSQL decides.
+    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("booking: PostgreSQL: $what") }
+    fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bloodust.Stopped } {
+    let database = pg.Config.from_url(std.sys.Env.var("DATABASE_URL") ?? "postgres://postgres@127.0.0.1/postgres") catch {
+        _ => fail bloodust.Stopped { reason: "DATABASE_URL is not valid" }
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+    std.sys.Stdio.eprintln("booking: starting on http://localhost:$port")
+    bloodust.serve(move database, bloodust.Options { port: port.to_u16() })?
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, Booking } {
+        let ended = try start()
+        if ended is .Err(e) { std.sys.Stdio.eprintln("booking: ${e.reason}") }
+        1
+    }
+}

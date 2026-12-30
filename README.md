@@ -1,49 +1,171 @@
 # BlooDust
 
-A PostgreSQL-native web server engine for [Blood](https://github.com/anomalyco/blood).
+**A web server engine for [Blood](https://github.com/anomalyco/blood) that makes PostgreSQL pages about 3.5 times faster than
+Blood's own server and client, and faster than Rust's axum in every database test we ran.** No C, no `unsafe`.
 
-One thread per core owns its HTTP connections **and** its PostgreSQL connections. A request that waits for the
-database is an entry in a ledger, never a thread, a task or a lock. Everything that arrives in the same turn of the
-loop leaves for PostgreSQL in the same packet, and every answer goes back to the oldest request in line.
+![Requests per second for one row by key: BlooDust, and two Rust servers, axum and vortex](video/still.jpg)
 
-![BlooDust, axum and vortex](video/still.jpg)
+**Use it if** you write Blood, most of your requests read PostgreSQL, and the database sits on the same machine or a
+private network.
 
-Requests per second, same machine, same PostgreSQL 18, same load of 256 connections, two cores for the server. Both
-rivals are Rust: [vortex](https://github.com/yp3y5akh0v/vortex), an io_uring server written for these tests, and the
-[TechEmpower](https://github.com/TechEmpower/FrameworkBenchmarks) entry of axum with tokio-postgres.
+**Do not use it if** your database asks for TLS (most managed ones do), if a request must keep a transaction open while it
+decides, or if you need something proven: Blood is pre-alpha, its cryptography is not audited, and no visitor has been
+served by BlooDust yet.
 
-| Over a Unix socket | BlooDust | axum | vortex | against axum | against vortex |
-|---|---|---|---|---|---|
-| One row by key | **70,396** | 58,887 | 29,011 | 1.28x | 2.43x |
-| Fortunes: read, sort, HTML | **51,540** | 48,882 | 29,171 | 1.08x | 1.73x |
-| 20 rows, 20 queries | **8,795** | 4,349 | 6,578 | 1.96x | 1.34x |
-| 20 rows read and updated | **4,603** | 2,355 | 3,169 | 1.96x | 1.40x |
+## Try it
 
-| Over TCP | BlooDust | axum | vortex | against axum | against vortex |
-|---|---|---|---|---|---|
-| One row by key | **59,849** | 46,112 | 24,643 | 1.31x | 2.40x |
-| Fortunes | **53,666** | 42,111 | 25,088 | 1.38x | 2.16x |
-| 20 queries | **8,334** | 2,689 | 6,178 | 3.14x | 1.35x |
-| 20 updates | **4,333** | 1,657 | 3,215 | 2.62x | 1.32x |
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), then, with a PostgreSQL you can write to:
 
-**Without a database vortex wins**: on `/json` it answers 102,928 requests per second against our 90,957, with a quarter
-less processor time for each. BlooDust is for pages that ask PostgreSQL something.
+```sh
+git clone https://github.com/Makto94/bloodust && cd bloodust
+export DATABASE_URL=postgres://me@127.0.0.1/me
+psql "$DATABASE_URL" -f examples/booking/schema.sql
+blood run booking.main
+```
+
+It is a booking app in one file: free tables, book, cancel. In another terminal:
+
+```sh
+curl "localhost:8080/free?day=2027-01-15&hour=19:30"
+curl -d '{"seat": 1, "day": "2027-01-15", "hour": "19:30", "name": "Ada"}' localhost:8080/bookings
+```
+
+Send the second one again and you get 409: forty at once gave one 201 and thirty-nine 409.
+
+**Working with a coding assistant?** Tell it: *read [AGENTS.md](AGENTS.md), then start from
+[examples/booking](examples/booking/main.blood)*.
+
+## How an application looks
+
+Which routes, which statements, one function that asks and one that answers. This is [`examples/clubs`](examples/clubs/main.blood)
+without its `main`:
+
+```blood
+const HOME: u32 = 1
+const CLUB: u32 = 2
+const VISIT: u32 = 3
+
+@derive(std.Json)
+struct Club { id: i64, name: str, visits: i64 }
+
+layer Clubs: bloodust.App needs { std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+        bloodust.on(mut b, .Get, "/club/{id}", CLUB)?
+        bloodust.on(mut b, .Post, "/club/{id}/visit", VISIT)?
+    }
+    fn statements() -> Vec<str> {
+        ["SELECT id, name, visits FROM club WHERE id = $$1", "UPDATE club SET visits = visits + 1 WHERE id = $$1"]
+    }
+    fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
+        // Both leave together and succeed or fail together.
+        if req.route_id() == VISIT { q.ask(1, [.Int(id)]) }
+        q.ask(0, [.Int(id)])
+        .Wait
+    }
+    fn answer(_call: bloodust.Call, rows: bloodust.Answers, mut _q: bloodust.Questions) -> bloodust.Next {
+        let last = rows.parts() - 1
+        let .Some(id) = rows.int(last, 0, 0) else { return .Reply(http.Response.status(404)) }
+        let club = Club { id, name: rows.text(last, 0, 1) ?? "", visits: rows.int(last, 0, 2) ?? 0 }
+        .Reply(http.Response.json(200, club))
+    }
+    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("clubs: PostgreSQL: $what") }
+    fn inline(_req: http.Request) -> http.Response { http.Response.text(200, "GET /club/1") }
+}
+```
+
+- **Questions asked together** leave together and succeed or fail together, as one transaction.
+- **An answer can ask again**: return `.Wait` from `answer`, and keep what you need with `q.remember`. **That is a new
+  transaction: the first round is already saved.** Two writes that belong together go in the same round, or in one statement:
+  `WITH c AS (INSERT INTO club ... RETURNING id) INSERT INTO player SELECT id, $$2 FROM c`.
+- **Slow queries** can have connections of their own: set `Options.slow_links` and call `q.take_your_time()`.
+- **Statements are prepared at start.** A wrong one stops the start with PostgreSQL's reason, not the first visitor.
+
+## Put it in your project
+
+This goes in `package.blood`, with your own name. Then run `blood pkg lock`. Blood wants every permission of a dependency
+written down:
+
+```blood
+Package {
+    name: "clubs"
+    entry: "clubs.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bloodust"
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.1.1", path: "bloodust" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["bloodust", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["bloodust", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["bloodust", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+```
+
+## The numbers
+
+Requests per second, same machine, same PostgreSQL 18, 256 connections, two cores for the server and two for PostgreSQL.
+
+**If you write Blood today**, over TCP:
+
+| | BlooDust | Blood's `pkg/http` + `pkg/pg` | |
+|---|---|---|---|
+| One row by key | **57,684** | 16,533 | 3.5x |
+| Fortunes: read, sort, HTML | **57,161** | 13,812 | 4.1x |
+| 20 rows, 20 queries, one `Sync` each | **2,948** | 916 | 3.2x |
+
+The Blood server is [ours too](https://github.com/Makto94/blood-vs-rust): 16 threads that wait, 32 connections kept open.
+
+**Against Rust**, over a Unix socket and over TCP. axum is the
+[TechEmpower](https://github.com/TechEmpower/FrameworkBenchmarks) entry with tokio-postgres and pipelining:
+
+| | BlooDust | axum | | BlooDust, TCP | axum, TCP | |
+|---|---|---|---|---|---|---|
+| One row by key | **70,396** | 58,887 | 1.28x | **59,849** | 46,112 | 1.31x |
+| Fortunes | **51,540** | 48,882 | 1.08x | **53,666** | 42,111 | 1.38x |
+| 20 rows, 20 queries, one `Sync` each | **4,710** | 3,859 | 1.22x | **2,948** | 2,547 | 1.16x |
+| 20 rows read and updated, one `Sync` each | **3,032** | 2,126 | 1.43x | **2,100** | 1,659 | 1.27x |
+
+> **Correction, 30 December.** The first version of this page, and our video, said 2x to 3x for the last two rows. BlooDust
+> normally sends one `Sync` per request, axum one per query, and TechEmpower asks for one per query: much of that gain was
+> the protocol, not the engine. The rows above use [a build that sends as many as axum](bench/one-sync-per-query.sh).
+
+axum's own entry with a pool of 56 connections, which is how many people run it, did 15,159 on the first row over TCP.
+
+[vortex](https://github.com/yp3y5akh0v/vortex) is an io_uring server in Rust written for these tests. Like BlooDust it sends one
+`Sync` per request, so here both do:
+
+| Over a Unix socket | BlooDust | vortex | |
+|---|---|---|---|
+| One row by key | **70,396** | 29,011 | 2.43x |
+| Fortunes | **51,540** | 29,171 | 1.73x |
+| 20 queries | **8,795** | 6,578 | 1.34x |
+| 20 updates | **4,603** | 3,169 | 1.40x |
+| `/json`, no database | 90,957 | **102,928** | **vortex wins** |
 
 **Where the gain comes from.** PostgreSQL is the slow half, and it works less when questions arrive together: it wakes
 once, reads once and writes once for many of them. BlooDust packs them that way with two connections in all.
 
 **Read these before you quote a number:**
 
-- One shared 6-core virtual server, medians of 10 rounds for the first row and 5 for the others, the order rotated.
-  Rounds differ by up to 30%, so 1.08x is close to a draw. Every round is in [`bench/results`](bench/results).
-- The `/db`, `/fortunes`, `/queries` and `/updates` rounds ran just before the last fixes to reconnection. Five short
-  rounds of one row by key, before and after those fixes, showed no loss of speed.
+- One shared 6-core virtual server, medians of 5 to 10 rounds of 5 seconds. Rounds differ by up to 30%, so 1.08x is close
+  to a draw. Every round is in [`bench/results`](bench/results).
+- The rounds against vortex, and the first two rows against axum, ran just before the last fixes to reconnection. Five short
+  rounds before and after those fixes showed no loss of speed.
 - With only two cores for PostgreSQL, sparing it matters most. A larger machine may give other ratios: not tried.
 - These are not official TechEmpower results. vortex did not start on this kernel, which refuses one io_uring feature:
   [`vortex-local.sh`](bench/vortex-local.sh) replaces it with a buffer per connection, and adds Unix sockets, which
-  help it. Without the patch, on another kernel, vortex may be faster.
-- For several queries BlooDust and vortex send one `Sync` per request, axum one per query. TechEmpower asks for one
-  per query.
+  help it. Without the patch, on another kernel, vortex may be faster. It runs with 7 connections per thread: with one, like
+  BlooDust, it did 6,637 on the first row.
 
 ## On a real site
 
@@ -61,75 +183,7 @@ how it treats one kind of database error. This is its longest run, 17,393 reads:
 
 The time to answer is mostly the database's. The engine of today is built with Blood 0.0.23 and BlooDust with 0.0.28, so
 part of the saving may come from the compiler. It was a mirror: no visitor has been served by BlooDust yet.
-
-## Use it
-
-You need Blood 0.0.28.
-
-Put this in `package.blood` with your own name, then run `blood pkg lock`. Blood wants every
-permission of a dependency written down:
-
-```blood
-Package {
-    name: "clubs"
-    entry: "clubs.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    deps: [
-        Dep {
-            name: "bloodust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.1.0", path: "bloodust" }
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
-        }
-        Dep { name: "crypto", source: .Blood }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-    ]
-    grants: [
-        Grant { via: ["bloodust", "http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["bloodust", "http", "tls"], source: .Blood, caps: [.Fs] }
-        Grant { via: ["bloodust", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
-    ]
-}
-```
-
-An application says which routes it has and which statements it uses. Each request is one function that asks, and one
-that answers:
-
-```blood
-layer Clubs: bloodust.App {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        bloodust.on(mut b, .Get, "/club/{id}", CLUB)?
-    }
-    fn statements() -> Vec<str> { ["SELECT id, name, visits FROM club WHERE id = $$1"] }
-
-    fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
-        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
-        q.ask(0, [.Int(id)])
-        .Wait
-    }
-    fn answer(_call: bloodust.Call, rows: bloodust.Answers, mut _q: bloodust.Questions) -> bloodust.Next {
-        let .Some(id) = rows.int(0, 0, 0) else { return .Reply(http.Response.status(404)) }
-        .Reply(http.Response.json(200, Club { id, name: rows.text(0, 0, 1) ?? "", visits: rows.int(0, 0, 2) ?? 0 }))
-    }
-    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
-    fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
-}
-```
-
-The whole program, with a write, is [`examples/clubs`](examples/clubs/main.blood):
-
-```sh
-git clone https://github.com/Makto94/bloodust && cd bloodust
-psql -c "CREATE TABLE club (id int PRIMARY KEY, name text NOT NULL, visits int NOT NULL DEFAULT 0)" \
-     -c "INSERT INTO club VALUES (1, 'Napoli')"
-DATABASE_URL=postgres://me@127.0.0.1/me blood run clubs.main
-curl localhost:8080/club/1
-```
-
-- **Several questions in one request** leave together and succeed or fail together, as one implicit transaction.
-- **An answer can ask again**: return `.Wait` from `answer`, and keep what you need with `q.remember`.
-- **Slow queries** can have connections of their own: set `Options.slow_links` and call `q.take_your_time()`.
-- **Statements are prepared at start.** A wrong one stops the start with PostgreSQL's reason, not the first visitor.
+The site is private, so its raw data is not here: take this section as our word, not as proof.
 
 ## How it uses Blood
 
@@ -149,6 +203,9 @@ process never had to restart. While PostgreSQL is away requests get 503, and aft
 ## What it does not do
 
 - **No TLS to PostgreSQL.** Keep the database on the same machine or a private network. `md5` passwords are refused.
+  If the address does not say `sslmode=disable` and the database is on another machine, it warns at start.
+- **A bug in a handler can end the process.** An index out of bounds or an overflow stops the whole server, as in any Blood
+  program. Run it under something that restarts it, such as a systemd unit with `Restart=always`.
 - **Handlers must not block.** They run on the thread that serves everybody else.
 - **After changing the type of a column, restart the application.** Statements are prepared once and keep the parameter
   types they began with. A column you *read* is noticed and prepared again at once. One you *compare or write* is not: the
@@ -158,7 +215,7 @@ process never had to restart. While PostgreSQL is away requests get 503, and aft
 - **It keeps `reactors * (links + slow_links)` connections open.** Leave room for them in `max_connections`.
 - **A slow query holds back the ones behind it** on the same connection, up to its timeout. That is the price of
   asking without waiting: use `slow_links`.
-- No `COPY`, no `LISTEN`, no transaction that stays open between two questions.
+- No `COPY`, no `LISTEN`, no transaction that stays open between two rounds.
 - The host name of PostgreSQL is resolved once, at start.
 - Blood is pre-alpha and its cryptography is not audited. So is this.
 
@@ -173,12 +230,14 @@ git clone https://github.com/Makto94/bloodust && git clone https://github.com/yp
 cd bloodust/bench
 ./compare.sh up && ./compare.sh build
 ./compare.sh round 1 dust_unix_uring vortex_unix_7 axum_unix
+./compare.sh round 1 dust_tcp_uring blood_tcp pool_tcp
 ./compare.sh checks dust_unix_uring
 ./compare.sh down
 ```
 
 It needs Linux x86-64 with 6 cores, root and podman. On a kernel that accepts `IORING_REGISTER_PBUF_RING`, also try
-vortex without our changes, over TCP (`vortex_7`): that number would be worth knowing. `URL="/queries?q=20"` changes the test. `checks` compares 6,400 answers with the table.
+vortex without our changes, over TCP (`vortex_7`): that number would be worth knowing. `URL="/queries?q=20"` changes the test. 
+`one-sync-per-query.sh` says how to build the variant used against axum. `checks` compares 6,400 answers with the table.
 
 ## License
 

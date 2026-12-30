@@ -1,3 +1,6 @@
+# summary.py on rounds.txt. The ratios here are medians of the ratios of each round; the README divides the medians.
+# For /queries and /updates do not compare dust with axum here: one Sync per request against one per query.
+# The comparison with the same number on both sides is in one-sync-per-query.txt ("strict" lines).
 /db rounds 10 thermometer [93142, 94938, 90547, 95139, 89205, 91825, 100001, 102132, 102494, 104135]
   axum_tcp         rps   46112 min 17416 max 55327 app_us 40.6 pg_us 39.1 p50 4.60 p99 23.6 err 0
   axum_unix        rps   58887 min 45434 max 63138 app_us 33.1 pg_us 25.6 p50 3.76 p99 16.3 err 0

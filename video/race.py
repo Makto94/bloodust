@@ -7,11 +7,12 @@ OUT, FIRST, LAST = sys.argv[sys.argv.index("--") + 1:][:3]
 STEP = int((sys.argv[sys.argv.index("--") + 1:] + ["1"])[3])
 FPS, INTRO, TEST, OUTRO = 30, 90, 150, 165
 LEN = 15.0
-# title, unit, values by lane, verdict (medians of results/summary.txt, Unix socket)
+# title, unit, values by lane, verdict (medians of results/, Unix socket). The video posted on 30 December had
+# 2.0x axum for twenty queries, with one Sync per request against one per query: that is corrected here.
 TESTS = [
-    ("One query, one row", "requests per second   |   PostgreSQL 18, two server cores", dict(dust=70396, axum=58887, vortex=29011), "1.3x axum, 2.4x vortex"),
-    ("Twenty queries per request", "requests per second   |   20 rows by primary key", dict(dust=8795, axum=4349, vortex=6578), "2.0x axum, 1.3x vortex"),
-    ("Fortunes: query, sort, HTML", "requests per second   |   server-rendered page", dict(dust=51540, axum=48882, vortex=29171), "1.1x axum, 1.7x vortex"),
+    ("One query, one row", "requests per second   |   PostgreSQL 18, two server cores", dict(dust=70396, axum=58887, vortex=29011), "1.2x axum, 2.4x vortex"),
+    ("Twenty queries per request", "requests per second   |   one Sync per query on both sides", dict(dust=4710, axum=3859), "1.2x axum"),
+    ("Fortunes: query, sort, HTML", "requests per second   |   server-rendered page", dict(dust=51540, axum=48882, vortex=29171), "1.1x axum, 1.8x vortex"),
     ("JSON, no database", "requests per second   |   where vortex is ahead", dict(dust=90957, vortex=102928), "vortex leads, 1.1x"),
 ]
 END = INTRO + TEST * len(TESTS) + OUTRO

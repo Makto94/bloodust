@@ -952,6 +952,31 @@ fn Reactor.run_uring(
         if !r.draining && !ctx.accept_armed {
             ur_arm_accept(mut ring, mut ctx, r, lraw)
         }
+        // If a small PG batch is ready to send, kick any already-queued HTTP sends and grab immediately ready CQEs
+        // in one non-blocking sweep so concurrent requests coalesce into fewer PG writes and io_uring_enter calls.
+        let need_pg_coalesce = for at in 0..r.shard.links.len() {
+            if r.shard.links[at].phase == .Ready && !ctx.pg_send_inflight[at]
+                && r.shard.links[at].ask.len() > r.shard.links[at].ask_at
+                && r.shard.links[at].ask.len() - r.shard.links[at].ask_at < 1024
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if need_pg_coalesce {
+            while r.ready_tx.try_pop() is .Some(slot) {
+                let idx = slot.to_u64()
+                if idx < r.conns.len() && r.conns[idx].live {
+                    r.conns[idx].queued_tx = false
+                    ur_kick_http_send(mut ring, mut ctx, mut r, slot)
+                }
+            }
+            if ring.sq_pending_count() > 0 {
+                let _ = ring.submit_and_wait(0)
+            }
+            let _ = ur_drain_all_cqes(mut ring, mut ctx, mut r, lraw)
+        }
         // Flush PG writes once per batch
         ur_flush_pg_writes(mut ring, mut ctx, mut r)
         // Batch-kick HTTP sends

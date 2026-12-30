@@ -3,6 +3,9 @@
 namespace bench
 
 const SERVER: str = "Server: bloodust\r\n"
+const JSON_HELLO: str = "{\"message\":\"Hello, World!\"}"
+const PLAIN_HELLO: str = "Hello, World!"
+const ADDED_FORTUNE: [u8] = b"Additional fortune added at request time."
 const R_JSON: u32 = 1
 const R_PLAINTEXT: u32 = 2
 const R_DB: u32 = 3
@@ -13,17 +16,22 @@ const WORLD: u64 = 0
 const FORTUNES: u64 = 1
 const UPDATE: u64 = 2
 
-@derive(std.Json)
-struct Message { message: str }
-
-@derive(Copy, std.Json)
-struct World { id: i64, randomNumber: i64 }
-
 fn page(content_type: str, move body: str) -> http.Response {
     http.Response { status: 200, content_type: content_type.clone(), headers: SERVER, body: .Text(body) }
 }
 
-fn json_page(move body: str) -> http.Response { page("application/json", move body) }
+fn bytes_page(content_type: str, move out: std.bytes.Bytes) -> http.Response {
+    http.Response { status: 200, content_type: content_type.clone(), headers: SERVER, body: .Bytes(std.bytes.Bytes.into_vec(move out)) }
+}
+
+@inline
+priv fn push_world_json(mut out: std.bytes.Bytes, id: i64, random_number: i64) {
+    out.push_bytes(b"{\"id\":")
+    out.push_i64(id)
+    out.push_bytes(b",\"randomNumber\":")
+    out.push_i64(random_number)
+    out.push_byte('}')
+}
 
 fn ensure_rng(seed: std.sync.Shared<std.sync.Atomic<u64>>, mut q: bloodust.Questions) {
     if !q.is_seeded() {
@@ -109,41 +117,74 @@ fn how_many(req: http.Request) -> u64 {
     std.num.clamp<i64>(n, 1, 500).to_u64()
 }
 
-fn push_escaped(mut out: str, text: str) {
+@inline
+@overflow(wrap)
+priv fn push_escaped_bytes(mut out: std.bytes.Bytes, data: [u8]) {
     let from: u64 = 0
-    for i in 0..text.len() {
-        let safe = match text.byte(i) {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' => "&quot;",
-            '\'' => "&#39;",
-            _ => "",
+    let n = data.len()
+    for i in 0..n {
+        let b = data[i]
+        // All 5 HTML-escaped bytes (", &, ', <, >) lie in [34, 62].
+        if (b - 34) > 28 { continue }
+        let safe: [u8] = match b {
+            '&' => b"&amp;",
+            '<' => b"&lt;",
+            '>' => b"&gt;",
+            '"' => b"&quot;",
+            '\'' => b"&#39;",
+            _ => b"",
         }
         if safe.len() > 0 {
-            out.push(text[from..i])
-            out.push(safe)
+            if i > from { out.push_bytes(data[from..i]) }
+            out.push_bytes(safe)
             from = i + 1
         }
     }
-    out.push(text[from..text.len()])
+    if from < n { out.push_bytes(data[from..n]) }
 }
 
-struct Fortune { id: i64, message: str }
+@inline
+priv fn bytes_less(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
 
 fn fortunes_page(rows: bloodust.Answers) -> http.Response {
-    let all: Vec<Fortune> = Vec.with_capacity(rows.count(0) + 1)
-    for i in 0..rows.count(0) { all.push(Fortune { id: rows.int(0, i, 0) ?? 0, message: rows.text(0, i, 1) ?? "" }) }
-    all.push(Fortune { id: 0, message: "Additional fortune added at request time." })
-    all.sort_by { a, b => std.Ord.cmp(a.message, b.message) }
-    let out = "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>"
-    for f in all {
-        out.push("<tr><td>${f.id}</td><td>")
-        push_escaped(mut out, f.message)
-        out.push("</td></tr>")
+    let count = rows.count(0)
+    let total = count + 1
+    let order: Vec<u64> = Vec.with_capacity(total)
+    for i in 0..total { order.push(i) }
+    // Insertion sort over raw byte slices (zero str copies; UTF-8 byte order == code point order).
+    for i in 1..total {
+        let key_idx = order[i]
+        let key_msg = if key_idx == count { ADDED_FORTUNE } else { rows.cell(0, key_idx, 1) ?? b"" }
+        let j = i
+        while j > 0 {
+            let prev_idx = order[j - 1]
+            let prev_msg = if prev_idx == count { ADDED_FORTUNE } else { rows.cell(0, prev_idx, 1) ?? b"" }
+            if !bytes_less(key_msg, prev_msg) { break }
+            order[j] = prev_idx
+            j -= 1
+        }
+        order[j] = key_idx
     }
-    out.push("</table></body></html>")
-    page("text/html; charset=utf-8", move out)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_bytes(b"<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>")
+    for k in 0..total {
+        let idx = order[k]
+        let id = if idx == count { 0 } else { rows.int(0, idx, 0) ?? 0 }
+        let msg = if idx == count { ADDED_FORTUNE } else { rows.cell(0, idx, 1) ?? b"" }
+        out.push_bytes(b"<tr><td>")
+        out.push_i64(id)
+        out.push_bytes(b"</td><td>")
+        push_escaped_bytes(mut out, msg)
+        out.push_bytes(b"</td></tr>")
+    }
+    out.push_bytes(b"</table></body></html>")
+    bytes_page("text/html; charset=utf-8", move out)
 }
 
 layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { std.sys.Stdio } {
@@ -190,28 +231,46 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
         match call.route {
             R_DB => {
                 if rows.count(0) == 0 { return .Reply(http.Response.status(404)) }
-                .Reply(json_page(std.json.encode(World { id: rows.int(0, 0, 0) ?? 0, randomNumber: rows.int(0, 0, 1) ?? 0 })))
+                let (id, rn) = rows.int4_pair(0, 0) ?? (0, 0)
+                let out = std.bytes.Bytes.with_capacity(48)
+                push_world_json(mut out, id, rn)
+                .Reply(bytes_page("application/json", move out))
             }
             R_FORTUNES => .Reply(fortunes_page(rows)),
             R_UPDATES => {
-                let worlds: Vec<World> = Vec.with_capacity(call.carry_ints.len())
-                for i in 0..call.carry_ints.len() {
-                    worlds.push(World { id: rows.int(i, 0, 0) ?? 0, randomNumber: call.carry_ints[i].to_i64() })
+                let n = call.carry_ints.len()
+                let out = std.bytes.Bytes.with_capacity(n * 38 + 2)
+                out.push_byte('[')
+                for i in 0..n {
+                    if i > 0 { out.push_byte(',') }
+                    let id = match rows.int4_pair(i, 0) {
+                        .Some((x, _)) => x,
+                        .None => rows.int(i, 0, 0) ?? 0,
+                    }
+                    push_world_json(mut out, id, call.carry_ints[i].to_i64())
                 }
-                .Reply(json_page(std.json.encode(worlds)))
+                out.push_byte(']')
+                .Reply(bytes_page("application/json", move out))
             }
             _ => {
-                let worlds: Vec<World> = Vec.new()
-                for i in 0..how_many_asked(rows) { worlds.push(World { id: rows.int(i, 0, 0) ?? 0, randomNumber: rows.int(i, 0, 1) ?? 0 }) }
-                .Reply(json_page(std.json.encode(worlds)))
+                let n = how_many_asked(rows)
+                let out = std.bytes.Bytes.with_capacity(n * 38 + 2)
+                out.push_byte('[')
+                for i in 0..n {
+                    if i > 0 { out.push_byte(',') }
+                    let (id, rn) = rows.int4_pair(i, 0) ?? (0, 0)
+                    push_world_json(mut out, id, rn)
+                }
+                out.push_byte(']')
+                .Reply(bytes_page("application/json", move out))
             }
         }
     }
     fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
     fn trouble(what: str) { std.sys.Stdio.eprintln("bench: PostgreSQL: $what") }
     fn inline(req: http.Request) -> http.Response {
-        if req.route_id() == R_JSON { return json_page(std.json.encode(Message { message: "Hello, World!" })) }
-        page("text/plain", "Hello, World!")
+        if req.route_id() == R_JSON { return page("application/json", JSON_HELLO.clone()) }
+        page("text/plain", PLAIN_HELLO.clone())
     }
 }
 

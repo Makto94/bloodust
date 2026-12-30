@@ -123,7 +123,7 @@ Requests per second, same machine, same PostgreSQL 18, 256 connections, two core
 | Fortunes: read, sort, HTML | **57,161** | 13,812 | 4.1x |
 | 20 rows, 20 queries, one `Sync` each | **2,948** | 916 | 3.2x |
 
-The Blood server is [ours too](https://github.com/Makto94/blood-vs-rust): 16 threads that wait, 32 connections kept open.
+The Blood server is [ours too](https://github.com/Makto94/blood-vs-rust): 32 threads that wait, 32 connections kept open.
 
 **Against Rust**, over a Unix socket and over TCP. axum is the
 [TechEmpower](https://github.com/TechEmpower/FrameworkBenchmarks) entry with tokio-postgres and pipelining:

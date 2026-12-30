@@ -9,6 +9,17 @@ pub enum Next {
     Wait,
 }
 
+/// Outcome of the optional zero-allocation direct-write fast path [[App.answer_into]].
+@derive(Copy, Eq)
+pub enum DirectReply {
+    /// Response bytes were written straight into `tx`.
+    Written,
+    /// Defer to [[App.answer]] (no bytes were written to `tx`).
+    Fallback,
+    /// More queries were queued via `q.ask`; wait for PostgreSQL's next reply.
+    Wait,
+}
+
 /// An application. Its handlers run on the reactor threads and never wait, so they must not block.
 ///
 /// Routes added with [[on]] go through `ask` and, once PostgreSQL has replied, `answer`. Routes added with
@@ -27,6 +38,20 @@ pub shareable service App {
     fn trouble(what: str) -> ();
     /// A route that needs no database.
     fn inline(req: http.Request) -> http.Response;
+    /// Optional zero-allocation fast path for inline routes: write the complete HTTP/1.1 response into `tx`
+    /// and return `true`, or return `false` to fall back to [[App.inline]].
+    fn inline_into(_req: http.Request, mut _tx: std.bytes.Bytes, _date: [u8; 37], _keep_alive: bool, _is_head: bool) -> bool { false }
+    /// Optional zero-allocation fast path for database replies: write the complete HTTP/1.1 response into `tx`
+    /// and return `.Written`, queue more queries and return `.Wait`, or return `.Fallback` for [[App.answer]].
+    fn answer_into(
+        _call: Call,
+        _rows: Answers,
+        mut _q: Questions,
+        mut _tx: std.bytes.Bytes,
+        mut _scratch: std.bytes.Bytes,
+        _date: [u8; 37],
+        _keep_alive: bool,
+    ) -> DirectReply { .Fallback }
 }
 
 /// 503 for what may work in a moment, 504 for what took too long, 400 for a value PostgreSQL refused (SQLSTATE

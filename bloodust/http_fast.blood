@@ -93,11 +93,13 @@ fn is_db_policy(p: http.PolicySummary) -> bool {
 }
 
 @inline
+@overflow(wrap)
 priv fn ascii_lower(b: u8) -> u8 {
     if b >= 65 && b <= 90 { b + 32 } else { b }
 }
 
 @inline
+@overflow(wrap)
 priv fn match_ascii_ci(buf: [u8], off: u64, needle: str) -> bool {
     if off + needle.len() > buf.len() { return false }
     for i in 0..needle.len() {
@@ -107,6 +109,7 @@ priv fn match_ascii_ci(buf: [u8], off: u64, needle: str) -> bool {
 }
 
 @inline
+@overflow(wrap)
 priv fn trim_ows_start(buf: [u8], s: u64, e: u64) -> u64 {
     let i = s
     while i < e && (buf[i] == 32 || buf[i] == 9) { i += 1 }
@@ -114,12 +117,14 @@ priv fn trim_ows_start(buf: [u8], s: u64, e: u64) -> u64 {
 }
 
 @inline
+@overflow(wrap)
 priv fn trim_ows_end(buf: [u8], s: u64, e: u64) -> u64 {
     let i = e
     while i > s && (buf[i - 1] == 32 || buf[i - 1] == 9) { i -= 1 }
     i
 }
 
+@overflow(wrap)
 priv fn parse_method(buf: [u8], s: u64, e: u64) -> Option<http.Method> {
     let n = e - s
     if n == 3 {
@@ -155,6 +160,7 @@ priv fn parse_dec_u64(buf: [u8], s: u64, e: u64) -> Option<u64> {
 }
 
 /// Checks whether a `Connection` header value contains token `needle` (lowercase ASCII).
+@overflow(wrap)
 priv fn has_conn_token(buf: [u8], from: u64, e: u64, needle: str) -> bool {
     let s = from
     loop {
@@ -168,6 +174,7 @@ priv fn has_conn_token(buf: [u8], from: u64, e: u64, needle: str) -> bool {
 }
 
 @inline
+@overflow(wrap)
 priv fn find_cr_fast(buf: [u8], from: u64, to: u64) -> u64 {
     if to - from <= 128 {
         let i = from
@@ -181,6 +188,7 @@ priv fn find_cr_fast(buf: [u8], from: u64, to: u64) -> u64 {
 }
 
 @inline
+@overflow(wrap)
 priv fn find_byte_fast(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
     if to - from <= 128 {
         let i = from
@@ -194,6 +202,7 @@ priv fn find_byte_fast(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
 }
 
 /// Parses one HTTP/1.x request head (and waits for its `Content-Length` body) from `buf[at..]`.
+@overflow(wrap)
 fn parse_request(buf: [u8], at: u64, max_head: u64, max_headers: u64, max_body: u64) -> ParseResult {
     let total = buf.len()
     if at >= total { return .NeedMore }
@@ -340,6 +349,7 @@ priv fn is_bodyless_status(status: u16) -> bool {
 }
 
 @inline
+@overflow(wrap)
 priv fn push_len_fast(mut out: std.bytes.Bytes, n: u64) {
     if n < 10 {
         out.push_byte((48 + n).to_u8())
@@ -359,6 +369,7 @@ priv fn push_len_fast(mut out: std.bytes.Bytes, n: u64) {
 struct WriteFlags { keep_alive: bool, is_head: bool }
 
 /// Writes an `http.Response` straight into `out` with a 1-copy cached header prefix.
+@overflow(wrap)
 fn write_response(mut out: std.bytes.Bytes, res: http.Response, mut date: FastDate, flags: WriteFlags) {
     let keep_alive = flags.keep_alive
     let is_head = flags.is_head
@@ -461,6 +472,7 @@ fn write_response(mut out: std.bytes.Bytes, res: http.Response, mut date: FastDa
 }
 
 /// Fast path for status-only replies (204, 400, 404, 405, 503, 504, ...).
+@overflow(wrap)
 fn write_status_reply(mut out: std.bytes.Bytes, status: u16, allow: str, date_line: [u8; 37], keep_alive: bool) {
     let line = fast_status_line(status)
     if line.len() > 0 {

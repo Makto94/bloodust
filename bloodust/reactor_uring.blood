@@ -31,17 +31,21 @@ priv const UR_MAX_CQES: u32 = 2048
 priv const UR_FAST_TIMEOUT_NS: u64 = 1_000_000
 
 @inline
+@overflow(wrap)
 priv fn ur_ud(tag: u64, gen: u64, slot: u64) -> u64 {
     ((tag & 7) << UR_TAG_SHIFT) | ((gen & UR_GEN_MASK) << 32) | (slot & UR_SLOT_MASK)
 }
 
 @inline
+@overflow(wrap)
 priv fn ur_tag(ud: u64) -> u64 { (ud >> UR_TAG_SHIFT) & 7 }
 
 @inline
+@overflow(wrap)
 priv fn ur_slot(ud: u64) -> u64 { ud & UR_SLOT_MASK }
 
 @inline
+@overflow(wrap)
 priv fn ur_next_gen(mut next: u64) -> u64 {
     let g = next
     next = if g >= UR_GEN_MASK { 1 } else { g + 1 }
@@ -465,6 +469,7 @@ priv fn ur_check_retiring_pg(mut ctx: UrCtx, ud: u64, more: bool) -> bool needs 
     false
 }
 
+@overflow(wrap)
 priv fn ur_drain_all_cqes(
     mut ring: std.sys.Uring,
     mut ctx: UrCtx,

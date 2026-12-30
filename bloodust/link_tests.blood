@@ -305,6 +305,93 @@ test "a short parameter description is refused" {
     }
 }
 
+fn status_of(r: http.OffloadResult<http.Outcome>) -> u64 {
+    match r.value {
+        .Reply(response) => response.status.to_u64(),
+        _ => 0,
+    }
+}
+
+test "batch_sync coalesces read-only requests and closes batch before write" {
+    provide { std.sys.Net.Live, Mute } {
+        let s = Shard.new(Options { links: 1 })
+        s.links[0].phase = .Ready
+        s.links[0].edition = 1
+        s.links[0].batch_sync = true
+        s.questions = asking(1)
+        s.questions.read_only()
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        s.questions.ask(0, [.Int(2)])
+        s.questions.read_only()
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        s.questions.ask(0, [.Int(3)])
+        s.questions.read_only()
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        assert s.links[0].pending_sync && s.links[0].batch_count == 3
+        let .Some(e0) = s.links[0].entries.get(0) else { assert false }
+        let .Some(e1) = s.links[0].entries.get(1) else { assert false }
+        let .Some(e2) = s.links[0].entries.get(2) else { assert false }
+        assert !e0.ends_sync && !e1.ends_sync && !e2.ends_sync
+        // Write request closes preceding read-only batch with its own Sync first.
+        s.questions.ask(0, [.Int(99)])
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        assert !s.links[0].pending_sync && s.links[0].batch_count == 0
+        let .Some(e2b) = s.links[0].entries.get(2) else { assert false }
+        let .Some(e3b) = s.links[0].entries.get(3) else { assert false }
+        assert e2b.ends_sync && e3b.ends_sync
+        s.waiting = 4
+
+        // Simulate mid-batch error on entry 0: consumes 'Z', skips entries 1 and 2 as 503, then settles entry 3 cleanly!
+        frame(mut s.links[0].answers.data, 'E', b"SERROR\0C22000\0Mboom\0\0")
+        frame(mut s.links[0].answers.data, 'Z', b"I")
+        // Entry 3 (separate synced write) succeeds cleanly with 0 desync!
+        frame(mut s.links[0].answers.data, '2', b"")
+        frame(mut s.links[0].answers.data, 'C', b"SELECT 1\0")
+        frame(mut s.links[0].answers.data, 'Z', b"I")
+        assert s.settle(0, PACE, 1) == 4 && s.ready.len() == 4 && s.waiting == 0
+        assert !s.links[0].batch_skip
+        assert s.links[0].phase == .Ready
+        // Entry 0 -> 400 (SQLSTATE 22000), entries 1 & 2 -> 503 (Lost/skipped), entry 3 -> 500 (reached Mute.answer cleanly).
+        assert status_of(s.ready[0]) == 400 && status_of(s.ready[1]) == 503 && status_of(s.ready[2]) == 503 && status_of(s.ready[3]) == 500
+        assert s.links[0].entries.len() == 0
+    }
+}
+
+test "multi-query asked_buf slab preserves statement lists and compacts safely" {
+    let l = Link.new(1000)
+    l.phase = .Ready
+    l.edition = 1
+    let q = Questions.new([
+        Statement { params: [OID_INT4], columns: [.Int] },
+        Statement { params: [OID_INT4], columns: [.Int] },
+    ])
+    // Push 300 mixed multi-query (20 items) and single-query requests, popping older ones as we go.
+    for round in 0..300 {
+        if round % 3 == 0 {
+            q.ask(0, [.Int(round.to_i64())])
+        } else {
+            for k in 0..20 {
+                q.ask(k % 2, [.Int((round * 20 + k).to_i64())])
+            }
+        }
+        l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+        if l.entries.len() > 8 {
+            let .Some(front) = l.entries.front() else { assert false }
+            let want_parts: u64 = front.asked_count.to_u64()
+            for p in 0..want_parts {
+                frame(mut l.answers.data, '2', b"")
+                frame(mut l.answers.data, 'C', b"SELECT 1\0")
+            }
+            frame(mut l.answers.data, 'Z', b"I")
+            assert l.read_oldest() == .Whole
+            assert l.answers.parts() == want_parts
+            l.answers.forget()
+            let _ = l.entries.pop_front()
+        }
+    }
+    assert l.asked_buf.len() < 4096
+}
+
 test "past max_waiting a request is told at once" {
     let s = Shard.new(Options { links: 1 })
     let pace = Pace { quick: 1, max_waiting: 1, nap_step_ns: 1, nap_max_ns: 1 }

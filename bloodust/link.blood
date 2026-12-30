@@ -7,6 +7,7 @@ namespace bloodust
 priv const READ_MAX: u64 = 262_144
 priv const RETRY_NS: u64 = 100_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
+priv const MAX_BATCH_SYNC: u32 = 32
 
 /// One request that waits for PostgreSQL.
 pub struct Call {
@@ -21,13 +22,16 @@ pub struct Call {
 struct Entry {
     conn: http.ConnId,
     call: Call,
-    /// Inline statement index when `asked_count == 1` (zero heap allocation on `/db`, `/fortunes`).
+    /// Inline statement index when `asked_count == 1` (zero slab/heap work on `/db`, `/fortunes`).
     asked_one: u32,
     asked_count: u32,
-    asked_extra: Vec<u32>,
+    /// Logical start offset into `Link.asked_buf` (monotonically non-decreasing across FIFO entries).
+    asked_start: u64,
     due: u64,
     /// The edition of [[Questions.known]] its questions were written in.
     edition: u64,
+    /// Whether this entry is followed by a PostgreSQL `Sync` (`'S'`) frame on the wire.
+    ends_sync: bool,
 }
 
 @derive(Copy, Eq, Show)
@@ -63,6 +67,15 @@ struct Link {
     ask_at: u64,
     answers: Answers,
     entries: std.VecDeque<Entry>,
+    /// Flat FIFO slab for multi-query statement lists (`asked_count > 1`): zero heap alloc/free per request.
+    asked_buf: Vec<u32>,
+    asked_base: u64,
+    /// Opt-in cross-request read-only batching behind one `Sync` frame (default `false`: strict 1-Sync/req).
+    batch_sync: bool,
+    pending_sync: bool,
+    batch_count: u32,
+    /// True after a mid-batch `'E'` already consumed `'Z'`, until the batch's `ends_sync == true` entry is skipped.
+    batch_skip: bool,
     /// How many of the oldest entries were asked on a connection that is gone, and why.
     lost: u64,
     timed_out: bool,
@@ -74,7 +87,9 @@ struct Link {
 fn Link.new(timeout_ms: u64) -> Link {
     Link {
         timeout_ms, max_answer: 67_108_864, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
-        ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
+        ask: std.bytes.Bytes.with_capacity(65_536), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
+        asked_buf: Vec.with_capacity(4096), asked_base: 0,
+        batch_sync: false, pending_sync: false, batch_count: 0, batch_skip: false,
         lost: 0, timed_out: false, trouble: "", told: "",
     }
 }
@@ -85,6 +100,11 @@ fn Link.lose_all(mut l: Link) {
     l.timed_out = false
     l.ask.clear()
     l.ask_at = 0
+    l.asked_buf.clear()
+    l.asked_base = 0
+    l.pending_sync = false
+    l.batch_count = 0
+    l.batch_skip = false
 }
 
 /// Whether PostgreSQL sent a reply nobody asked for. Notices, settings and notifications may come at any time.
@@ -311,6 +331,7 @@ fn Link.exchange(mut l: Link, fd: std.os.Fd, target: Target, mut questions: Ques
     -> bool needs { std.sys.Net, std.sys.Random, crypto.Crypto } fails { Trouble } {
     let moved = false
     if l.phase == .Ready {
+        l.finish_batch()
         moved = send_some(fd, mut l.ask, mut l.ask_at)?
         if l.entries.len() == 0 { return moved }
         l.answers.compact()
@@ -429,6 +450,35 @@ fn Link.prepare(mut l: Link, target: Target) fails { pg.Error } {
     l.hello.push_bytes(out)
 }
 
+/// Reclaims dead prefix from `Link.asked_buf` when the FIFO queue is empty or the prefix exceeds threshold.
+priv fn Link.compact_asked(mut l: Link) {
+    if l.entries.len() == 0 {
+        if l.asked_buf.len() > 0 { l.asked_buf.clear() }
+        l.asked_base = 0
+        return
+    }
+    let .Some(front) = l.entries.front() else { return }
+    if front.asked_start <= l.asked_base { return }
+    let dead = front.asked_start - l.asked_base
+    if dead < 2048 && l.asked_buf.len() < 16_384 { return }
+    let live = if dead >= l.asked_buf.len() { 0 } else { l.asked_buf.len() - dead }
+    for i in 0..live { l.asked_buf[i] = l.asked_buf[i + dead] }
+    l.asked_buf.truncate(live)
+    l.asked_base = front.asked_start
+}
+
+/// Closes an open read-only batch by appending one `Sync` frame and marking its tail entry `ends_sync = true`.
+fn Link.finish_batch(mut l: Link) {
+    if !l.pending_sync { return }
+    l.ask.push_str("S\0\0\0\x04")
+    if l.entries.pop_back() is .Some(last) {
+        last.ends_sync = true
+        l.entries.push_back(move last)
+    }
+    l.pending_sync = false
+    l.batch_count = 0
+}
+
 /// Moves the questions of one request into the ledger.
 fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questions) {
     // Under a steady load the buffer is never empty: give back what has left.
@@ -436,18 +486,31 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
         l.ask.consume(l.ask_at)
         l.ask_at = 0
     }
-    l.ask.push_bytes(q.bytes.view_of())
-    l.ask.push_str("S\0\0\0\x04")
-    let n = q.asked.len()
-    let (asked_one, asked_extra): (u32, Vec<u32>) = if n == 1 {
-        (q.asked[0], Vec.new())
+    l.compact_asked()
+    let ends_sync: bool = if !l.batch_sync || !q.is_read_only {
+        if l.pending_sync { l.finish_batch() }
+        l.ask.push_bytes(q.bytes.view_of())
+        l.ask.push_str("S\0\0\0\x04")
+        true
     } else {
-        (0, std.mem.take(mut q.asked))
+        l.ask.push_bytes(q.bytes.view_of())
+        l.pending_sync = true
+        l.batch_count += 1
+        false
+    }
+    let n = q.asked.len()
+    let asked_start = l.asked_base + l.asked_buf.len()
+    let asked_one: u32 = if n == 1 {
+        q.asked[0]
+    } else {
+        for i in 0..n { l.asked_buf.push(q.asked[i]) }
+        0
     }
     l.entries.push_back(Entry {
-        conn, due, edition: q.edition, asked_one, asked_count: n.to_u32(), asked_extra,
+        conn, due, edition: q.edition, asked_one, asked_count: n.to_u32(), asked_start, ends_sync,
         call: Call { route, step: q.step, carry: std.mem.take(mut q.carry), carry_ints: std.mem.take(mut q.carry_ints) },
     })
+    if !ends_sync && l.batch_count >= MAX_BATCH_SYNC { l.finish_batch() }
     q.reset()
 }
 
@@ -455,6 +518,8 @@ fn Link.read_oldest(mut l: Link) -> Reading {
     let .Some(oldest) = l.entries.front() else { return .NotYet }
     if l.phase != .Ready { return .NotYet }
     if oldest.edition != l.edition { return .Broken }
-    if oldest.asked_count == 1 { return l.answers.read_on_one(oldest.asked_one) }
-    l.answers.read_on(oldest.asked_extra)
+    if oldest.asked_count == 1 { return l.answers.read_on_one_mode(oldest.asked_one, oldest.ends_sync) }
+    let rel = oldest.asked_start - l.asked_base
+    let end = rel + oldest.asked_count.to_u64()
+    l.answers.read_on_mode(l.asked_buf[rel..end], oldest.ends_sync)
 }

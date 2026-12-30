@@ -1,8 +1,9 @@
 # Local changes to vortex, so that it runs on this kernel and can also use a Unix socket. Run inside its checkout.
 set -e
 S=crates/vortex-server/src/server.rs
-# 1. This kernel (Ubuntu 6.8.0-155) refuses IORING_REGISTER_PBUF_RING with EINVAL whatever the arguments, so vortex
-#    stops at start. Each connection gets its own 4 KiB receive buffer instead of one borrowed from a shared ring.
+# 1. Ubuntu's 6.8 kernels from 6.8.0-135 refuse a valid IORING_REGISTER_PBUF_RING (Launchpad bug 2162843: the check on the
+#    reserved field is inverted), so vortex stops at start. Each connection gets its own 4 KiB receive buffer instead of one
+#    borrowed from a shared ring. Sending a nonzero reserved field also works, and was not measurably faster on /json.
 perl -0pi -e '
 s/    let buf_ring = ProvidedBufRing::new\(.*?\)\?;\n//s;
 s/struct Connection \{\n/struct Connection {\n    recv_buf: Vec<u8>,\n/;

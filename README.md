@@ -166,10 +166,22 @@ once, reads once and writes once for many of them. BlooDust packs them that way 
 - The rounds against vortex, and the first two rows against axum, ran just before the last fixes to reconnection. Five short
   rounds before and after those fixes showed no loss of speed.
 - With only two cores for PostgreSQL, sparing it matters most. A larger machine may give other ratios: not tried.
-- These are not official TechEmpower results. vortex did not start on this kernel, which refuses one io_uring feature:
-  [`vortex-local.sh`](bench/vortex-local.sh) replaces it with a buffer per connection, and adds Unix sockets, which
-  help it. Without the patch, on another kernel, vortex may be faster. It runs with 7 connections per thread: with one, like
-  BlooDust, it did 6,637 on the first row.
+- These are not official TechEmpower results. vortex did not start on this kernel, because Ubuntu's 6.8 build checks one
+  io_uring call the wrong way round. [`vortex-local.sh`](bench/vortex-local.sh) uses a buffer per connection instead, and
+  adds Unix sockets, which help it. It runs with 7 connections per thread: with one, like BlooDust, it did 6,637 on the
+  first row.
+- Correction, 31 December: we wrote that this kernel refuses that call. It accepts it with a nonzero reserved field. On
+  `/json`, vortex with its own shared buffers was not measurably faster than with our patch.
+
+**Why vortex wins `/json`.** Both servers on one core, 8 alternating rounds, processor time for one request:
+
+| | in the kernel | in the server | total |
+|---|---|---|---|
+| vortex, built without its profile-guided steps | 14.8 µs | 0.3 µs | 15.1 µs |
+| BlooDust | 14.9 µs | **3.3 µs** | 18.2 µs |
+
+The network work is the same. The gap is our own code and `pkg/http` around each request. Raw rounds:
+[`json-cpu-split.txt`](bench/results/json-cpu-split.txt).
 
 ## On a real site
 
@@ -239,7 +251,7 @@ cd bloodust/bench
 ./compare.sh down
 ```
 
-It needs Linux x86-64 with 6 cores, root and podman. On a kernel that accepts `IORING_REGISTER_PBUF_RING`, also try
+It needs Linux x86-64 with 6 cores, root and podman. On a kernel without that Ubuntu bug, also try
 vortex without our changes, over TCP (`vortex_7`): that number would be worth knowing. `URL="/queries?q=20"` changes the test. 
 `one-sync-per-query.sh` says how to build the variant used against axum. `checks` compares 6,400 answers with the table.
 

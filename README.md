@@ -66,8 +66,30 @@ part of the saving may come from the compiler. It was a mirror: no visitor has b
 
 You need Blood 0.0.28.
 
-```sh
-blood pkg add github:Makto94/bloodust@v0.1.0 --path bloodust
+Put this in `package.blood` with your own name, then run `blood pkg lock`. Blood wants every
+permission of a dependency written down:
+
+```blood
+Package {
+    name: "clubs"
+    entry: "clubs.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bloodust"
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.1.0", path: "bloodust" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["bloodust", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["bloodust", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["bloodust", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
 ```
 
 An application says which routes it has and which statements it uses. Each request is one function that asks, and one

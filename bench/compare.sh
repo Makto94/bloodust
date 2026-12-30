@@ -53,8 +53,8 @@ up)
   sql "select count(*), current_setting('server_version') from world"; sql "select id, randomnumber from world" > "$D/table.txt"
   podman run -d --name bloodust-wrk --network container:bloodust-pg --cpuset-cpus 4,5 --ulimit nofile=65536 -v $RUN:/run-dir:ro $IMG sleep infinity >/dev/null ;;
 build)
-  [ -d "$D/toolchain" ] || cp -a "$B/toolchain" "$D/toolchain"; mkdir -p "$D/bin" "$D/cache"
-  timeout 230 podman run --rm --name bloodust-build --cpuset-cpus 0-4 -v "$D:/w" -v "$D/..:/src" -v "$D/cache:/cache" -w /src -e BLOOD_CC=clang -e BLOOD_CACHE_DIR=/cache ${NATIVE:+-e BLOOD_CPU=native} $IMG sh -c "export PATH=/w/toolchain:\$PATH; blood build --release --lto thin -o /w/bin/${OUT:-dust} bench.main" </dev/null ;;
+  [ -d "$D/toolchain" ] || cp -a "$B/toolchain" "$D/toolchain"; C=$B/cache/bloodust; mkdir -p "$D/bin" "$C"
+  timeout 230 podman run --rm --name bloodust-build --cpuset-cpus 0-4 -v "$D:/w" -v "$D/..:/src" -v "$C:/cache" -w /src -e BLOOD_CC=clang -e BLOOD_CACHE_DIR=/cache ${NATIVE:+-e BLOOD_CPU=native} $IMG sh -c "export PATH=/w/toolchain:\$PATH; blood build --release --lto thin -o /w/bin/${OUT:-dust} bench.main" </dev/null ;;
 round) r=$2; shift 2; V=("$@"); n=${#V[@]}; for i in $(seq 0 $((n-1))); do measure "${V[$(((i+r-1)%n))]}" "$r"; done ;;
 checks) arm "$2"; sql "select id, randomnumber from world" > "$D/table.txt"; timeout 90 nsenter -t $PID -n python3 -I "$RUN/check.py" "$D/table.txt" || true; stop ;;
 down) for c in app wrk pg; do podman rm -f -t 0 bloodust-$c >/dev/null 2>&1 || true; done; rm -rf "$D/sock" ;;

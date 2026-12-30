@@ -27,10 +27,17 @@ struct Conn {
     stop_reading: bool,
     write_armed: bool,
     queued_tx: bool,
+    send_inflight: bool,
+    send_ud: u64,
+    recv_armed: bool,
+    recv_ud: u64,
+    closing: bool,
+    rearm_queued: bool,
     rx: std.bytes.Bytes,
     rx_at: u64,
     tx: std.bytes.Bytes,
     tx_sent: u64,
+    tx_next: std.bytes.Bytes,
     pending: Vec<PendingResp>,
     pending_head: u64,
     /// Keep-alive bit for the currently-front pending reply if it closes the connection.
@@ -41,8 +48,12 @@ fn Conn.new_empty() -> Conn {
     Conn {
         fd: -1, gen: 1, live: false, eof_read: false, close_after_send: false, stop_reading: false,
         write_armed: false, queued_tx: false,
-        rx: std.bytes.Bytes.new(), rx_at: 0,
-        tx: std.bytes.Bytes.new(), tx_sent: 0,
+        send_inflight: false, send_ud: 0,
+        recv_armed: false, recv_ud: 0,
+        closing: false, rearm_queued: false,
+        rx: std.bytes.Bytes.with_capacity(256), rx_at: 0,
+        tx: std.bytes.Bytes.with_capacity(512), tx_sent: 0,
+        tx_next: std.bytes.Bytes.new(),
         pending: Vec.new(),
         pending_head: 0,
         close_on_pending: 0,
@@ -59,6 +70,7 @@ struct Reactor {
     router: http.Router,
     date: FastDate,
     req: http.Request,
+    spans: [http.ParamSpan; 16],
     conns: Vec<Conn>,
     free: Vec<u32>,
     open: u64,
@@ -131,6 +143,7 @@ priv fn Reactor.new(
     Reactor {
         shard, target, pace, router, date,
         req: empty_request(),
+        spans: [http.ParamSpan { off: 0, len: 0 }; 16],
         conns: Vec.with_capacity(256),
         free: Vec.with_capacity(64),
         open: 0,
@@ -157,14 +170,14 @@ priv fn Reactor.take_buf(mut r: Reactor) -> std.bytes.Bytes {
     std.bytes.Bytes.with_capacity(512)
 }
 
-priv fn Reactor.put_buf(mut r: Reactor, move b: std.bytes.Bytes) {
+fn Reactor.put_buf(mut r: Reactor, move b: std.bytes.Bytes) {
     if r.buf_pool.len() < 128 && b.len() <= 65_536 {
         b.clear()
         r.buf_pool.push(move b)
     }
 }
 
-priv fn Reactor.mark_tx(mut r: Reactor, slot: u32) {
+fn Reactor.mark_tx(mut r: Reactor, slot: u32) {
     let idx = slot.to_u64()
     if !r.conns[idx].queued_tx && r.conns[idx].live {
         r.conns[idx].queued_tx = true
@@ -176,18 +189,22 @@ priv fn Reactor.conn_wants_close(c: Conn) -> bool {
     c.eof_read || c.close_after_send
 }
 
-priv fn Reactor.conn_drained(c: Conn) -> bool {
-    conn_pending_len(c) == 0 && c.tx_sent >= c.tx.len()
+fn Reactor.conn_drained(c: Conn) -> bool {
+    conn_pending_len(c) == 0 && c.tx_sent >= c.tx.len() && c.tx_next.len() == 0 && !c.send_inflight
 }
 
 priv fn Reactor.emit_immediate(mut r: Reactor, slot: u32, res: http.Response, keep_alive: bool, is_head: bool) {
     let idx = slot.to_u64()
     if conn_pending_len(r.conns[idx]) == 0 {
-        write_response(mut r.conns[idx].tx, res, r.date.line, keep_alive, is_head)
-        r.mark_tx(slot)
+        if r.conns[idx].send_inflight {
+            write_response(mut r.conns[idx].tx_next, res, mut r.date, keep_alive, is_head)
+        } else {
+            write_response(mut r.conns[idx].tx, res, mut r.date, keep_alive, is_head)
+            r.mark_tx(slot)
+        }
     } else {
         let b = r.take_buf()
-        write_response(mut b, res, r.date.line, keep_alive, is_head)
+        write_response(mut b, res, mut r.date, keep_alive, is_head)
         r.conns[idx].pending.push(.Ready { bytes: move b })
     }
 }
@@ -195,8 +212,12 @@ priv fn Reactor.emit_immediate(mut r: Reactor, slot: u32, res: http.Response, ke
 priv fn Reactor.emit_status_immediate(mut r: Reactor, slot: u32, status: u16, allow: str, keep_alive: bool) {
     let idx = slot.to_u64()
     if conn_pending_len(r.conns[idx]) == 0 {
-        write_status_reply(mut r.conns[idx].tx, status, allow, r.date.line, keep_alive)
-        r.mark_tx(slot)
+        if r.conns[idx].send_inflight {
+            write_status_reply(mut r.conns[idx].tx_next, status, allow, r.date.line, keep_alive)
+        } else {
+            write_status_reply(mut r.conns[idx].tx, status, allow, r.date.line, keep_alive)
+            r.mark_tx(slot)
+        }
     } else {
         let b = r.take_buf()
         write_status_reply(mut b, status, allow, r.date.line, keep_alive)
@@ -226,16 +247,20 @@ priv fn Reactor.flush_pending_front(mut r: Reactor, slot: u32) {
     let moved = false
     loop {
         let .Some(bytes) = r.pop_front_ready(idx) else { break }
-        r.conns[idx].tx.push_bytes(bytes.view_of())
+        if r.conns[idx].send_inflight {
+            r.conns[idx].tx_next.push_bytes(bytes.view_of())
+        } else {
+            r.conns[idx].tx.push_bytes(bytes.view_of())
+        }
         r.put_buf(move bytes)
         moved = true
     }
-    if moved { r.mark_tx(slot) }
+    if moved && !r.conns[idx].send_inflight { r.mark_tx(slot) }
 }
 
 priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: http.Response) {
     let idx = conn.slot.to_u64()
-    if idx >= r.conns.len() || !r.conns[idx].live || r.conns[idx].gen != conn.gen { return }
+    if idx >= r.conns.len() || !r.conns[idx].live || r.conns[idx].closing || r.conns[idx].gen != conn.gen { return }
     let head = r.conns[idx].pending_head
     let plen = conn_pending_len(r.conns[idx])
     if plen == 1 {
@@ -243,8 +268,12 @@ priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: 
             r.conns[idx].pending.clear()
             r.conns[idx].pending_head = 0
             let k = !(r.conns[idx].close_on_pending == seq)
-            write_response(mut r.conns[idx].tx, res, r.date.line, k, false)
-            r.mark_tx(conn.slot)
+            if r.conns[idx].send_inflight {
+                write_response(mut r.conns[idx].tx_next, res, mut r.date, k, false)
+            } else {
+                write_response(mut r.conns[idx].tx, res, mut r.date, k, false)
+                r.mark_tx(conn.slot)
+            }
             return
         }
     }
@@ -258,7 +287,7 @@ priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: 
     if found_at == std.u64.MAX { return }
     let k = !(r.conns[idx].close_on_pending == seq)
     let b = r.take_buf()
-    write_response(mut b, res, r.date.line, k, false)
+    write_response(mut b, res, mut r.date, k, false)
     r.conns[idx].pending[found_at] = .Ready { bytes: move b }
     if found_at == head { r.flush_pending_front(conn.slot) }
 }
@@ -314,7 +343,7 @@ priv fn Reactor.follow_db(
     r.shard.questions.reset()
 }
 
-priv fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net } {
+fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net } {
     let settled: u64 = 0
     while r.shard.links[at].entries.len() > 0 {
         let gone = r.shard.links[at].lost > 0
@@ -359,7 +388,7 @@ priv fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys
     settled
 }
 
-priv fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net } {
+fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net } {
     let idx = slot.to_u64()
     while r.conns[idx].live && !r.conns[idx].stop_reading {
         let parsed = parse_request(
@@ -383,12 +412,11 @@ priv fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.
                     r.conns[idx].close_after_send = true
                     r.conns[idx].stop_reading = true
                 }
-                let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
                 let target_bytes = r.conns[idx].rx.view_range(
                     h.target_off.to_u64(),
                     h.target_off.to_u64() + h.target_len.to_u64(),
                 )
-                let matched = r.router.match_target_bytes(h.method, target_bytes, mut spans)
+                let matched = r.router.match_target_bytes(h.method, target_bytes, mut r.spans)
                 match matched {
                     .BadTarget => {
                         r.emit_status_immediate(slot, 400, "", keep_alive)
@@ -427,8 +455,8 @@ priv fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.
                         r.req.param_count = param_count
                         for pi in 0..param_count.to_u64() {
                             r.req.params[pi] = std.bytes.Span {
-                                off: h.target_off + spans[pi].off,
-                                len: spans[pi].len,
+                                off: h.target_off + r.spans[pi].off,
+                                len: r.spans[pi].len,
                             }
                         }
                         r.req.route_id = route_id
@@ -461,7 +489,7 @@ priv fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.
     }
 }
 
-priv fn Reactor.alloc_conn(mut r: Reactor, fd: i32) -> u32 {
+fn Reactor.alloc_conn(mut r: Reactor, fd: i32) -> u32 {
     let slot: u32 = if r.free.try_pop() is .Some(s) { s } else {
         let s = r.conns.len().to_u32()
         r.conns.push(Conn.new_empty())
@@ -475,10 +503,17 @@ priv fn Reactor.alloc_conn(mut r: Reactor, fd: i32) -> u32 {
     r.conns[idx].stop_reading = false
     r.conns[idx].write_armed = false
     r.conns[idx].queued_tx = false
+    r.conns[idx].send_inflight = false
+    r.conns[idx].send_ud = 0
+    r.conns[idx].recv_armed = false
+    r.conns[idx].recv_ud = 0
+    r.conns[idx].closing = false
+    r.conns[idx].rearm_queued = false
     r.conns[idx].rx.clear()
     r.conns[idx].rx_at = 0
     r.conns[idx].tx.clear()
     r.conns[idx].tx_sent = 0
+    r.conns[idx].tx_next.clear()
     r.conns[idx].pending.clear()
     r.conns[idx].pending_head = 0
     r.conns[idx].close_on_pending = 0
@@ -486,7 +521,7 @@ priv fn Reactor.alloc_conn(mut r: Reactor, fd: i32) -> u32 {
     slot
 }
 
-priv fn Reactor.free_conn_slot(mut r: Reactor, slot: u32) needs { std.sys.Net } {
+fn Reactor.free_conn_slot(mut r: Reactor, slot: u32) needs { std.sys.Net } {
     let idx = slot.to_u64()
     if !r.conns[idx].live { return }
     let fd = r.conns[idx].fd
@@ -497,12 +532,19 @@ priv fn Reactor.free_conn_slot(mut r: Reactor, slot: u32) needs { std.sys.Net } 
     r.conns[idx].live = false
     r.conns[idx].write_armed = false
     r.conns[idx].queued_tx = false
+    r.conns[idx].send_inflight = false
+    r.conns[idx].send_ud = 0
+    r.conns[idx].recv_armed = false
+    r.conns[idx].recv_ud = 0
+    r.conns[idx].closing = false
+    r.conns[idx].rearm_queued = false
     let ng = r.conns[idx].gen
     r.conns[idx].gen = if ng >= 0x7fff_ffff { 1 } else { ng + 1 }
     r.conns[idx].rx.clear()
     r.conns[idx].rx_at = 0
     r.conns[idx].tx.clear()
     r.conns[idx].tx_sent = 0
+    r.conns[idx].tx_next.clear()
     while r.conns[idx].pending.try_pop() is .Some(p) {
         if p is .Ready { bytes } { r.put_buf(move bytes) }
     }
@@ -898,9 +940,14 @@ fn run_unified_reactor(target: Target, options: Options, stop: std.sync.WaitFlag
 
     let now_ns = std.sys.Clock.now()
     let reactor = Reactor.new(move shard, target.clone(), options, move router, now_ns)
+    let lraw = std.os.into_raw(move listener)
+    let maybe_ring = open_uring_for(lraw)
     scope {
         let dialing = fork { dial_for(target.path, dialer) }
-        let ended = try reactor.run_poll(move listener, dialer, stop, over)
+        let ended = match move maybe_ring {
+            .Some(ring) => try reactor.run_uring(move ring, lraw, dialer, stop, over),
+            .None => try reactor.run_poll(std.os.from_raw(lraw), dialer, stop, over),
+        }
         std.tasks.Task.cancel(move dialing)
         if ended is .Err(e) { fail Stopped { reason: e.reason.clone() } }
     }

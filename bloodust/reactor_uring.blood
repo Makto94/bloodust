@@ -1,0 +1,860 @@
+/// Unified single-thread-per-core Linux `io_uring` backend for BlooDust's reactor.
+///
+/// Both HTTP sockets and PostgreSQL links live in ONE `std.sys.Uring` instance:
+/// - HTTP recv: multishot provided-buffer `push_recv_mshot` (immediate `recycle_buf`, `-ENOBUFS` fallback)
+/// - HTTP send: batched `push_send` with `tx` buffer recycling (0 `sendto` syscalls on hot path)
+/// - PG recv: `push_recv_mshot` on Unix/TCP PG socket (auto-falls back to `push_poll_mshot` + single `recv_upto` if unsupported)
+/// - PG send: 1 coalesced `send_from` per CQE batch (zero `nanosleep`, zero `eventfd`)
+namespace bloodust
+
+priv const UR_TAG_SHIFT: u64 = 58
+priv const UR_TAG_ACCEPT: u64 = 0
+priv const UR_TAG_HTTP_RECV: u64 = 1
+priv const UR_TAG_HTTP_SEND: u64 = 2
+priv const UR_TAG_PG_RECV: u64 = 3
+priv const UR_TAG_PG_POLL: u64 = 4
+priv const UR_TAG_TIMEOUT: u64 = 5
+priv const UR_TAG_CANCEL: u64 = 6
+priv const UR_GEN_MASK: u64 = 0x03ff_ffff
+priv const UR_SLOT_MASK: u64 = 0xffff_ffff
+
+priv const UR_ERR_EINVAL: i32 = -22
+priv const UR_ERR_EINTR: i32 = -4
+priv const UR_ERR_EAGAIN: i32 = -11
+priv const UR_ERR_ETIME: i32 = -62
+priv const UR_ERR_EOPNOTSUPP: i32 = -95
+priv const UR_ERR_ENOBUFS: i32 = -105
+priv const UR_ERR_ECANCELED: i32 = -125
+priv const UR_POLL_HUP_MASK: u32 = 0x2010
+priv const UR_POLL_ERR: u32 = 0x0008
+priv const UR_MAX_CQES: u32 = 2048
+priv const UR_FAST_TIMEOUT_NS: u64 = 1_000_000
+
+@inline
+priv fn ur_ud(tag: u64, gen: u64, slot: u64) -> u64 {
+    ((tag & 7) << UR_TAG_SHIFT) | ((gen & UR_GEN_MASK) << 32) | (slot & UR_SLOT_MASK)
+}
+
+@inline
+priv fn ur_tag(ud: u64) -> u64 { (ud >> UR_TAG_SHIFT) & 7 }
+
+@inline
+priv fn ur_slot(ud: u64) -> u64 { ud & UR_SLOT_MASK }
+
+@inline
+priv fn ur_next_gen(mut next: u64) -> u64 {
+    let g = next
+    next = if g >= UR_GEN_MASK { 1 } else { g + 1 }
+    g
+}
+
+fn open_uring_for(lraw: i32) -> Option<std.sys.Uring> needs { std.sys.Net } {
+    if !std.os.linux() { return .None }
+    let tmp = std.os.from_raw(lraw)
+    defer { let _ = std.os.into_raw(move tmp) }
+    match std.sys.Net.native_fd(tmp) {
+        .Some(lnat) => std.sys.Uring.open(lnat),
+        .None => .None,
+    }
+}
+
+priv fn ur_flush_sq(mut ring: std.sys.Uring) {
+    if ring.sq_pending_count() > 0 { let _ = ring.submit_and_wait(0) }
+}
+
+priv fn ur_close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+}
+
+priv fn ur_tune(ring: std.sys.Uring, fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    match std.sys.Net.native_fd(f) {
+        .Some(nat) => ring.tune_tcp(nat),
+        .None => {}
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn ur_shutdown_rdwr(ring: std.sys.Uring, fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    match std.sys.Net.native_fd(f) {
+        .Some(nat) => ring.shutdown_rdwr(nat),
+        .None => {}
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn ur_push_accept_fd(mut ring: std.sys.Uring, lraw: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(lraw)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(nat) => ring.push_accept(nat, ud),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn ur_push_recv_fd(mut ring: std.sys.Uring, fd: i32, ud: u64) -> bool needs { std.sys.Net } {
+    if fd < 0 { return false }
+    let f = std.os.from_raw(fd)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(nat) => {
+            if ring.push_recv_mshot(nat, ud) { true }
+            else {
+                ur_flush_sq(mut ring)
+                ring.push_recv_mshot(nat, ud)
+            }
+        }
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn ur_push_poll_fd(mut ring: std.sys.Uring, fd: i32, ud: u64) -> bool needs { std.sys.Net } {
+    if fd < 0 { return false }
+    let f = std.os.from_raw(fd)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(nat) => {
+            if ring.push_poll_mshot(nat, ud) { true }
+            else {
+                ur_flush_sq(mut ring)
+                ring.push_poll_mshot(nat, ud)
+            }
+        }
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn ur_cancel(mut ring: std.sys.Uring, mut pending_cancel: Vec<u64>, target_ud: u64) {
+    let cud = ur_ud(UR_TAG_CANCEL, 0, 0)
+    let t = ur_tag(target_ud)
+    let ok = if t == UR_TAG_HTTP_RECV || t == UR_TAG_PG_RECV {
+        ring.push_cancel_recv(target_ud, cud)
+    } else if t == UR_TAG_ACCEPT {
+        ring.push_cancel_accept(target_ud, cud)
+    } else if t == UR_TAG_HTTP_SEND {
+        ring.push_cancel_send(target_ud, cud)
+    } else {
+        ring.push_cancel_raw(target_ud, cud)
+    }
+    if ok { return }
+    ur_flush_sq(mut ring)
+    let ok2 = if t == UR_TAG_HTTP_RECV || t == UR_TAG_PG_RECV {
+        ring.push_cancel_recv(target_ud, cud)
+    } else if t == UR_TAG_ACCEPT {
+        ring.push_cancel_accept(target_ud, cud)
+    } else if t == UR_TAG_HTTP_SEND {
+        ring.push_cancel_send(target_ud, cud)
+    } else {
+        ring.push_cancel_raw(target_ud, cud)
+    }
+    if !ok2 { pending_cancel.push(target_ud) }
+}
+
+@derive(Copy)
+struct RetiringFd { fd: i32, ud: u64 }
+
+struct UrCtx {
+    gen_next: u64,
+    accept_armed: bool,
+    accept_ud: u64,
+    accept_cancel_sent: bool,
+    timeout_armed: bool,
+    timeout_ud: u64,
+    pending_rearm: Vec<u32>,
+    pending_cancel: Vec<u64>,
+    pg_recv_armed: Vec<bool>,
+    pg_recv_ud: Vec<u64>,
+    pg_use_poll: Vec<bool>,
+    pg_need_write: Vec<bool>,
+    pg_retiring: Vec<RetiringFd>,
+}
+
+priv fn UrCtx.new(nlinks: u64) -> UrCtx {
+    let pg_recv_armed: Vec<bool> = Vec.with_capacity(nlinks)
+    let pg_recv_ud: Vec<u64> = Vec.with_capacity(nlinks)
+    let pg_use_poll: Vec<bool> = Vec.with_capacity(nlinks)
+    let pg_need_write: Vec<bool> = Vec.with_capacity(nlinks)
+    for _ in 0..nlinks {
+        pg_recv_armed.push(false)
+        pg_recv_ud.push(0)
+        pg_use_poll.push(false)
+        pg_need_write.push(false)
+    }
+    UrCtx {
+        gen_next: 1,
+        accept_armed: false, accept_ud: 0, accept_cancel_sent: false,
+        timeout_armed: false, timeout_ud: 0,
+        pending_rearm: Vec.with_capacity(64),
+        pending_cancel: Vec.with_capacity(32),
+        pg_recv_armed, pg_recv_ud, pg_use_poll, pg_need_write,
+        pg_retiring: Vec.new(),
+    }
+}
+
+priv fn ur_arm_accept(mut ring: std.sys.Uring, mut ctx: UrCtx, r: Reactor, lraw: i32) needs { std.sys.Net } {
+    if !r.running || r.draining || ctx.accept_armed { return }
+    let g = ur_next_gen(mut ctx.gen_next)
+    let ud = ur_ud(UR_TAG_ACCEPT, g, 0)
+    if ur_push_accept_fd(mut ring, lraw, ud) {
+        ctx.accept_armed = true
+        ctx.accept_ud = ud
+        ctx.accept_cancel_sent = false
+        return
+    }
+    ur_flush_sq(mut ring)
+    if ur_push_accept_fd(mut ring, lraw, ud) {
+        ctx.accept_armed = true
+        ctx.accept_ud = ud
+        ctx.accept_cancel_sent = false
+    }
+}
+
+priv fn ur_arm_http_recv(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, slot: u32) needs { std.sys.Net } {
+    let idx = slot.to_u64()
+    if idx >= r.conns.len() || !r.conns[idx].live || r.conns[idx].closing || r.conns[idx].eof_read || r.conns[idx].stop_reading { return }
+    if r.conns[idx].recv_armed { return }
+    let g = ur_next_gen(mut ctx.gen_next)
+    let ud = ur_ud(UR_TAG_HTTP_RECV, g, idx)
+    if ur_push_recv_fd(mut ring, r.conns[idx].fd, ud) {
+        r.conns[idx].recv_armed = true
+        r.conns[idx].recv_ud = ud
+        r.conns[idx].rearm_queued = false
+    } else if !r.conns[idx].rearm_queued {
+        r.conns[idx].rearm_queued = true
+        ctx.pending_rearm.push(slot)
+    }
+}
+
+priv fn ur_arm_pg_recv(mut ring: std.sys.Uring, mut ctx: UrCtx, r: Reactor, at: u64) needs { std.sys.Net } {
+    let fd = r.shard.links[at].fd
+    if fd < 0 || ctx.pg_recv_armed[at] { return }
+    let g = ur_next_gen(mut ctx.gen_next)
+    if ctx.pg_use_poll[at] {
+        let ud = ur_ud(UR_TAG_PG_POLL, g, at)
+        if ur_push_poll_fd(mut ring, fd, ud) {
+            ctx.pg_recv_armed[at] = true
+            ctx.pg_recv_ud[at] = ud
+        }
+    } else {
+        let ud = ur_ud(UR_TAG_PG_RECV, g, at)
+        if ur_push_recv_fd(mut ring, fd, ud) {
+            ctx.pg_recv_armed[at] = true
+            ctx.pg_recv_ud[at] = ud
+        }
+    }
+}
+
+priv fn ur_hang_up_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, at: u64) needs { std.sys.Net } {
+    let fd = r.shard.links[at].fd
+    if fd >= 0 && ctx.pg_recv_armed[at] {
+        let ud = ctx.pg_recv_ud[at]
+        ur_shutdown_rdwr(ring, fd)
+        ur_cancel(mut ring, mut ctx.pending_cancel, ud)
+        ctx.pg_retiring.push(RetiringFd { fd, ud })
+        ctx.pg_recv_armed[at] = false
+        ctx.pg_recv_ud[at] = 0
+        ctx.pg_need_write[at] = false
+        r.shard.links[at].fd = -1
+        r.shard.links[at].drop_all(r.now_ns)
+        return
+    }
+    ctx.pg_recv_armed[at] = false
+    ctx.pg_recv_ud[at] = 0
+    ctx.pg_need_write[at] = false
+    r.shard.links[at].hang_up(r.now_ns)
+}
+
+priv fn ur_begin_close_conn(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, slot: u32) needs { std.sys.Net } {
+    let idx = slot.to_u64()
+    if idx >= r.conns.len() || !r.conns[idx].live { return }
+    if !r.conns[idx].closing {
+        r.conns[idx].closing = true
+        r.conns[idx].stop_reading = true
+        ur_shutdown_rdwr(ring, r.conns[idx].fd)
+        if r.conns[idx].recv_armed {
+            ur_cancel(mut ring, mut ctx.pending_cancel, r.conns[idx].recv_ud)
+        }
+        if r.conns[idx].send_inflight {
+            ur_cancel(mut ring, mut ctx.pending_cancel, r.conns[idx].send_ud)
+        }
+    }
+    if !r.conns[idx].recv_armed && !r.conns[idx].send_inflight {
+        r.free_conn_slot(slot)
+    }
+}
+
+priv fn ur_maybe_finish_close(mut r: Reactor, slot: u32) needs { std.sys.Net } {
+    let idx = slot.to_u64()
+    if idx >= r.conns.len() || !r.conns[idx].live || !r.conns[idx].closing { return }
+    if !r.conns[idx].recv_armed && !r.conns[idx].send_inflight {
+        r.free_conn_slot(slot)
+    }
+}
+
+priv fn ur_kick_http_send(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, slot: u32) needs { std.sys.Net } {
+    let idx = slot.to_u64()
+    if idx >= r.conns.len() || !r.conns[idx].live || r.conns[idx].closing || r.conns[idx].send_inflight { return }
+    if r.conns[idx].tx_sent >= r.conns[idx].tx.len() {
+        if r.conns[idx].tx_next.len() > 0 {
+            r.conns[idx].tx.clear()
+            r.conns[idx].tx_sent = 0
+            std.mem.swap(mut r.conns[idx].tx, mut r.conns[idx].tx_next)
+        } else {
+            if (r.conns[idx].eof_read || r.conns[idx].close_after_send) && Reactor.conn_drained(r.conns[idx]) {
+                ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+            }
+            return
+        }
+    }
+    let from = r.conns[idx].tx_sent
+    let tx_owned = std.mem.replace<std.bytes.Bytes>(mut r.conns[idx].tx, std.bytes.Bytes.new())
+    let g = ur_next_gen(mut ctx.gen_next)
+    let ud = ur_ud(UR_TAG_HTTP_SEND, g, idx)
+    let f = std.os.from_raw(r.conns[idx].fd)
+    let pushed = match std.sys.Net.native_fd(f) {
+        .Some(nat) => ring.push_send(nat, move tx_owned, from, ud),
+        .None => std.sys.UringSendPush.Empty { buf: move tx_owned },
+    }
+    let _ = std.os.into_raw(move f)
+    match move pushed {
+        .Queued => {
+            r.conns[idx].send_inflight = true
+            r.conns[idx].send_ud = ud
+        }
+        .Empty { buf } => {
+            r.conns[idx].tx = move buf
+            r.conns[idx].tx.clear()
+            r.conns[idx].tx_sent = 0
+        }
+        .Full { buf } => {
+            r.conns[idx].tx = move buf
+            ur_flush_sq(mut ring)
+            r.mark_tx(slot)
+        }
+    }
+}
+
+priv fn ur_flush_pg_writes(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor) needs { std.sys.Net } {
+    for at in 0..r.shard.links.len() {
+        if r.shard.links[at].fd < 0 || r.shard.links[at].phase == .Down || r.shard.links[at].phase == .Dialing {
+            ctx.pg_need_write[at] = false
+            continue
+        }
+        let is_ready = r.shard.links[at].phase == .Ready
+        let unsent = if is_ready {
+            r.shard.links[at].ask.len() - r.shard.links[at].ask_at
+        } else {
+            r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+        }
+        if unsent == 0 {
+            ctx.pg_need_write[at] = false
+            continue
+        }
+        let fd = std.os.from_raw(r.shard.links[at].fd)
+        let res = if is_ready {
+            try { send_some(fd, mut r.shard.links[at].ask, mut r.shard.links[at].ask_at)? }
+        } else {
+            try { send_some(fd, mut r.shard.links[at].hello, mut r.shard.links[at].hello_at)? }
+        }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Err(e) => {
+                r.shard.links[at].trouble = e.text.clone()
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            }
+            .Ok(_) => {
+                let rem = if is_ready {
+                    r.shard.links[at].ask.len() - r.shard.links[at].ask_at
+                } else {
+                    r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+                }
+                ctx.pg_need_write[at] = rem > 0
+            }
+        }
+    }
+}
+
+priv fn ur_after_pg_data(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, at: u64)
+    needs { App, std.sys.Net, std.sys.Random, crypto.Crypto } {
+    if r.shard.links[at].answers.data.len() > r.target.max_answer {
+        r.shard.links[at].trouble = "an answer is larger than Options.max_answer"
+        ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+        return
+    }
+    if r.shard.links[at].phase != .Ready {
+        let hs = try r.shard.links[at].shake_hands(r.target, mut r.shard.questions)
+        if hs is .Err(e) {
+            r.shard.links[at].trouble = std.text.show(e)
+            ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            return
+        }
+        if r.shard.links[at].phase == .Ready {
+            r.shard.leave_outdated(r.now_ns)
+            for j in 0..r.shard.links.len() {
+                if r.shard.links[j].fd < 0 && ctx.pg_recv_armed[j] {
+                    ctx.pg_recv_armed[j] = false
+                }
+            }
+        }
+    }
+    let _ = r.settle_link(at)
+    r.shard.tell(at)
+}
+
+priv fn ur_housekeep_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, dialer: Dialer)
+    needs { App, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    while dialer.made.try_recv() is .Ok(dialed) {
+        r.shard.links[dialed.at].adopt(r.target, dialed, r.now_ns)
+        ur_arm_pg_recv(mut ring, mut ctx, r, dialed.at)
+    }
+    for at in 0..r.shard.links.len() {
+        let phase = r.shard.links[at].phase
+        if phase == .Down && (r.shard.waiting > 0 || r.shard.links[at].entries.len() > 0) {
+            if r.now_ns < r.shard.links[at].retry_at {
+                r.shard.links[at].lose_all()
+            } else if r.target.path.len() == 0 {
+                r.shard.links[at].dial(r.target, r.now_ns)
+                ur_arm_pg_recv(mut ring, mut ctx, r, at)
+            } else {
+                r.shard.links[at].phase = .Dialing
+                let _ = dialer.wanted.try_send(at)
+            }
+        } else if phase != .Ready && phase != .Down && phase != .Dialing {
+            if r.shard.links[at].oldest_is_late(r.now_ns) {
+                r.shard.links[at].lose_all()
+                r.shard.links[at].timed_out = true
+            }
+            if r.now_ns >= r.shard.links[at].give_up_at {
+                r.shard.links[at].trouble = "PostgreSQL did not answer within ${r.target.connect_ms} ms"
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            }
+        } else if phase == .Ready && r.shard.links[at].oldest_is_late(r.now_ns) {
+            r.shard.links[at].trouble = "PostgreSQL did not answer within ${r.shard.links[at].timeout_ms} ms"
+            ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            r.shard.links[at].timed_out = true
+        }
+        if r.shard.links[at].lost > 0 {
+            let _ = r.settle_link(at)
+        }
+        r.shard.tell(at)
+        if r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
+            ur_arm_pg_recv(mut ring, mut ctx, r, at)
+        }
+    }
+}
+
+priv fn ur_check_retiring_pg(mut ctx: UrCtx, ud: u64, more: bool) -> bool needs { std.sys.Net } {
+    for i in 0..ctx.pg_retiring.len() {
+        if ctx.pg_retiring[i].ud == ud {
+            if !more {
+                ur_close_raw(ctx.pg_retiring[i].fd)
+                let last = ctx.pg_retiring.len() - 1
+                if i < last { ctx.pg_retiring[i] = ctx.pg_retiring[last] }
+                let _ = ctx.pg_retiring.try_pop()
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn ur_drain_all_cqes(
+    mut ring: std.sys.Uring,
+    mut ctx: UrCtx,
+    mut r: Reactor,
+    lraw: i32,
+) -> u32 needs { App, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
+    let count: u32 = 0
+    while count < UR_MAX_CQES {
+        let cqe = ring.pop_cqe()
+        if !cqe.ok { break }
+        count += 1
+        let tag = ur_tag(cqe.user_data)
+        let slot_u64 = ur_slot(cqe.user_data)
+        let more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0
+        let has_buf = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0
+
+        if tag == UR_TAG_HTTP_SEND {
+            let tx_buf = if has_buf {
+                let b = if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
+                ring.recycle_buf((cqe.flags >> 16).to_u16())
+                b
+            } else {
+                if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
+            }
+            let slot = slot_u64.to_u32()
+            let idx = slot_u64
+            if idx >= r.conns.len() || !r.conns[idx].live || !r.conns[idx].send_inflight || r.conns[idx].send_ud != cqe.user_data {
+                r.put_buf(move tx_buf)
+                continue
+            }
+            r.conns[idx].send_inflight = false
+            r.conns[idx].send_ud = 0
+            if r.conns[idx].closing {
+                r.put_buf(move tx_buf)
+                ur_maybe_finish_close(mut r, slot)
+                continue
+            }
+            if cqe.res == UR_ERR_EAGAIN || cqe.res == UR_ERR_EINTR {
+                r.conns[idx].tx = move tx_buf
+                r.mark_tx(slot)
+                continue
+            }
+            if cqe.res <= 0 {
+                r.put_buf(move tx_buf)
+                ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+                continue
+            }
+            r.conns[idx].tx_sent += cqe.res.to_u64()
+            if r.conns[idx].tx_sent < tx_buf.len() {
+                r.conns[idx].tx = move tx_buf
+                r.mark_tx(slot)
+                continue
+            }
+            tx_buf.clear()
+            r.conns[idx].tx_sent = 0
+            if r.conns[idx].tx_next.len() > 0 {
+                r.put_buf(move tx_buf)
+                std.mem.swap(mut r.conns[idx].tx, mut r.conns[idx].tx_next)
+                r.mark_tx(slot)
+            } else {
+                r.conns[idx].tx = move tx_buf
+                if (r.conns[idx].eof_read || r.conns[idx].close_after_send) && Reactor.conn_drained(r.conns[idx]) {
+                    ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+                }
+            }
+            continue
+        }
+
+        if tag == UR_TAG_HTTP_RECV {
+            let slot = slot_u64.to_u32()
+            let idx = slot_u64
+            let valid = idx < r.conns.len() && r.conns[idx].live && r.conns[idx].recv_ud == cqe.user_data
+            if valid && !r.conns[idx].closing && cqe.res > 0 && has_buf {
+                let bid = (cqe.flags >> 16).to_u16()
+                ring.copy_buf_into(bid, cqe.res.to_u32(), mut r.conns[idx].rx)
+                ring.recycle_buf(bid)
+                if !more { r.conns[idx].recv_armed = false }
+                r.process_conn_rx(slot)
+                if r.conns[idx].live && !r.conns[idx].closing && !more && !r.conns[idx].eof_read && !r.conns[idx].stop_reading {
+                    ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+                }
+                continue
+            }
+            if has_buf { ring.recycle_buf((cqe.flags >> 16).to_u16()) }
+            if !valid { continue }
+            if !more { r.conns[idx].recv_armed = false }
+            if r.conns[idx].closing {
+                ur_maybe_finish_close(mut r, slot)
+                continue
+            }
+            if cqe.res == 0 {
+                r.conns[idx].eof_read = true
+                r.conns[idx].close_after_send = true
+                if Reactor.conn_drained(r.conns[idx]) {
+                    ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+                }
+            } else if cqe.res == UR_ERR_ENOBUFS {
+                if !r.conns[idx].eof_read && !r.conns[idx].stop_reading {
+                    let cfd = std.os.from_raw(r.conns[idx].fd)
+                    let rd = try std.sys.Net.recv_upto(cfd, mut r.conns[idx].rx, HTTP_READ_MAX)
+                    let _ = std.os.into_raw(move cfd)
+                    match rd {
+                        .Ok(n) => {
+                            if n == 0 {
+                                r.conns[idx].eof_read = true
+                                r.conns[idx].close_after_send = true
+                                if Reactor.conn_drained(r.conns[idx]) {
+                                    ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+                                    continue
+                                }
+                            } else {
+                                r.process_conn_rx(slot)
+                            }
+                        }
+                        .Err(e) => {
+                            if !would_block(e) {
+                                ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+                                continue
+                            }
+                        }
+                    }
+                    if r.conns[idx].live && !r.conns[idx].closing && !more && !r.conns[idx].eof_read && !r.conns[idx].stop_reading {
+                        ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+                    }
+                }
+            } else if cqe.res == UR_ERR_ECANCELED || cqe.res == UR_ERR_EAGAIN || cqe.res == UR_ERR_EINTR {
+                if !more && !r.conns[idx].eof_read && !r.conns[idx].stop_reading {
+                    ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+                }
+            } else if cqe.res < 0 {
+                ur_begin_close_conn(mut ring, mut ctx, mut r, slot)
+            } else if !more && !r.conns[idx].eof_read && !r.conns[idx].stop_reading {
+                ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+            }
+            continue
+        }
+
+        if tag == UR_TAG_PG_RECV {
+            if ur_check_retiring_pg(mut ctx, cqe.user_data, more) {
+                if has_buf { ring.recycle_buf((cqe.flags >> 16).to_u16()) }
+                continue
+            }
+            let at = slot_u64
+            let valid = at < r.shard.links.len() && ctx.pg_recv_ud[at] == cqe.user_data
+            if valid && cqe.res > 0 && has_buf {
+                if r.shard.links[at].phase == .Ready { r.shard.links[at].answers.compact() }
+                let bid = (cqe.flags >> 16).to_u16()
+                ring.copy_buf_into(bid, cqe.res.to_u32(), mut r.shard.links[at].answers.data)
+                ring.recycle_buf(bid)
+                if !more { ctx.pg_recv_armed[at] = false }
+                ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                if r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
+                    ur_arm_pg_recv(mut ring, mut ctx, r, at)
+                }
+                continue
+            }
+            if has_buf { ring.recycle_buf((cqe.flags >> 16).to_u16()) }
+            if !valid { continue }
+            if !more { ctx.pg_recv_armed[at] = false }
+            if cqe.res == UR_ERR_EOPNOTSUPP || cqe.res == UR_ERR_EINVAL {
+                ctx.pg_use_poll[at] = true
+                if r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
+                    ur_arm_pg_recv(mut ring, mut ctx, r, at)
+                }
+            } else if cqe.res == UR_ERR_ENOBUFS {
+                if r.shard.links[at].fd >= 0 {
+                    if r.shard.links[at].phase == .Ready { r.shard.links[at].answers.compact() }
+                    let pfd = std.os.from_raw(r.shard.links[at].fd)
+                    let rd = try std.sys.Net.recv_upto(pfd, mut r.shard.links[at].answers.data, READ_MAX)
+                    let _ = std.os.into_raw(move pfd)
+                    match rd {
+                        .Ok(n) => {
+                            if n == 0 {
+                                r.shard.links[at].trouble = "PostgreSQL closed the connection"
+                                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                            } else {
+                                ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                            }
+                        }
+                        .Err(e) => {
+                            if !would_block(e) {
+                                r.shard.links[at].trouble = std.text.show(e)
+                                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                            }
+                        }
+                    }
+                    if r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
+                        ur_arm_pg_recv(mut ring, mut ctx, r, at)
+                    }
+                }
+            } else if cqe.res == 0 {
+                r.shard.links[at].trouble = "PostgreSQL closed the connection"
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            } else if cqe.res == UR_ERR_ECANCELED || cqe.res == UR_ERR_EAGAIN || cqe.res == UR_ERR_EINTR {
+                if !more && r.shard.links[at].fd >= 0 { ur_arm_pg_recv(mut ring, mut ctx, r, at) }
+            } else if cqe.res < 0 {
+                r.shard.links[at].trouble = "PostgreSQL read error"
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            } else if !more && r.shard.links[at].fd >= 0 {
+                ur_arm_pg_recv(mut ring, mut ctx, r, at)
+            }
+            continue
+        }
+
+        if tag == UR_TAG_PG_POLL {
+            if has_buf { ring.recycle_buf((cqe.flags >> 16).to_u16()) }
+            if ur_check_retiring_pg(mut ctx, cqe.user_data, more) { continue }
+            let at = slot_u64
+            if at >= r.shard.links.len() || ctx.pg_recv_ud[at] != cqe.user_data { continue }
+            if !more { ctx.pg_recv_armed[at] = false }
+            if cqe.res == UR_ERR_ECANCELED || cqe.res == UR_ERR_EAGAIN || cqe.res == UR_ERR_EINTR {
+                if !more && r.shard.links[at].fd >= 0 { ur_arm_pg_recv(mut ring, mut ctx, r, at) }
+                continue
+            }
+            if cqe.res < 0 {
+                r.shard.links[at].trouble = "PostgreSQL poll error"
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                continue
+            }
+            if r.shard.links[at].fd >= 0 {
+                if r.shard.links[at].phase == .Ready { r.shard.links[at].answers.compact() }
+                let pfd = std.os.from_raw(r.shard.links[at].fd)
+                let rd = try std.sys.Net.recv_upto(pfd, mut r.shard.links[at].answers.data, READ_MAX)
+                let _ = std.os.into_raw(move pfd)
+                match rd {
+                    .Ok(n) => {
+                        if n == 0 {
+                            r.shard.links[at].trouble = "PostgreSQL closed the connection"
+                            ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                        } else {
+                            ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                        }
+                    }
+                    .Err(e) => {
+                        if !would_block(e) {
+                            r.shard.links[at].trouble = std.text.show(e)
+                            ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+                        }
+                    }
+                }
+            }
+            let ev = cqe.res.to_u32()
+            if (ev & (UR_POLL_HUP_MASK | UR_POLL_ERR)) != 0 && r.shard.links[at].fd >= 0 {
+                r.shard.links[at].trouble = "PostgreSQL closed the connection"
+                ur_hang_up_pg(mut ring, mut ctx, mut r, at)
+            } else if !more && r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
+                ur_arm_pg_recv(mut ring, mut ctx, r, at)
+            }
+            continue
+        }
+
+        if has_buf { ring.recycle_buf((cqe.flags >> 16).to_u16()) }
+        if tag == UR_TAG_ACCEPT {
+            if !ctx.accept_armed || cqe.user_data != ctx.accept_ud {
+                if cqe.res >= 0 { ur_close_raw(cqe.res) }
+                continue
+            }
+            ctx.accept_armed = false
+            ctx.accept_ud = 0
+            ctx.accept_cancel_sent = false
+            if cqe.res >= 0 {
+                if r.draining || r.open >= r.max_conns {
+                    ur_close_raw(cqe.res)
+                } else {
+                    ur_tune(ring, cqe.res)
+                    let f = std.os.from_raw(cqe.res)
+                    let _ = try std.sys.Net.set_nonblocking(f, true)
+                    let raw = std.os.into_raw(move f)
+                    let slot = r.alloc_conn(raw)
+                    ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+                }
+            }
+            if !r.draining && r.running { ur_arm_accept(mut ring, mut ctx, r, lraw) }
+        } else if tag == UR_TAG_TIMEOUT {
+            if ctx.timeout_armed && cqe.user_data == ctx.timeout_ud {
+                ctx.timeout_armed = false
+                ctx.timeout_ud = 0
+            }
+        }
+    }
+    ring.commit_cq()
+    count
+}
+
+fn Reactor.run_uring(
+    mut r: Reactor,
+    move ring: std.sys.Uring,
+    lraw: i32,
+    dialer: Dialer,
+    stop: std.sync.WaitFlag,
+    over: std.sync.WaitFlag,
+) needs { App, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } fails { Stopped } {
+    let ctx = UrCtx.new(r.shard.links.len())
+    ur_arm_accept(mut ring, mut ctx, r, lraw)
+    for at in 0..r.shard.links.len() { ur_arm_pg_recv(mut ring, mut ctx, r, at) }
+
+    while r.running {
+        // Retry any deferred cancels or recv rearms
+        if ctx.pending_cancel.len() > 0 {
+            let old = std.mem.replace<Vec<u64>>(mut ctx.pending_cancel, Vec.new())
+            for ud in old { ur_cancel(mut ring, mut ctx.pending_cancel, ud) }
+        }
+        if ctx.pending_rearm.len() > 0 {
+            let old = std.mem.replace<Vec<u32>>(mut ctx.pending_rearm, Vec.new())
+            for slot in old { ur_arm_http_recv(mut ring, mut ctx, mut r, slot) }
+        }
+        if !r.draining && !ctx.accept_armed {
+            ur_arm_accept(mut ring, mut ctx, r, lraw)
+        }
+        // Flush PG writes once per batch
+        ur_flush_pg_writes(mut ring, mut ctx, mut r)
+        // Batch-kick HTTP sends
+        while r.ready_tx.try_pop() is .Some(slot) {
+            let idx = slot.to_u64()
+            if idx < r.conns.len() && r.conns[idx].live {
+                r.conns[idx].queued_tx = false
+                ur_kick_http_send(mut ring, mut ctx, mut r, slot)
+            }
+        }
+        // Ensure one timeout SQE is armed for stop/over and PG timeout/reconnect checks
+        let any_pg_write = false
+        for at in 0..ctx.pg_need_write.len() {
+            if ctx.pg_need_write[at] { any_pg_write = true; break }
+        }
+        if !ctx.timeout_armed {
+            let delay = if any_pg_write {
+                UR_FAST_TIMEOUT_NS
+            } else if r.draining || r.shard.has_work() {
+                ACTIVE_TIMEOUT_NS
+            } else {
+                IDLE_TIMEOUT_NS
+            }
+            let g = ur_next_gen(mut ctx.gen_next)
+            let tud = ur_ud(UR_TAG_TIMEOUT, g, 0)
+            if ring.push_timeout(delay, tud) {
+                ctx.timeout_armed = true
+                ctx.timeout_ud = tud
+            }
+        }
+
+        let _ = ring.submit_and_wait(1)
+        r.now_ns = std.sys.Clock.now()
+        r.date.refresh(r.now_ns)
+
+        let drained = ur_drain_all_cqes(mut ring, mut ctx, mut r, lraw)
+
+        if r.now_ns - r.last_link_check >= LINK_CHECK_NS || (r.shard.has_work() && drained == 0) {
+            r.last_link_check = r.now_ns
+            ur_housekeep_pg(mut ring, mut ctx, mut r, dialer)
+        }
+        if r.now_ns - r.last_stop_check >= STOP_CHECK_NS || drained == 0 {
+            r.last_stop_check = r.now_ns
+            if !r.draining && (stop.is_set() || over.is_set()) {
+                r.draining = true
+                r.drain_until = r.now_ns + r.drain_ms * 1_000_000
+                if ctx.accept_armed && !ctx.accept_cancel_sent {
+                    ctx.accept_cancel_sent = true
+                    ur_cancel(mut ring, mut ctx.pending_cancel, ctx.accept_ud)
+                }
+                for si in 0..r.conns.len() {
+                    if r.conns[si].live {
+                        r.conns[si].close_after_send = true
+                        if Reactor.conn_drained(r.conns[si]) {
+                            ur_begin_close_conn(mut ring, mut ctx, mut r, si.to_u32())
+                        }
+                    }
+                }
+            }
+            if r.draining {
+                if r.shard.waiting == 0 && r.open == 0 { r.running = false }
+                else if r.now_ns >= r.drain_until { r.running = false }
+            }
+        }
+    }
+
+    // Clean teardown: cancel in-flight ops, brief drain, close ring, then close remaining fds.
+    if ctx.accept_armed { ur_cancel(mut ring, mut ctx.pending_cancel, ctx.accept_ud) }
+    for si in 0..r.conns.len() {
+        if r.conns[si].live { ur_begin_close_conn(mut ring, mut ctx, mut r, si.to_u32()) }
+    }
+    for at in 0..r.shard.links.len() { ur_hang_up_pg(mut ring, mut ctx, mut r, at) }
+    ur_flush_sq(mut ring)
+    for _ in 0..8 {
+        if r.open == 0 && !ctx.accept_armed && ctx.pg_retiring.len() == 0 { break }
+        let _ = ring.submit_and_wait(0)
+        let _ = ur_drain_all_cqes(mut ring, mut ctx, mut r, lraw)
+    }
+    std.sys.Uring.close(move ring)
+    for si in 0..r.conns.len() {
+        if r.conns[si].live { r.free_conn_slot(si.to_u32()) }
+    }
+    for rf in ctx.pg_retiring { ur_close_raw(rf.fd) }
+    ur_close_raw(lraw)
+}

@@ -25,16 +25,36 @@ enum ParseResult {
     Err { status: u16 },
 }
 
-/// 1 Hz cached RFC 9110 `Date: ... GMT\r\n` header line.
+/// 1 Hz cached RFC 9110 `Date: ... GMT\r\n` header line + single-copy response head prefix cache.
 struct FastDate {
     cache: http.DateCache,
     line: [u8; 37],
     sec: u64,
     valid: bool,
+    // Generic single-entry cached prefix ending right after "Content-Length: "
+    pfx_valid: bool,
+    pfx_status: u16,
+    pfx_keep: bool,
+    pfx_ct: str,
+    pfx_hdrs: str,
+    pfx_sec: u64,
+    pfx_bytes: std.bytes.Bytes,
 }
 
 fn FastDate.new() -> FastDate {
-    FastDate { cache: http.DateCache.new(), line: [0; 37], sec: 0, valid: false }
+    FastDate {
+        cache: http.DateCache.new(),
+        line: [0; 37],
+        sec: 0,
+        valid: false,
+        pfx_valid: false,
+        pfx_status: 0,
+        pfx_keep: true,
+        pfx_ct: "",
+        pfx_hdrs: "",
+        pfx_sec: 0,
+        pfx_bytes: std.bytes.Bytes.with_capacity(128),
+    }
 }
 
 fn FastDate.refresh(mut d: FastDate, now_ns: u64) needs { std.sys.Clock } {
@@ -43,6 +63,7 @@ fn FastDate.refresh(mut d: FastDate, now_ns: u64) needs { std.sys.Clock } {
         d.line = d.cache.header(std.sys.Clock.wall())
         d.sec = s
         d.valid = true
+        d.pfx_valid = false
     }
 }
 
@@ -146,37 +167,80 @@ priv fn has_conn_token(buf: [u8], from: u64, e: u64, needle: str) -> bool {
     }
 }
 
+@inline
+priv fn find_cr_fast(buf: [u8], from: u64, to: u64) -> u64 {
+    if to - from <= 128 {
+        let i = from
+        while i < to {
+            if buf[i] == 13 { return i }
+            i += 1
+        }
+        return to
+    }
+    std.bytes.find_byte(buf, from, to, 13)
+}
+
+@inline
+priv fn find_byte_fast(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    if to - from <= 128 {
+        let i = from
+        while i < to {
+            if buf[i] == needle { return i }
+            i += 1
+        }
+        return to
+    }
+    std.bytes.find_byte(buf, from, to, needle)
+}
+
 /// Parses one HTTP/1.x request head (and waits for its `Content-Length` body) from `buf[at..]`.
 fn parse_request(buf: [u8], at: u64, max_head: u64, max_headers: u64, max_body: u64) -> ParseResult {
     let total = buf.len()
     if at >= total { return .NeedMore }
     let scan_limit = if total - at > max_head { at + max_head } else { total }
-    let line_cr = std.bytes.find_byte(buf, at, scan_limit, 13)
+    let line_cr = find_cr_fast(buf, at, scan_limit)
     if line_cr == scan_limit {
         return if total - at >= max_head { .Err { status: 431 } } else { .NeedMore }
     }
     if line_cr + 1 >= total { return .NeedMore }
     if buf[line_cr + 1] != 10 { return .Err { status: 400 } }
 
-    // Request line: METHOD SP target SP HTTP/1.x
-    let sp1 = std.bytes.find_byte(buf, at, line_cr, 32)
-    if sp1 == line_cr || sp1 == at { return .Err { status: 400 } }
-    let .Some(method) = parse_method(buf, at, sp1) else { return .Err { status: 501 } }
-
-    let target_start = sp1 + 1
-    let sp2 = std.bytes.find_byte(buf, target_start, line_cr, 32)
-    if sp2 == line_cr || sp2 == target_start { return .Err { status: 400 } }
-    let ver_start = sp2 + 1
-    if line_cr - ver_start != 8 { return .Err { status: 400 } }
-    if buf[ver_start] != 72 || buf[ver_start + 1] != 84 || buf[ver_start + 2] != 84 || buf[ver_start + 3] != 80
-        || buf[ver_start + 4] != 47 || buf[ver_start + 5] != 49 || buf[ver_start + 6] != 46
+    // Fast path for the overwhelmingly common "GET <target> HTTP/1.1\r\n" request line.
+    let method: http.Method = .Get
+    let target_start: u64 = 0
+    let sp2: u64 = 0
+    let minor: u8 = 1
+    let keep_alive = true
+    if line_cr - at >= 14 && buf[at] == 71 && buf[at + 1] == 69 && buf[at + 2] == 84 && buf[at + 3] == 32
+        && buf[line_cr - 9] == 32 && buf[line_cr - 8] == 72 && buf[line_cr - 7] == 84 && buf[line_cr - 6] == 84
+        && buf[line_cr - 5] == 80 && buf[line_cr - 4] == 47 && buf[line_cr - 3] == 49 && buf[line_cr - 2] == 46
+        && buf[line_cr - 1] == 49
     {
-        return .Err { status: 505 }
+        target_start = at + 4
+        sp2 = line_cr - 9
+        if find_byte_fast(buf, target_start, sp2, 32) != sp2 || sp2 == target_start {
+            return .Err { status: 400 }
+        }
+    } else {
+        let sp1 = find_byte_fast(buf, at, line_cr, 32)
+        if sp1 == line_cr || sp1 == at { return .Err { status: 400 } }
+        let .Some(m) = parse_method(buf, at, sp1) else { return .Err { status: 501 } }
+        method = m
+        target_start = sp1 + 1
+        sp2 = find_byte_fast(buf, target_start, line_cr, 32)
+        if sp2 == line_cr || sp2 == target_start { return .Err { status: 400 } }
+        let ver_start = sp2 + 1
+        if line_cr - ver_start != 8 { return .Err { status: 400 } }
+        if buf[ver_start] != 72 || buf[ver_start + 1] != 84 || buf[ver_start + 2] != 84 || buf[ver_start + 3] != 80
+            || buf[ver_start + 4] != 47 || buf[ver_start + 5] != 49 || buf[ver_start + 6] != 46
+        {
+            return .Err { status: 505 }
+        }
+        let minor_b = buf[ver_start + 7]
+        if minor_b != 49 && minor_b != 48 { return .Err { status: 505 } }
+        minor = minor_b - 48
+        keep_alive = minor == 1
     }
-    let minor_b = buf[ver_start + 7]
-    if minor_b != 49 && minor_b != 48 { return .Err { status: 505 } }
-    let minor: u8 = minor_b - 48
-    let keep_alive = minor == 1
 
     let hdr_start = line_cr + 2
     let pos = hdr_start
@@ -187,14 +251,11 @@ fn parse_request(buf: [u8], at: u64, max_head: u64, max_headers: u64, max_body: 
         if pos >= scan_limit {
             return if total - at >= max_head { .Err { status: 431 } } else { .NeedMore }
         }
-        let cr = std.bytes.find_byte(buf, pos, scan_limit, 13)
-        if cr == scan_limit {
-            return if total - at >= max_head { .Err { status: 431 } } else { .NeedMore }
-        }
-        if cr + 1 >= total { return .NeedMore }
-        if buf[cr + 1] != 10 { return .Err { status: 400 } }
-        if cr == pos {
-            let head_end = cr + 2
+        // Super-fast check for the terminating blank line "\r\n"
+        if buf[pos] == 13 {
+            if pos + 1 >= total { return .NeedMore }
+            if buf[pos + 1] != 10 { return .Err { status: 400 } }
+            let head_end = pos + 2
             let body_end = head_end + content_length
             if content_length > max_body { return .Err { status: 413 } }
             if body_end > total { return .NeedMore }
@@ -214,9 +275,15 @@ fn parse_request(buf: [u8], at: u64, max_head: u64, max_headers: u64, max_body: 
                 hdr_count,
             })
         }
+        let cr = find_cr_fast(buf, pos, scan_limit)
+        if cr == scan_limit {
+            return if total - at >= max_head { .Err { status: 431 } } else { .NeedMore }
+        }
+        if cr + 1 >= total { return .NeedMore }
+        if buf[cr + 1] != 10 { return .Err { status: 400 } }
         hdr_count += 1
         if hdr_count.to_u64() > max_headers { return .Err { status: 431 } }
-        let colon = std.bytes.find_byte(buf, pos, cr, 58)
+        let colon = find_byte_fast(buf, pos, cr, 58)
         if colon == cr || colon == pos { return .Err { status: 400 } }
         let name_len = colon - pos
         let first = ascii_lower(buf[pos])
@@ -272,8 +339,82 @@ priv fn is_bodyless_status(status: u16) -> bool {
     status < 200 || status == 204 || status == 304
 }
 
-/// Writes an `http.Response` straight into `out` with zero intermediate header allocation or re-parsing.
-fn write_response(mut out: std.bytes.Bytes, res: http.Response, date_line: [u8; 37], keep_alive: bool, is_head: bool) {
+@inline
+priv fn push_len_fast(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 {
+        out.push_byte((48 + n).to_u8())
+    } else if n < 100 {
+        out.push_byte((48 + n / 10).to_u8())
+        out.push_byte((48 + n % 10).to_u8())
+    } else if n < 1000 {
+        out.push_byte((48 + n / 100).to_u8())
+        out.push_byte((48 + (n / 10) % 10).to_u8())
+        out.push_byte((48 + n % 10).to_u8())
+    } else {
+        out.push_u64(n)
+    }
+}
+
+/// Writes an `http.Response` straight into `out` with a 1-copy cached header prefix.
+fn write_response(mut out: std.bytes.Bytes, res: http.Response, mut date: FastDate, keep_alive: bool, is_head: bool) {
+    let body_len: u64 = match res.body {
+        .Empty => 0,
+        .Text(s) => s.len(),
+        .Bytes(v) => v.len(),
+        .SizedEmpty(n) => n,
+    }
+    let bodyless = is_bodyless_status(res.status)
+    if !bodyless && keep_alive {
+        out.reserve(160 + res.content_type.len() + res.headers.len() + body_len)
+        if date.pfx_valid && date.pfx_status == res.status && date.pfx_keep
+            && date.pfx_sec == date.sec && date.pfx_ct == res.content_type && date.pfx_hdrs == res.headers
+        {
+            out.push_bytes(date.pfx_bytes.view_of())
+        } else {
+            date.pfx_bytes.clear()
+            let line = fast_status_line(res.status)
+            if line.len() > 0 {
+                date.pfx_bytes.push_str(line)
+            } else {
+                date.pfx_bytes.push_str("HTTP/1.1 ")
+                date.pfx_bytes.push_u64(res.status.to_u64())
+                date.pfx_bytes.push_str(" \r\n")
+            }
+            if res.content_type.len() > 0 && res.status != 304 {
+                date.pfx_bytes.push_str("Content-Type: ")
+                date.pfx_bytes.push_str(res.content_type)
+                date.pfx_bytes.push_str("\r\n")
+            } else if body_len > 0 {
+                date.pfx_bytes.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+            }
+            if res.headers.len() > 0 {
+                date.pfx_bytes.push_str(res.headers)
+                if res.headers.len() < 2 || res.headers.byte(res.headers.len() - 1) != 10 {
+                    date.pfx_bytes.push_str("\r\n")
+                }
+            }
+            date.pfx_bytes.push_bytes(date.line)
+            date.pfx_bytes.push_str("Content-Length: ")
+            out.push_bytes(date.pfx_bytes.view_of())
+            date.pfx_valid = res.content_type.len() > 0 || body_len == 0
+            date.pfx_status = res.status
+            date.pfx_keep = true
+            date.pfx_sec = date.sec
+            date.pfx_ct = res.content_type.clone()
+            date.pfx_hdrs = res.headers.clone()
+        }
+        push_len_fast(mut out, body_len)
+        out.push_str("\r\n\r\n")
+        if !is_head && body_len > 0 {
+            match res.body {
+                .Text(s) => out.push_str(s),
+                .Bytes(v) => out.push_bytes(v),
+                .Empty | .SizedEmpty(_) => {}
+            }
+        }
+        return
+    }
+    out.reserve(160 + res.content_type.len() + res.headers.len() + body_len)
     let line = fast_status_line(res.status)
     if line.len() > 0 {
         out.push_str(line)
@@ -282,13 +423,6 @@ fn write_response(mut out: std.bytes.Bytes, res: http.Response, date_line: [u8; 
         out.push_u64(res.status.to_u64())
         out.push_str(" \r\n")
     }
-    let body_len: u64 = match res.body {
-        .Empty => 0,
-        .Text(s) => s.len(),
-        .Bytes(v) => v.len(),
-        .SizedEmpty(n) => n,
-    }
-    let bodyless = is_bodyless_status(res.status)
     if res.content_type.len() > 0 && res.status != 304 {
         out.push_str("Content-Type: ")
         out.push_str(res.content_type)
@@ -302,10 +436,10 @@ fn write_response(mut out: std.bytes.Bytes, res: http.Response, date_line: [u8; 
             out.push_str("\r\n")
         }
     }
-    out.push_bytes(date_line)
+    out.push_bytes(date.line)
     if !bodyless {
         out.push_str("Content-Length: ")
-        out.push_u64(body_len)
+        push_len_fast(mut out, body_len)
         out.push_str("\r\n")
     }
     if !keep_alive {

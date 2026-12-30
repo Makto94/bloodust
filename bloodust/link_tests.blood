@@ -1,0 +1,316 @@
+/// The ledger must never let a reply reach the wrong request.
+namespace bloodust
+
+fn asking(id: i64) -> Questions {
+    let q = Questions.new([Statement { params: [OID_INT4], columns: [.Int] }])
+    q.ask(0, [.Int(id)])
+    q
+}
+
+fn here() -> Target {
+    Target { config: pg.Config { host: "/nowhere", user: "u", database: "d" }, path: "/nowhere/x", ip: 0, statements: [], connect_ms: 1000, max_answer: 1000 }
+}
+
+test "requests given up while PostgreSQL is away take their questions with them" {
+    let l = Link.new(1000)
+    l.retry_at = 100
+    let q = asking(1)
+    l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+    assert l.ask.len() > 0
+    provide { crypto.Unaudited, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live } {
+        let dialer = Dialer.new(1)
+        assert !l.turn(0, here(), dialer, mut q, 10)
+        dialer.close()
+    }
+    assert l.lost == 1 && l.ask.len() == 0
+}
+
+test "a reply without a request is noticed, a notice is not" {
+    let l = Link.new(1000)
+    l.phase = .Ready
+    l.answers.data.push_bytes(b"N\0\0\0\x04")
+    assert !l.has_stray_reply()
+    l.answers.wipe()
+    l.answers.data.push_bytes(b"2\0\0\0\x04")
+    assert l.has_stray_reply()
+}
+
+test "a link that is down does not attract requests, and slow ones stay apart" {
+    let s = Shard.new(Options { links: 2, slow_links: 1 })
+    s.links[1].phase = .Ready
+    let q = asking(1)
+    s.links[1].owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+    // Link 0 has the shorter line only because it is down.
+    assert s.shortest(2, false) == 1
+    s.links[0].phase = .Ready
+    assert s.shortest(2, false) == 0 && s.shortest(2, true) == 2
+}
+
+test "a steady load gives back the questions that have left, and only those" {
+    let l = Link.new(1000)
+    let q = asking(1)
+    l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+    let one = l.ask.len()
+    let most: u64 = 0
+    for _ in 0..40_000 {
+        q.ask(0, [.Int(1)])
+        // Half of the last question is still to leave.
+        l.ask_at = l.ask.len() - one / 2
+        l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+        assert l.ask.len() - l.ask_at == one / 2 + one
+        most = std.num.max<u64>(most, l.ask.len())
+    }
+    assert most < 2 * READ_MAX
+}
+
+/// The far end of a link: a socket on this machine that says what PostgreSQL would.
+@derive(Copy)
+struct Peer { listener: i32, port: u16 }
+
+fn Peer.open() -> Peer needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
+    Peer { listener: std.os.into_raw(move fd), port }
+}
+
+/// Takes the next connection and says `script`. Returns the connection.
+fn Peer.say(p: Peer, script: std.bytes.Bytes) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.os.from_raw(p.listener)
+    let taken = try std.sys.Net.accept(listener)
+    let _ = std.os.into_raw(move listener)
+    match move taken {
+        .Err(e) => fail e,
+        .Ok(fd) => {
+            let sent = try std.sys.Net.send(fd, script.view_of())
+            let raw = std.os.into_raw(move fd)
+            if sent is .Err(e) { fail e }
+            raw
+        }
+    }
+}
+
+fn say_on(raw: i32, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let sent = try std.sys.Net.send(fd, bytes.view_of())
+    let _ = std.os.into_raw(move fd)
+    if sent is .Err(e) { fail e }
+}
+
+/// Lets the other end of a socket catch up.
+fn a_moment() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
+
+fn shut(raw: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
+
+fn over_tcp(port: u16) -> Target {
+    Target {
+        config: pg.Config { host: "127.0.0.1", port, user: "u", database: "d" }, path: "", ip: 0x7f00_0001,
+        statements: ["select"], connect_ms: 60_000, max_answer: 100_000,
+    }
+}
+
+/// A whole handshake for one statement that takes an int4 and returns one column of type `oid`.
+fn handshake(oid: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    frame(mut out, 'R', b"\0\0\0\0")
+    frame(mut out, 'Z', b"I")
+    frame(mut out, 't', b"\0\x01\0\0\0\x17")
+    let column = std.bytes.Bytes.new()
+    column.push_str("\0\x01n\0\0\0\0\0\0\0")
+    column.push_u32_be(oid)
+    column.push_str("\0\0\0\0\0\0\0\0")
+    frame(mut out, 'T', column.view_of())
+    frame(mut out, 'Z', b"I")
+    out
+}
+
+const PACE: Pace = Pace { quick: 2, max_waiting: 100, nap_step_ns: 1, nap_max_ns: 1 }
+
+/// Turns until every link is ready, or gives up.
+fn Shard.settle_down(mut s: Shard, target: Target, dialer: Dialer, now: u64)
+    needs { App, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, crypto.Crypto } {
+    for _ in 0..2_000 {
+        let _ = s.turn(target, dialer, PACE, now)
+        let ready: u64 = 0
+        for at in 0..s.links.len() { if s.links[at].phase == .Ready { ready += 1 } }
+        if ready == s.links.len() { return }
+        a_moment()
+    }
+}
+
+test "no link sends or reads a question written before a table changed" {
+    provide { std.sys.Host, crypto.Unaudited, Mute } {
+        let peer = Peer.open()?
+        let target = over_tcp(peer.port)
+        let dialer = Dialer.new(2)
+        defer dialer.close()
+        let s = Shard.new(Options { links: 2 })
+        // Both links are away and hold a question that expects an integer. The column is a text by now.
+        for at in 0..2 {
+            s.questions.known = asking(1).known
+            s.questions.ask(0, [.Int(1)])
+            s.links[at].owe(http.RequestMeta {}.conn_id, 1, std.u64.MAX, mut s.questions)
+            s.waiting += 1
+        }
+        let _ = s.turn(target, dialer, PACE, 0)
+        let first = peer.say(handshake(25))?
+        let second = peer.say(handshake(25))?
+        s.settle_down(target, dialer, 0)
+        assert s.links[0].phase == .Ready && s.links[1].phase == .Ready
+        assert s.ready.len() == 2 && s.waiting == 0 && s.last_status() == 503
+        assert s.links[0].ask.len() == 0 && s.links[1].ask.len() == 0
+        assert s.links[0].edition == s.questions.edition && s.links[1].edition == s.questions.edition
+        // A link that learned an older edition leaves.
+        let _ = s.questions.learn([])
+        s.leave_outdated(0)
+        assert s.links[0].phase == .Down && s.links[1].phase == .Down
+        shut(first)
+        shut(second)
+        shut(peer.listener)
+    }
+}
+
+/// The status of the answer settled last.
+fn Shard.last_status(s: Shard) -> u64 {
+    match s.ready[s.ready.len() - 1].value {
+        .Reply(response) => response.status.to_u64(),
+        _ => 0,
+    }
+}
+
+test "an answer to an older edition is never read" {
+    let l = Link.new(1000)
+    l.phase = .Ready
+    l.edition = 2
+    let q = asking(1)
+    l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+    assert l.read_oldest() == .Broken
+}
+
+test "a refusal because a table changed closes the connection, any other does not" {
+    provide { std.sys.Net.Live, Mute } {
+        for routine in ["ExecInitNode", "RevalidateCachedQuery"] {
+            let s = Shard.new(Options { links: 1 })
+            s.links[0].phase = .Ready
+            s.links[0].edition = 1
+            s.questions = asking(1)
+            s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+            s.waiting = 1
+            let body = std.bytes.Bytes.new()
+            body.push_str("C0A000\0R$routine\0\0")
+            frame(mut s.links[0].answers.data, 'E', body.view_of())
+            frame(mut s.links[0].answers.data, 'Z', b"I")
+            assert s.settle(0, PACE, 1) == 1 && s.ready.len() == 1
+            assert (s.links[0].phase == .Down) == (routine == "RevalidateCachedQuery")
+        }
+    }
+}
+
+test "every link starts as soon as the site has work" {
+    let s = Shard.new(Options { links: 2, slow_links: 1 })
+    assert !s.has_work() && !s.needs_turn(1)
+    s.links[0].phase = .Ready
+    s.waiting = 1
+    assert s.needs_turn(1) && s.needs_turn(2) && !s.needs_turn(0)
+    s.waiting = 0
+    s.links[1].phase = .Greeting
+    assert s.has_work() && s.needs_turn(1)
+}
+
+test "a handshake outlives the requests that gave up on it" {
+    provide { std.sys.Host, crypto.Unaudited, Mute } {
+        let peer = Peer.open()?
+        let target = over_tcp(peer.port)
+        let dialer = Dialer.new(1)
+        defer dialer.close()
+        let s = Shard.new(Options { links: 1 })
+        s.questions = asking(1)
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        s.waiting = 1
+        let _ = s.turn(target, dialer, PACE, 0)
+        let far = peer.say(std.bytes.Bytes.new())?
+        let _ = s.turn(target, dialer, PACE, 100)
+        assert s.ready.len() == 1 && s.waiting == 0 && s.links[0].phase == .Greeting && s.last_status() == 504
+        say_on(far, handshake(OID_INT4))?
+        s.settle_down(target, dialer, 200)
+        assert s.links[0].phase == .Ready
+        // It rests, PostgreSQL closes it: the next look finds out.
+        s.links[0].look_alive(300)
+        assert s.links[0].phase == .Ready
+        shut(far)
+        for _ in 0..2_000 {
+            a_moment()
+            s.links[0].look_alive(300)
+            if s.links[0].phase == .Down { break }
+        }
+        assert s.links[0].phase == .Down
+        // Who comes while it is away was not late.
+        s.questions.ask(0, [.Int(1)])
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, std.u64.MAX, mut s.questions)
+        s.waiting = 1
+        s.links[0].retry_at = 500
+        let _ = s.turn(target, dialer, PACE, 400)
+        assert s.ready.len() == 2 && s.last_status() == 503
+        shut(peer.listener)
+    }
+}
+
+test "an answer larger than max_answer ends the connection" {
+    provide { std.sys.Host, crypto.Unaudited, Mute } {
+        let peer = Peer.open()?
+        let target = over_tcp(peer.port)
+        let dialer = Dialer.new(1)
+        defer dialer.close()
+        let s = Shard.new(Options { links: 1 })
+        s.waiting = 1
+        let _ = s.turn(target, dialer, PACE, 0)
+        let far = peer.say(handshake(OID_INT4))?
+        s.settle_down(target, dialer, 0)
+        s.questions.ask(0, [.Int(1)])
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, std.u64.MAX, mut s.questions)
+        let big = std.bytes.Bytes.new()
+        big.push_str("D\0\x10\0\0")
+        while big.len() < 150_000 { big.push_byte(0) }
+        say_on(far, big)?
+        for _ in 0..2_000 {
+            let _ = s.turn(target, dialer, PACE, 0)
+            if s.ready.len() > 0 { break }
+            a_moment()
+        }
+        assert s.links[0].trouble.contains("max_answer") && s.ready.len() == 1
+        shut(far)
+        shut(peer.listener)
+    }
+}
+
+test "a short parameter description is refused" {
+    let l = Link.new(1000)
+    let q = asking(1)
+    l.answers.data.push_bytes(b"t\0\0\0\x06\0\x05")
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let refused = try l.shake_hands(here(), mut q)
+        assert refused is .Err(_)
+    }
+}
+
+test "past max_waiting a request is told at once" {
+    let s = Shard.new(Options { links: 1 })
+    let pace = Pace { quick: 1, max_waiting: 1, nap_step_ns: 1, nap_max_ns: 1 }
+    s.questions = asking(1)
+    provide { Mute } {
+        s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, pace, 0)
+        assert s.waiting == 1 && s.ready.len() == 0
+        s.questions = asking(2)
+        s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, pace, 0)
+    }
+    assert s.waiting == 1 && s.ready.len() == 1 && s.links[0].entries.len() == 1
+}
+
+layer Mute: App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn statements() -> Vec<str> { [] }
+    fn ask(_req: http.Request, mut _q: Questions) -> Next { .Wait }
+    fn answer(_call: Call, _rows: Answers, mut _q: Questions) -> Next { .Wait }
+    fn failed(_call: Call, failure: Failure) -> http.Response { plain_failure(failure) }
+    fn trouble(_what: str) {}
+    fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
+}

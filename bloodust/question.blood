@@ -1,0 +1,177 @@
+/// Questions: what a request asks PostgreSQL, encoded once, straight into the bytes that will leave.
+namespace bloodust
+
+pub const OID_BYTEA: u32 = 17
+pub const OID_INT8: u32 = 20
+pub const OID_INT2: u32 = 21
+pub const OID_INT4: u32 = 23
+
+/// One parameter. Integers travel in binary when the statement expects an integer, everything else as text,
+/// so PostgreSQL parses dates, numerics and enums by its own rules.
+pub enum Value {
+    Null,
+    Int(i64),
+    Bool(bool),
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+/// How a column arrives.
+@derive(Copy, Eq, Show)
+pub enum Kind { Int, Bytes, Text }
+
+/// What PostgreSQL said about one prepared statement.
+@derive(Eq)
+pub struct Statement {
+    pub params: Vec<u32>,
+    pub columns: Vec<Kind>,
+}
+
+pub fn kind_of(oid: u32) -> Kind {
+    match oid {
+        OID_INT2 | OID_INT4 | OID_INT8 => .Int,
+        OID_BYTEA => .Bytes,
+        _ => .Text,
+    }
+}
+
+/// The questions of one request. They leave together behind one `Sync`, so they succeed or fail as one
+/// implicit transaction.
+pub struct Questions {
+    known: Vec<Statement>,
+    /// Grows each time `known` changes. A question may only leave on a link that learned the same edition.
+    edition: u64,
+    bytes: std.bytes.Bytes,
+    asked: Vec<u32>,
+    step: u32,
+    carry: str,
+    slow: bool,
+}
+
+pub fn Questions.new(known: Vec<Statement>) -> Questions {
+    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false }
+}
+
+/// How many questions have been asked since the last request.
+pub fn Questions.count(q: Questions) -> u64 { q.asked.len() }
+
+/// Keeps `step` and `carry` until the answer comes: [[Call]] gives them back.
+pub fn Questions.remember(mut q: Questions, step: u32, move carry: str) {
+    q.step = step
+    q.carry = move carry
+}
+
+/// Sends this request to the slow links, if there are any: a query that may take long must not stand in front of the
+/// quick ones. It counts on the first ask only; what [[App.answer]] asks stays on the same link.
+pub fn Questions.take_your_time(mut q: Questions) { q.slow = true }
+
+/// Asks statement `index` of [[App.statements]]. A wrong index or a wrong number of values asks nothing, and the
+/// request ends with [[Failure.Misasked]].
+pub fn Questions.ask(mut q: Questions, index: u64, values: [Value]) {
+    if index >= q.known.len() || q.known[index].params.len() != values.len() {
+        q.asked.push(MISASKED)
+        return
+    }
+    let start = q.bytes.len()
+    q.bytes.push_str("B\0\0\0\0\0s")
+    q.bytes.push_u64(index)
+    q.bytes.push_byte(0)
+    q.bytes.push_u16_be(values.len().to_u16())
+    for i in 0..values.len() { q.bytes.push_u16_be(if in_binary(q.known[index].params[i], values[i]) { 1 } else { 0 }) }
+    q.bytes.push_u16_be(values.len().to_u16())
+    for i in 0..values.len() { push_value(mut q.bytes, q.known[index].params[i], values[i]) }
+    let columns = q.known[index].columns.len()
+    q.bytes.push_u16_be(columns.to_u16())
+    for i in 0..columns { q.bytes.push_u16_be(if q.known[index].columns[i] == .Text { 0 } else { 1 }) }
+    close_frame(mut q.bytes, start + 1)
+    q.bytes.push_str("E\0\0\0\t\0\0\0\0\0")
+    q.asked.push(index.to_u32())
+}
+
+priv const MISASKED: u32 = 0xffff_ffff
+
+fn Questions.misasked(q: Questions) -> bool { q.asked.contains(MISASKED) }
+
+/// Takes what a link has just learned, and returns its edition.
+fn Questions.learn(mut q: Questions, known: Vec<Statement>) -> u64 {
+    if known != q.known {
+        q.known = known.clone()
+        q.edition += 1
+    }
+    q.edition
+}
+
+fn Questions.reset(mut q: Questions) {
+    q.bytes.clear()
+    q.asked.clear()
+    q.step = 0
+    q.carry = ""
+    q.slow = false
+}
+
+priv fn in_binary(oid: u32, value: Value) -> bool {
+    match value {
+        .Int(n) => kind_of(oid) == .Int && fits(oid, n),
+        .Bytes(_) => true,
+        _ => false,
+    }
+}
+
+/// An integer too big for its parameter goes as text: PostgreSQL refuses it with its own error.
+fn fits(oid: u32, n: i64) -> bool {
+    match oid {
+        OID_INT2 => n >= -32_768 && n <= 32_767,
+        OID_INT4 => n >= -2_147_483_648 && n <= 2_147_483_647,
+        _ => true,
+    }
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, oid: u32, value: Value) {
+    match value {
+        .Null => out.push_u32_be(0xffff_ffff),
+        .Bool(yes) => {
+            out.push_u32_be(1)
+            out.push_byte(if yes { 't' } else { 'f' })
+        }
+        .Text(text) => {
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        }
+        .Bytes(bytes) => {
+            out.push_u32_be(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        }
+        .Int(n) => {
+            if !in_binary(oid, value) {
+                let at = out.len()
+                out.push_u32_be(0)
+                out.push_i64(n)
+                let size = out.len() - at - 4
+                put_u32(mut out, at, size)
+                return
+            }
+            let size: u64 = match oid { OID_INT2 => 2, OID_INT4 => 4, _ => 8 }
+            out.push_u32_be(size.to_u32())
+            for i in 0..size { out.push_byte(((n >> ((size - 1 - i) * 8).to_i64()) & 0xff).to_u8()) }
+        }
+    }
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, at: u64, value: u64) {
+    let slot = out.slice_mut(at, at + 4)
+    slot[0] = ((value >> 24) & 0xff).to_u8()
+    slot[1] = ((value >> 16) & 0xff).to_u8()
+    slot[2] = ((value >> 8) & 0xff).to_u8()
+    slot[3] = (value & 0xff).to_u8()
+}
+
+/// Writes the length of the frame whose length field sits at `at`.
+priv fn close_frame(mut out: std.bytes.Bytes, at: u64) {
+    let size = out.len() - at
+    put_u32(mut out, at, size)
+}
+
+/// A stand-in that owns no memory.
+fn Questions.empty() -> Questions {
+    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false }
+}

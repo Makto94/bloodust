@@ -1,0 +1,154 @@
+/// Replies built by hand, as PostgreSQL would send them.
+namespace bloodust
+
+fn known() -> Vec<Statement> {
+    [
+        Statement { params: [OID_INT4], columns: [.Int, .Text] },
+        Statement { params: [OID_INT8, 25], columns: [] },
+    ]
+}
+
+fn frame(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+/// One row: an int4 and a text, or NULL when `name` is empty.
+fn row(mut out: std.bytes.Bytes, id: u32, name: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(2)
+    body.push_u32_be(4)
+    body.push_u32_be(id)
+    if name.len() == 0 { body.push_u32_be(0xffff_ffff) } else {
+        body.push_u32_be(name.len().to_u32())
+        body.push_str(name)
+    }
+    frame(mut out, 'D', body.view_of())
+}
+
+fn fresh() -> Answers {
+    let a = Answers.new()
+    a.known = known()
+    a
+}
+
+fn two_questions() -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, '2', b"")
+    row(mut wire, 7, "seven")
+    row(mut wire, 0xffff_ffff, "")
+    frame(mut wire, 'C', b"SELECT 2\0")
+    frame(mut wire, 'N', b"SNOTICE\0\0")
+    frame(mut wire, '2', b"")
+    frame(mut wire, 'C', b"INSERT 0 3\0")
+    frame(mut wire, 'Z', b"I")
+    wire
+}
+
+fn expect_two_questions(a: Answers) {
+    assert a.parts() == 2 && a.count(0) == 2 && a.count(1) == 0
+    assert a.changed(0) == 2 && a.changed(1) == 3
+    assert a.int(0, 0, 0) == .Some(7) && a.text(0, 0, 1) == .Some("seven") && a.text(0, 0, 0) == .Some("7")
+    assert a.int(0, 1, 0) == .Some(-1)
+    // NULL, a missing column, a missing row, a missing question.
+    assert a.text(0, 1, 1) == .None && a.int(0, 0, 2) == .None && a.int(0, 2, 0) == .None && a.int(5, 0, 0) == .None
+}
+
+test "a reply reads the same whole or one byte at a time" {
+    let wire = two_questions()
+    let whole = fresh()
+    whole.data.push_bytes(wire.view_of())
+    assert whole.read_on([0, 1]) == .Whole
+    expect_two_questions(whole)
+    let slow = fresh()
+    for i in 0..wire.len() {
+        assert slow.read_on([0, 1]) == .NotYet
+        slow.data.push_byte(wire.view_of()[i])
+    }
+    assert slow.read_on([0, 1]) == .Whole
+    expect_two_questions(slow)
+}
+
+test "the next reply starts where the last one ended" {
+    let a = fresh()
+    let wire = two_questions()
+    a.data.push_bytes(wire.view_of())
+    row(mut a.data, 1, "cut")
+    assert a.read_on([0, 1]) == .Whole
+    a.forget()
+    a.compact()
+    assert a.next == 0 && a.data.len() == wire.len() - wire.len() + 5 + 2 + 4 + 4 + 4 + 3
+    assert a.read_on([0]) == .NotYet
+}
+
+test "an error carries its code and skips the questions behind it" {
+    let a = fresh()
+    frame(mut a.data, '2', b"")
+    frame(mut a.data, 'E', b"SERROR\0C23505\0Mduplicate key\0\0")
+    frame(mut a.data, 'Z', b"I")
+    assert a.read_on([1, 0, 0]) == .Whole
+    assert a.refused == .Some(.Refused { code: "23505", message: "duplicate key" })
+}
+
+test "bytes that are not a reply are refused" {
+    let short = fresh()
+    short.data.push_bytes(b"D\0\0\0\x01")
+    assert short.read_on([0]) == .Broken
+    let missing = fresh()
+    frame(mut missing.data, 'Z', b"I")
+    assert missing.read_on([0]) == .Broken
+    let extra = fresh()
+    frame(mut extra.data, '2', b"")
+    assert extra.read_on([]) == .Broken
+}
+
+test "a question is the bytes of Bind and Execute" {
+    let q = Questions.new(known())
+    q.ask(0, [.Int(-2)])
+    assert q.bytes.view_of() == b"B\0\0\0\x1c\0s0\0\0\x01\0\x01\0\x01\0\0\0\x04\xff\xff\xff\xfe\0\x02\0\x01\0\0E\0\0\0\t\0\0\0\0\0"
+}
+
+test "an integer too big for its parameter goes as text" {
+    let q = Questions.new(known())
+    q.ask(0, [.Int(99_999_999_999)])
+    let bytes = q.bytes.view_of()
+    // The format code is 0 (text), then one value of 11 characters.
+    assert bytes[11] == 0 && bytes[12] == 0 && bytes[18] == 11
+}
+
+test "a wrong statement or a wrong count asks nothing" {
+    let q = Questions.new(known())
+    q.ask(9, [])
+    q.ask(0, [])
+    assert q.misasked() && q.bytes.len() == 0
+    q.reset()
+    assert !q.misasked() && q.count() == 0
+}
+
+test "an open transaction ends the connection" {
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, '2', b"")
+    frame(mut wire, 'C', b"BEGIN\0")
+    frame(mut wire, 'Z', b"T")
+    let a = fresh()
+    a.data.push_bytes(wire.view_of())
+    assert a.read_on([0]) == .Broken
+}
+
+test "each integer type has its own limits" {
+    assert fits(OID_INT2, 32_767) && !fits(OID_INT2, 32_768) && fits(OID_INT2, -32_768) && !fits(OID_INT2, -32_769)
+    assert fits(OID_INT4, 2_147_483_647) && !fits(OID_INT4, 2_147_483_648) && fits(OID_INT8, 2_147_483_648)
+}
+
+test "a table that changed is recognised in any language, other refusals are not" {
+    let a = fresh()
+    frame(mut a.data, 'E', b"C0A000\0Mil piano in cache non deve cambiare\0RRevalidateCachedQuery\0\0")
+    frame(mut a.data, 'Z', b"I")
+    assert a.read_on([0]) == .Whole && a.outdated
+    a.forget()
+    assert !a.outdated
+    frame(mut a.data, 'E', b"C0A000\0Mcached plan\0RExecInitNode\0\0")
+    frame(mut a.data, 'Z', b"I")
+    assert a.read_on([0]) == .Whole && !a.outdated
+}

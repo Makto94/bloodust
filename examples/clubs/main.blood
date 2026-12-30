@@ -1,0 +1,53 @@
+/// psql -c "CREATE TABLE club (id int PRIMARY KEY, name text NOT NULL, visits int NOT NULL DEFAULT 0)" \
+///      -c "INSERT INTO club VALUES (1, 'Napoli')"
+/// DATABASE_URL=postgres://me@127.0.0.1/me blood run clubs.main, then curl localhost:8080/club/1
+namespace clubs
+
+const HOME: u32 = 1
+const CLUB: u32 = 2
+const VISIT: u32 = 3
+
+@derive(std.Json)
+struct Club { id: i64, name: str, visits: i64 }
+
+layer Clubs: bloodust.App needs { std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+        bloodust.on(mut b, .Get, "/club/{id}", CLUB)?
+        bloodust.on(mut b, .Post, "/club/{id}/visit", VISIT)?
+    }
+    fn statements() -> Vec<str> {
+        ["SELECT id, name, visits FROM club WHERE id = $$1", "UPDATE club SET visits = visits + 1 WHERE id = $$1"]
+    }
+    fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .Reply(http.Response.status(400))
+        // Both leave together and succeed or fail together.
+        if req.route_id() == VISIT { q.ask(1, [.Int(id)]) }
+        q.ask(0, [.Int(id)])
+        .Wait
+    }
+    fn answer(_call: bloodust.Call, rows: bloodust.Answers, mut _q: bloodust.Questions) -> bloodust.Next {
+        let last = rows.parts() - 1
+        let .Some(id) = rows.int(last, 0, 0) else { return .Reply(http.Response.status(404)) }
+        let club = Club { id, name: rows.text(last, 0, 1) ?? "", visits: rows.int(last, 0, 2) ?? 0 }
+        .Reply(http.Response.json(200, club))
+    }
+    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("clubs: PostgreSQL: $what") }
+    fn inline(_req: http.Request) -> http.Response { http.Response.text(200, "GET /club/1") }
+}
+
+fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, std.sys.Env, std.tasks.Tasks } fails { bloodust.Stopped } {
+    let database = pg.Config.from_url(std.sys.Env.var("DATABASE_URL") ?? "postgres://postgres@127.0.0.1/postgres") catch {
+        _ => fail bloodust.Stopped { reason: "DATABASE_URL is not valid" }
+    }
+    bloodust.serve(move database, bloodust.Options { reactors: 1 })?
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, Clubs } {
+        let ended = try start()
+        if ended is .Err(e) { std.sys.Stdio.eprintln("clubs: ${e.reason}") }
+        1
+    }
+}

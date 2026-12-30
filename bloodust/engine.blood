@@ -1,0 +1,215 @@
+/// The engine: what an application writes, and how it is served.
+namespace bloodust
+
+/// What a handler wants next.
+pub enum Next {
+    /// Answer now.
+    Reply(http.Response),
+    /// Answer when PostgreSQL has replied to what was asked with [[Questions.ask]].
+    Wait,
+}
+
+/// An application. Its handlers run on the reactor threads and never wait, so they must not block.
+///
+/// Routes added with [[on]] go through `ask` and, once PostgreSQL has replied, `answer`. Routes added with
+/// `RouterBuilder.add` need no database and go to `inline`.
+pub shareable service App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict };
+    /// Every statement the application uses. They are prepared once on each connection, and named by their index.
+    fn statements() -> Vec<str>;
+    /// A request arrived: answer it, or ask and wait.
+    fn ask(req: http.Request, mut q: Questions) -> Next;
+    /// PostgreSQL replied: answer, or ask again.
+    fn answer(call: Call, rows: Answers, mut q: Questions) -> Next;
+    /// There is no reply to answer with. [[plain_failure]] is a good default.
+    fn failed(call: Call, failure: Failure) -> http.Response;
+    /// A connection to PostgreSQL ended, and why. For the log: the engine connects again by itself.
+    fn trouble(what: str) -> ();
+    /// A route that needs no database.
+    fn inline(req: http.Request) -> http.Response;
+}
+
+/// 503 for what may work in a moment, 504 for what took too long, 400 for a value PostgreSQL refused (SQLSTATE
+/// class 22), 409 for a broken constraint (class 23), 500 otherwise. The body never carries the database's words.
+pub fn plain_failure(failure: Failure) -> http.Response {
+    http.Response.status(match failure {
+        .Lost | .Busy => 503,
+        .TimedOut => 504,
+        .Misasked => 500,
+        .Refused { code, .. } => {
+            if code.starts_with("22") { 400 } else if code.starts_with("23") { 409 } else if code == "57014" { 504 } else { 500 }
+        }
+    })
+}
+
+/// Adds a route whose handler asks PostgreSQL.
+pub fn on(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32) fails { http.RouteConflict } {
+    b.add(method, pattern, id, http.RoutePolicy { body_plan: .Worker {} })?
+}
+
+pub struct Options {
+    pub addr: u32 = http.LOOPBACK,
+    pub port: u16 = 8080,
+    /// Threads, each with its own HTTP loop and database connections. One per core you give it.
+    pub reactors: u64 = 1,
+    /// PostgreSQL connections per reactor. One is fastest when every query is short; a slow query delays only the
+    /// requests behind it on the same connection, so add some when queries differ.
+    pub links: u64 = 2,
+    /// How long a request may wait for PostgreSQL before 504. PostgreSQL gets it as `statement_timeout`.
+    pub timeout_ms: u64 = 5000,
+    /// Extra connections per reactor for the requests that call [[Questions.take_your_time]], and their own limit.
+    pub slow_links: u64 = 0,
+    pub slow_timeout_ms: u64 = 30_000,
+    /// How long a connection may take to be ready.
+    pub connect_ms: u64 = 2000,
+    /// Requests that may wait at once on one reactor; past this they get 503.
+    pub max_waiting: u64 = 4096,
+    pub max_conns: u64 = 20_000,
+    /// The bytes one connection may hold of what PostgreSQL answered. A larger answer ends the connection.
+    pub max_answer: u64 = 67_108_864,
+    pub drain_ms: u64 = 2000,
+    pub http: http.Config = http.Config {},
+    pub nap_step_ns: u64 = 8_000,
+    pub nap_max_ns: u64 = 200_000,
+}
+
+/// The server could not start, or a reactor stopped.
+pub struct Stopped { pub reason: str }
+
+pub bundle System = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+
+/// [[serve_until]] with nothing to stop it.
+pub fn serve(move database: pg.Config, options: Options) needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    let never = std.sync.WaitFlag.new()
+    defer never.close()
+    serve_until(move database, options, never)?
+}
+
+/// Serves until `stop` is set, then stops accepting, answers who is waiting within `options.drain_ms`, and returns.
+/// A reactor that fails stops the others too, so the caller sees it. `database.host` is an IPv4 address, a name, or the directory of a Unix socket.
+///
+/// The first connection is made before the port opens, so a wrong password or a statement PostgreSQL does not
+/// accept stops the start with its reason. There is no TLS to PostgreSQL: keep it on the same machine or network.
+pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.WaitFlag)
+    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    if database.sslmode is .Require || database.sslmode is .VerifyFull { fail Stopped { reason: "TLS to PostgreSQL is not supported" } }
+    if options.reactors == 0 || options.links == 0 { fail Stopped { reason: "reactors and links must be at least 1" } }
+    let path = if database.host.starts_with("/") { "${database.host}/.s.PGSQL.${database.port}" } else { "" }
+    let ip = if path.len() > 0 { 0 } else { address_of(database.host)? }
+    let target = Target {
+        config: move database, path, ip, statements: App.statements(), connect_ms: options.connect_ms, max_answer: options.max_answer,
+    }
+    let over = std.sync.WaitFlag.new()
+    defer over.close()
+    run_shards(target, options, stop, over, options.reactors - 1)?
+}
+
+priv fn address_of(host: str) -> u32 needs { std.sys.Dns } fails { Stopped } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { return ip.bits() }
+    let found = std.sys.Dns.resolve(host) ?? fail Stopped { reason: "cannot resolve $host" }
+    for text in found { if (try std.sys.Ipv4Addr.parse(text)) is .Ok(ip) { return ip.bits() } }
+    fail Stopped { reason: "$host has no IPv4 address" }
+}
+
+priv fn run_shards(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag, more: u64)
+    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    if more == 0 {
+        defer over.notify_all()
+        return run_shard(target, options, stop, over)?
+    }
+    scope {
+        let other = fork { run_shards(target, options, stop, over, 0)? }
+        let mine = try run_shards(target, options, stop, over, more - 1)
+        other.join()?
+        if mine is .Err(e) { fail Stopped { reason: e.reason.clone() } }
+    }
+}
+
+priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
+    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    let shard = Shard.new(options)
+    let dialer = Dialer.new(shard.links.len())
+    defer dialer.close()
+    shard.links[0].open_first(target, dialer, mut shard.questions)?
+    let cell = std.sync.Shared.new_mutex<Shard>(move shard)
+    defer cell.release_mutex()
+    let settings = http.ServerConfig {
+        addr: options.addr, port: options.port, reuseport: options.reactors > 1, max_conns: options.max_conns, config: options.http,
+        drain_ms: options.drain_ms,
+    }
+    let pace = Pace {
+        quick: options.links, max_waiting: options.max_waiting, nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns,
+    }
+    let wake: std.sync.Channel<http.OffloadWake> = std.sync.Channel.new(1)
+    defer wake.close_drain(|move w| w.release())
+    let ended: Option<str> = provide { http.SseHub.None, Lane(target.clone(), dialer, pace, cell, wake), http.Ticker.None, http.PipeLane.None, Gate } {
+        scope {
+            let dialing = fork { dial_for(target.path, dialer) }
+            let reason = serve_http(move settings, stop, over)
+            std.tasks.Task.cancel(move dialing)
+            reason
+        }
+    }
+    if ended is .Some(reason) { fail Stopped { reason } }
+}
+
+priv fn serve_http(move settings: http.ServerConfig, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
+    -> Option<str> needs { http.Exchange, http.SseHub, http.WorkerLane, http.Ticker, http.PipeLane, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let (server, handle) = http.BoundServer.bind(move settings) catch { e => return .Some("cannot listen: ${std.text.show(e.kind)}") }
+    defer handle.release()
+    let ended = std.sync.WaitFlag.new()
+    defer ended.close()
+    scope {
+        let watching = fork { stop_with(handle, stop, over, ended) }
+        let reason = run_http(move server)
+        ended.notify_all()
+        watching.join_ok()
+        reason
+    }
+}
+
+/// Passes `stop`, or the end of another reactor, on to this one.
+priv fn stop_with(handle: http.ServerHandle, stop: std.sync.WaitFlag, over: std.sync.WaitFlag, ended: std.sync.WaitFlag) {
+    while !ended.wait_timeout(200_000_000) {
+        if stop.is_set() || over.is_set() {
+            handle.shutdown()
+            return
+        }
+    }
+}
+
+priv fn run_http(move server: http.BoundServer)
+    -> Option<str> needs { http.Exchange, http.SseHub, http.WorkerLane, http.Ticker, http.PipeLane, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    try {
+        server.run()?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("http: ${std.text.show(kind)}"),
+        http.RouteConflict.Duplicate { path, .. } => .Some("two routes for $path"),
+        http.RouteConflict.InvalidPattern { path, reason, .. } => .Some("route $path: $reason"),
+        http.RouteConflict.DuplicateRouteId { id } => .Some("two routes with id $id"),
+        http.RouteConflict.AmbiguousParam { first_path, second_path, .. } | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } =>
+            .Some("$first_path and $second_path are ambiguous"),
+        http.RouteConflict.BacktrackLimitExceeded { .. } => .Some("the routes are too ambiguous"),
+    }
+}
+
+/// Connects before serving, and waits for it.
+fn Link.open_first(mut l: Link, target: Target, dialer: Dialer, mut questions: Questions)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Stopped } {
+    let start = std.sys.Clock.now()
+    l.dial(target, start)
+    while l.phase != .Ready {
+        if l.phase == .Down { fail Stopped { reason: "PostgreSQL: ${l.trouble}" } }
+        // The socket is open already: nothing here asks the dialer.
+        if !l.turn(0, target, dialer, mut questions, std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.nanos(500_000)) }
+    }
+}
+
+layer Gate: http.Exchange needs { App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { App.routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 200 { return .Reply(App.inline(req)) }
+        .Reply(http.Response.status(if meta.match_status == 0 { 404 } else { meta.match_status }))
+    }
+}

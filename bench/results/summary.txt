@@ -1,0 +1,50 @@
+/db rounds 10 thermometer [93142, 94938, 90547, 95139, 89205, 91825, 100001, 102132, 102494, 104135]
+  axum_tcp         rps   46112 min 17416 max 55327 app_us 40.6 pg_us 39.1 p50 4.60 p99 23.6 err 0
+  axum_unix        rps   58887 min 45434 max 63138 app_us 33.1 pg_us 25.6 p50 3.76 p99 16.3 err 0
+  dust_tcp_uring   rps   59849 min 47147 max 64413 app_us 32.0 pg_us 32.2 p50 3.90 p99 13.0 err 0
+  dust_unix        rps   72406 min 54610 max 76175 app_us 26.8 pg_us 23.4 p50 3.04 p99 15.6 err 0
+  dust_unix_uring  rps   70396 min 59660 max 78394 app_us 27.4 pg_us 23.2 p50 3.04 p99 16.9 err 0
+  vortex_7         rps   24643 min 19467 max 27923 app_us 62.4 pg_us 74.0 p50 9.32 p99 43.5 err 0
+  vortex_unix_7    rps   29011 min 24154 max 31966 app_us 55.5 pg_us 62.5 p50 8.00 p99 38.8 err 0
+   dust_unix_uring / vortex_unix_7 = 2.43 (1.88-2.92)
+   dust_unix_uring / axum_unix = 1.28 (1.00-1.37)
+   dust_tcp_uring / vortex_7 = 2.40 (1.99-2.67)
+   dust_tcp_uring / axum_tcp = 1.31 (0.91-3.20)
+   dust_unix / axum_unix = 1.22 (0.93-1.60)
+/queries?q=20 rounds 5 thermometer [108678, 92433, 106672, 107791, 87605]
+  axum_tcp         rps    2689 min 2519 max 2780 app_us 469.9 pg_us 748.9 p50 92.53 p99 144.3 err 0
+  axum_unix        rps    4349 min 3963 max 4556 app_us 325.9 pg_us 461.6 p50 57.60 p99 101.7 err 0
+  dust_tcp_uring   rps    8334 min 8201 max 8843 app_us 115.1 pg_us 238.2 p50 29.54 p99 43.0 err 0
+  dust_unix_uring  rps    8795 min 8106 max 8869 app_us 108.0 pg_us 226.2 p50 28.88 p99 47.1 err 0
+  vortex_7         rps    6178 min 2644 max 6809 app_us 157.0 pg_us 317.5 p50 39.72 p99 112.8 err 0
+  vortex_unix_7    rps    6578 min 6291 max 7210 app_us 152.0 pg_us 302.2 p50 37.54 p99 79.1 err 0
+   dust_unix_uring / vortex_unix_7 = 1.34 (1.12-1.41)
+   dust_unix_uring / axum_unix = 1.96 (1.86-2.15)
+   dust_tcp_uring / vortex_7 = 1.35 (1.20-3.34)
+   dust_tcp_uring / axum_tcp = 3.14 (3.02-3.26)
+/fortunes rounds 5 thermometer [110796, 107876, 97201, 97422, 92843]
+  axum_tcp         rps   42111 min 35127 max 48151 app_us 45.3 pg_us 34.5 p50 5.07 p99 29.4 err 0
+  axum_unix        rps   48882 min 45654 max 50910 app_us 39.9 pg_us 23.4 p50 4.67 p99 40.6 err 0
+  dust_tcp_uring   rps   53666 min 47362 max 58057 app_us 35.9 pg_us 32.7 p50 4.12 p99 18.2 err 0
+  dust_unix_uring  rps   51540 min 46625 max 65126 app_us 36.4 pg_us 23.0 p50 4.00 p99 24.1 err 0
+  vortex_7         rps   25088 min 19705 max 27593 app_us 64.0 pg_us 70.9 p50 8.72 p99 39.6 err 0
+  vortex_unix_7    rps   29171 min 24993 max 38943 app_us 55.4 pg_us 58.7 p50 8.04 p99 55.1 err 0
+   dust_unix_uring / vortex_unix_7 = 1.73 (1.67-1.95)
+   dust_unix_uring / axum_unix = 1.08 (1.02-1.33)
+   dust_tcp_uring / vortex_7 = 2.16 (1.77-2.82)
+   dust_tcp_uring / axum_tcp = 1.38 (1.01-1.58)
+/updates?q=20 rounds 5 thermometer [87105, 86015, 86610, 91259, 80126]
+  axum_tcp         rps    1657 min 1570 max 1748 app_us 714.0 pg_us 1210.9 p50 145.56 p99 275.7 err 0
+  axum_unix        rps    2355 min 1782 max 2592 app_us 524.3 pg_us 847.6 p50 103.39 p99 242.0 err 0
+  dust_tcp_uring   rps    4333 min 3607 max 4578 app_us 199.7 pg_us 460.5 p50 56.87 p99 102.3 err 0
+  dust_unix_uring  rps    4603 min 4114 max 4674 app_us 196.8 pg_us 434.8 p50 53.95 p99 95.3 err 0
+  vortex_7         rps    3215 min 2832 max 3478 app_us 235.6 pg_us 619.7 p50 75.23 p99 173.5 err 0
+  vortex_unix_7    rps    3169 min 1931 max 3587 app_us 270.8 pg_us 631.9 p50 77.03 p99 190.0 err 0
+   dust_unix_uring / vortex_unix_7 = 1.40 (1.28-2.20)
+   dust_unix_uring / axum_unix = 1.96 (1.75-2.39)
+   dust_tcp_uring / vortex_7 = 1.32 (1.25-1.38)
+   dust_tcp_uring / axum_tcp = 2.62 (2.19-2.70)
+/json rounds 5 thermometer [0, 0, 0, 0, 0]
+  dust_unix_uring  rps   90957 min 80959 max 102221 app_us 20.9 pg_us 0.0 p50 1.94 p99 11.4 err 0
+  vortex_unix_7    rps  102928 min 30003 max 111343 app_us 16.0 pg_us 0.0 p50 1.44 p99 8.4 err 0
+   dust_unix_uring / vortex_unix_7 = 0.99 (0.79-3.03)

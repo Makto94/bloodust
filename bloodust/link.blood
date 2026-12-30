@@ -1,0 +1,435 @@
+/// A link: one PostgreSQL connection and the ledger of the requests that wait on it.
+///
+/// PostgreSQL answers in the order it was asked, so the oldest entry is always the next reply. Nothing here
+/// waits: `turn` sends what it can, reads what is there and returns.
+namespace bloodust
+
+priv const READ_MAX: u64 = 262_144
+priv const RETRY_NS: u64 = 100_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// One request that waits for PostgreSQL.
+pub struct Call {
+    pub route: u32,
+    /// What [[Questions.remember]] kept: 0 and empty on the first answer.
+    pub step: u32,
+    pub carry: str,
+}
+
+struct Entry {
+    conn: http.ConnId,
+    call: Call,
+    asked: Vec<u32>,
+    due: u64,
+    /// The edition of [[Questions.known]] its questions were written in.
+    edition: u64,
+}
+
+@derive(Copy, Eq, Show)
+enum Phase { Down, Dialing, Greeting, Learning, Ready }
+
+/// Where and how to connect, resolved once.
+struct Target {
+    config: pg.Config,
+    /// Set for a Unix socket.
+    path: str,
+    ip: u32,
+    statements: Vec<str>,
+    connect_ms: u64,
+    max_answer: u64,
+}
+
+struct Link {
+    /// How long a request may wait on this link.
+    timeout_ms: u64,
+    fd: i32,
+    phase: Phase,
+    retry_at: u64,
+    /// When a handshake that is still running has failed.
+    give_up_at: u64,
+    hello: std.bytes.Bytes,
+    hello_at: u64,
+    scram: Option<pg.ScramClient>,
+    /// The edition this connection prepared its statements in.
+    edition: u64,
+    ask: std.bytes.Bytes,
+    ask_at: u64,
+    answers: Answers,
+    entries: std.VecDeque<Entry>,
+    /// How many of the oldest entries were asked on a connection that is gone, and why.
+    lost: u64,
+    timed_out: bool,
+    /// Why the last connection ended, and what the application was told about it.
+    trouble: str,
+    told: str,
+}
+
+fn Link.new(timeout_ms: u64) -> Link {
+    Link {
+        timeout_ms, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
+        ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
+        lost: 0, timed_out: false, trouble: "", told: "",
+    }
+}
+
+/// Gives up on every entry. Their questions go with them: one that left later would be answered to somebody else.
+fn Link.lose_all(mut l: Link) {
+    l.lost = l.entries.len()
+    l.timed_out = false
+    l.ask.clear()
+    l.ask_at = 0
+}
+
+/// Whether PostgreSQL sent a reply nobody asked for. Notices and settings may come at any time.
+fn Link.has_stray_reply(l: Link) -> bool {
+    let data = l.answers.data.view_of()
+    if l.phase != .Ready || l.entries.len() > 0 || data.len() <= l.answers.next { return false }
+    let tag = data[l.answers.next]
+    tag != 'N' && tag != 'S' && tag != 'A'
+}
+
+/// The connection is gone: every entry is lost, in order.
+fn Link.drop_all(mut l: Link, now: u64) {
+    if l.phase != .Ready { l.retry_at = now + RETRY_NS }
+    l.phase = .Down
+    l.hello.zeroize()
+    l.hello.clear()
+    l.hello_at = 0
+    l.scram = .None
+    l.lose_all()
+    l.answers.wipe()
+}
+
+fn Link.hang_up(mut l: Link, now: u64) needs { std.sys.Net } {
+    if l.fd >= 0 {
+        std.sys.Net.close(std.os.from_raw(l.fd)) ?? ()
+        l.fd = -1
+    }
+    l.drop_all(now)
+}
+
+/// Why a connection was dropped, in words.
+struct Trouble { text: str }
+
+priv fn of_io(e: std.sys.IoError) -> Trouble { Trouble { text: std.text.show(e) } }
+
+priv fn of_pg(e: pg.Error) -> Trouble { Trouble { text: std.text.show(e) } }
+
+/// A Unix socket made by [[dial_for]] for link `at`, or why there is none.
+struct Dialed { at: u64, fd: i32, trouble: str }
+
+/// Where a reactor asks for Unix sockets, and where they come back.
+struct Dialer { wanted: std.sync.Channel<u64>, made: std.sync.Channel<Dialed> }
+
+fn Dialer.new(links: u64) -> Dialer {
+    Dialer { wanted: std.sync.Channel.new<u64>(links), made: std.sync.Channel.new<Dialed>(links) }
+}
+
+fn Dialer.close(move d: Dialer) needs { std.sys.Net } {
+    let Dialer { wanted, made } = move d
+    wanted.release()
+    while made.try_recv() is .Ok(dialed) { if dialed.fd >= 0 { std.sys.Net.close(std.os.from_raw(dialed.fd)) ?? () } }
+    made.release()
+}
+
+/// Connects Unix sockets beside the reactor: the kernel holds that call for as long as a frozen PostgreSQL accepts nobody.
+fn dial_for(path: str, dialer: Dialer) needs { std.sys.Unix, std.sys.Net } {
+    loop {
+        let at = dialer.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let dialed: Dialed = try {
+            let fd = std.sys.Unix.connect(path)?
+            Dialed { at, fd: std.os.into_raw(move fd), trouble: "" }
+        } catch { e => Dialed { at, fd: -1, trouble: std.text.show(e) } }
+        let fd = dialed.fd
+        if dialer.made.send(move dialed) is .Err(_) && fd >= 0 { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+    }
+}
+
+/// Goes on with the socket the dialer made.
+fn Link.adopt(mut l: Link, target: Target, dialed: Dialed, now: u64) needs { std.sys.Net } {
+    l.fd = dialed.fd
+    l.give_up_at = now + target.connect_ms * 1_000_000
+    try {
+        if dialed.fd < 0 { fail Trouble { text: dialed.trouble.clone() } }
+        l.keep(target)?
+    } catch {
+        e => {
+            l.trouble = e.text.clone()
+            l.hang_up(now)
+        }
+    }
+}
+
+/// Makes the socket non-blocking and says hello.
+fn Link.keep(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble } {
+    let fd: std.os.Fd = std.os.from_raw(l.fd)
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(move fd)
+    if ready is .Err(e) { fail of_io(e) }
+    l.greet(target)?
+}
+
+/// Starts a connection. The answer comes on a later turn.
+fn Link.dial(mut l: Link, target: Target, now: u64) needs { std.sys.Net, std.sys.Unix } {
+    l.give_up_at = now + target.connect_ms * 1_000_000
+    l.open(target) catch {
+        e => {
+            l.trouble = e.text.clone()
+            l.hang_up(now)
+        }
+    }
+}
+
+fn Link.open(mut l: Link, target: Target) needs { std.sys.Net, std.sys.Unix } fails { Trouble } {
+    if target.path.len() > 0 {
+        let fd = std.sys.Unix.connect(target.path) catch { e => fail of_io(e) }
+        l.fd = std.os.into_raw(move fd)
+        return l.keep(target)?
+    }
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(target.ip), target.config.port)
+    let started = std.sys.Net.connect_start(address) catch { e => fail of_io(e) }
+    match move started {
+        .Connected { fd } => l.fd = std.os.into_raw(move fd),
+        .InProgress { fd } => {
+            // Linux and macOS answer "would block" to a send on a socket still connecting, so nobody has to watch
+            // for the moment it is ready. This call only turns Nagle's delay off.
+            let checked = try std.sys.Net.connect_finish(fd)
+            l.fd = std.os.into_raw(move fd)
+            if checked is .Err(e) { fail of_io(e) }
+        }
+    }
+    l.greet(target)?
+}
+
+fn Link.greet(mut l: Link, target: Target) fails { Trouble } {
+    // A reply that takes longer than a request may wait is of no use: PostgreSQL stops working on it too.
+    let options = "${target.config.options} -c statement_timeout=${l.timeout_ms}"
+    let out: Vec<u8> = Vec.new()
+    pg.encode_startup(pg.StartupParams {
+        user: target.config.user.clone(), database: target.config.database.clone(),
+        application_name: target.config.application_name.clone(), options,
+    }, mut out) catch { e => fail of_pg(e) }
+    l.hello.push_bytes(out)
+    l.phase = .Greeting
+}
+
+/// Sends, reads, never waits. Returns whether anything moved.
+fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions: Questions, now: u64)
+    -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    if l.phase == .Down {
+        if now < l.retry_at {
+            l.lose_all()
+            return false
+        }
+        if target.path.len() == 0 { l.dial(target, now) } else {
+            l.phase = .Dialing
+            let _ = dialer.wanted.try_send(at)
+        }
+        return true
+    }
+    if l.phase != .Ready && l.oldest_is_late(now) {
+        // The requests give up, the connection does not: `give_up_at` is its own limit.
+        l.lose_all()
+        l.timed_out = true
+    }
+    if l.phase == .Dialing { return false }
+    if l.phase != .Ready && now >= l.give_up_at {
+        l.trouble = "PostgreSQL did not answer within ${target.connect_ms} ms"
+        l.hang_up(now)
+        return true
+    }
+    if l.phase == .Ready && l.oldest_is_late(now) {
+        l.trouble = "PostgreSQL did not answer within ${l.timeout_ms} ms"
+        l.hang_up(now)
+        l.timed_out = true
+        return true
+    }
+    let fd: std.os.Fd = std.os.from_raw(l.fd)
+    let moved = try { l.exchange(fd, target, mut questions)? } catch {
+        e => {
+            l.trouble = e.text.clone()
+            let _ = std.os.into_raw(move fd)
+            l.hang_up(now)
+            return true
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    moved
+}
+
+/// Whether a handshake is under way: it goes on even when nobody waits, or it would expire half way.
+fn Link.is_connecting(l: Link) -> bool { l.phase != .Ready && l.phase != .Down }
+
+/// Whether something waits here that was asked before a table changed: this connection would answer it in other
+/// formats. Editions only grow, so the oldest entry speaks for all.
+fn Link.holds_older_edition(l: Link) -> bool {
+    let .Some(oldest) = l.entries.front() else { return false }
+    oldest.edition != l.edition
+}
+
+fn Link.goes_before(l: Link, other: Link) -> bool {
+    if (l.phase == .Ready) != (other.phase == .Ready) { return l.phase == .Ready }
+    l.entries.len() < other.entries.len()
+}
+
+fn Link.oldest_is_late(l: Link, now: u64) -> bool {
+    let .Some(oldest) = l.entries.front() else { return false }
+    oldest.due <= now
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
+
+priv fn send_some(fd: std.os.Fd, mut from: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Trouble } {
+    if from.len() == at { return false }
+    let sent = std.sys.Net.send_from(fd, from, at) catch { e => { if would_block(e) { 0 } else { fail of_io(e) } } }
+    at += sent
+    if at == from.len() {
+        from.clear()
+        at = 0
+    }
+    sent > 0
+}
+
+fn Link.exchange(mut l: Link, fd: std.os.Fd, target: Target, mut questions: Questions)
+    -> bool needs { std.sys.Net, std.sys.Random, crypto.Crypto } fails { Trouble } {
+    let moved = false
+    if l.phase == .Ready {
+        moved = send_some(fd, mut l.ask, mut l.ask_at)?
+        if l.entries.len() == 0 { return moved }
+        l.answers.compact()
+    } else { moved = send_some(fd, mut l.hello, mut l.hello_at)? }
+    let got = std.sys.Net.recv_upto(fd, mut l.answers.data, READ_MAX) catch {
+        e => { if would_block(e) { return moved } else { fail of_io(e) } }
+    }
+    if got == 0 { fail Trouble { text: "PostgreSQL closed the connection" } }
+    if l.answers.data.len() > target.max_answer { fail Trouble { text: "an answer is larger than Options.max_answer" } }
+    if l.phase != .Ready { l.shake_hands(target, mut questions) catch { e => fail of_pg(e) } }
+    true
+}
+
+/// Hangs up a resting connection that PostgreSQL closed meanwhile, so the next request finds out before it is sent.
+fn Link.look_alive(mut l: Link, now: u64) needs { std.sys.Net } {
+    if l.phase != .Ready || l.entries.len() > 0 { return }
+    let fd: std.os.Fd = std.os.from_raw(l.fd)
+    let closed = try { std.sys.Net.recv_upto(fd, mut l.answers.data, READ_MAX)? == 0 } catch { e => !would_block(e) }
+    let _ = std.os.into_raw(move fd)
+    if closed || l.has_stray_reply() {
+        l.trouble = "PostgreSQL closed the connection"
+        l.hang_up(now)
+    }
+}
+
+/// Startup, authentication, and one Parse + Describe for each statement.
+fn Link.shake_hands(mut l: Link, target: Target, mut questions: Questions) needs { std.sys.Random, crypto.Crypto } fails { pg.Error } {
+    loop {
+        let data = l.answers.data.view_of()
+        let at = l.answers.next
+        if data.len() < at + 5 { return }
+        let size = u32_at(data, at + 1)
+        if size < 4 || size > pg.MAX_MESSAGE_LEN { fail pg.Error.Protocol("bad frame length") }
+        if data.len() < at + 1 + size { return }
+        if data[at] == 't' {
+            let params: Vec<u32> = Vec.new()
+            if size < 6 || size < 6 + u16_at(data, at + 5) * 4 { fail pg.Error.Protocol("bad parameter description") }
+            for i in 0..u16_at(data, at + 5) { params.push(u32_at(data, at + 7 + i * 4).to_u32()) }
+            l.answers.known.push(Statement { params, columns: Vec.new() })
+            l.answers.next = at + 1 + size
+            continue
+        }
+        let message = pg.decode_backend(data[at], data[at + 5..at + 1 + size])?
+        l.answers.next = at + 1 + size
+        match move message {
+            .AuthCleartext => {
+                // The rule of pkg/pg: a clear password crosses a network only when TLS was switched off on purpose.
+                if target.path.len() == 0 && !(target.config.sslmode is .Disable) {
+                    fail pg.Error.Auth("the server asks for a clear password: use scram-sha-256")
+                }
+                let out: Vec<u8> = Vec.new()
+                pg.encode_password(target.config.password, mut out)?
+                l.hello.push_bytes(out)
+            }
+            .AuthMd5 { .. } => fail pg.Error.Auth("md5 passwords are not supported: use scram-sha-256"),
+            .AuthSasl { mechanisms } => {
+                if !mechanisms.contains("SCRAM-SHA-256") { fail pg.Error.Auth("the server does not offer SCRAM-SHA-256") }
+                let nonce = std.enc.base64_str(std.sys.Random.bytes(24) ?? fail pg.Error.Auth("no random bytes for SCRAM"), .Standard)
+                let (client, first) = pg.ScramClient.client_first(nonce)?
+                l.scram = .Some(move client)
+                let out: Vec<u8> = Vec.new()
+                pg.encode_sasl_initial_response("SCRAM-SHA-256", first, mut out)?
+                l.hello.push_bytes(out)
+            }
+            .AuthSaslContinue { data: text } => {
+                let first = std.text.from_utf8_slice(text) ?? fail pg.Error.Protocol("SCRAM message is not UTF-8")
+                let .Some(client) = l.scram.take() else { fail pg.Error.Protocol("SCRAM out of order") }
+                let last = client.handle_server_first(target.config.password, first)?
+                l.scram = .Some(move client)
+                let out: Vec<u8> = Vec.new()
+                pg.encode_sasl_response(last, mut out)?
+                l.hello.push_bytes(out)
+            }
+            .AuthSaslFinal { data: text } => {
+                let last = std.text.from_utf8_slice(text) ?? fail pg.Error.Protocol("SCRAM message is not UTF-8")
+                let .Some(client) = l.scram.take() else { fail pg.Error.Protocol("SCRAM out of order") }
+                client.verify_server_final(last)?
+            }
+            .AuthUnknown(code) => fail pg.Error.Auth("unsupported authentication method $code"),
+            .AuthOk => {
+                if l.scram is .Some(_) { fail pg.Error.Auth("the server skipped its half of SCRAM") }
+            }
+            .ErrorResponse(e) => fail pg.Error.Server(move e),
+            .ReadyForQuery { .. } => {
+                if l.phase == .Learning || target.statements.len() == 0 {
+                    if l.answers.known.len() != target.statements.len() { fail pg.Error.Protocol("statements without a description") }
+                    l.edition = questions.learn(l.answers.known)
+                    if l.holds_older_edition() { l.lose_all() }
+                    l.phase = .Ready
+                    return
+                }
+                l.phase = .Learning
+                l.answers.known.clear()
+                l.prepare(target)?
+            }
+            .RowDescription { fields } => {
+                let columns: Vec<Kind> = Vec.with_capacity(fields.len())
+                for field in fields { columns.push(kind_of(field.type_oid)) }
+                if l.answers.known.len() == 0 { fail pg.Error.Protocol("a description nobody asked for") }
+                let last = l.answers.known.len() - 1
+                l.answers.known[last].columns = move columns
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Link.prepare(mut l: Link, target: Target) fails { pg.Error } {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..target.statements.len() {
+        pg.encode_parse("s$i", target.statements[i], [], mut out)?
+        pg.encode_describe('S', "s$i", mut out)?
+    }
+    pg.encode_sync(mut out)
+    l.hello.push_bytes(out)
+}
+
+/// Moves the questions of one request into the ledger.
+fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questions) {
+    // Under a steady load the buffer is never empty: give back what has left.
+    if l.ask_at > READ_MAX {
+        l.ask.consume(l.ask_at)
+        l.ask_at = 0
+    }
+    l.ask.push_bytes(q.bytes.view_of())
+    l.ask.push_str("S\0\0\0\x04")
+    l.entries.push_back(Entry {
+        conn, due, edition: q.edition, asked: std.mem.take(mut q.asked),
+        call: Call { route, step: q.step, carry: std.mem.take(mut q.carry) },
+    })
+    q.reset()
+}
+
+fn Link.read_oldest(mut l: Link) -> Reading {
+    let .Some(oldest) = l.entries.front() else { return .NotYet }
+    if l.phase != .Ready { return .NotYet }
+    if oldest.edition != l.edition { return .Broken }
+    l.answers.read_on(oldest.asked)
+}

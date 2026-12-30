@@ -1,0 +1,12 @@
+/// A PostgreSQL-native web server engine: one thread per core owns its HTTP connections and its database
+/// connections, so a request that waits for PostgreSQL is a ledger entry and never a task, a thread or a lock.
+Package {
+    name: "bloodust"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

@@ -1,0 +1,207 @@
+/// Answers: PostgreSQL's replies, read where they landed. Rows are positions in the receive buffer, never copies.
+namespace bloodust
+
+/// Why a request has no rows.
+@derive(Eq, Show)
+pub enum Failure {
+    /// PostgreSQL refused a question: its SQLSTATE and message.
+    Refused { code: str, message: str },
+    /// The connection died before the reply came. A write may have happened.
+    Lost,
+    /// No reply within `Options.timeout_ms`. A write may have happened.
+    TimedOut,
+    /// Too many requests are already waiting; nothing was asked.
+    Busy,
+    /// The handler asked for a statement that does not exist, with the wrong number of values, or asked nothing.
+    Misasked,
+}
+
+@derive(Copy)
+struct Span { at: u64, size: u64 }
+@derive(Copy)
+struct Part { statement: u32, first: u64, changed: u64 }
+
+/// The replies to one request, question by question.
+pub struct Answers {
+    known: Vec<Statement>,
+    data: std.bytes.Bytes,
+    /// Everything before `next` has been read.
+    next: u64,
+    rows: Vec<Span>,
+    parts: Vec<Part>,
+    refused: Option<Failure>,
+    /// PostgreSQL refused a statement because its table changed: only a new connection prepares it again.
+    outdated: bool,
+}
+
+fn Answers.new() -> Answers {
+    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(65_536), next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
+}
+
+/// How many questions were answered: as many as were asked.
+pub fn Answers.parts(a: Answers) -> u64 { a.parts.len() }
+
+/// How many rows question `part` returned.
+pub fn Answers.count(a: Answers, part: u64) -> u64 {
+    if part >= a.parts.len() { return 0 }
+    let end = if part + 1 < a.parts.len() { a.parts[part + 1].first } else { a.rows.len() }
+    end - a.parts[part].first
+}
+
+/// How many rows question `part` inserted, updated, deleted or selected.
+pub fn Answers.changed(a: Answers, part: u64) -> u64 { if part < a.parts.len() { a.parts[part].changed } else { 0 } }
+
+/// The raw bytes of one cell: `None` for NULL and for a cell that does not exist.
+pub fn Answers.cell(a: Answers, part: u64, row: u64, column: u64) -> Option<[u8]> from { a } {
+    if row >= a.count(part) { return .None }
+    let span = a.rows[a.parts[part].first + row]
+    let data = a.data.view_of()
+    let end = span.at + span.size
+    if span.size < 2 || column >= u16_at(data, span.at) { return .None }
+    loop (at: u64 = span.at + 2, left: u64 = column) {
+        if at + 4 > end { return .None }
+        let size = u32_at(data, at)
+        let null = size == 0xffff_ffff
+        let after = if null { at + 4 } else { at + 4 + size }
+        if after > end { return .None }
+        if left == 0 { return if null { .None } else { .Some(data[at + 4..after]) } }
+        continue(after, left - 1)
+    }
+}
+
+priv fn Answers.kind(a: Answers, part: u64, column: u64) -> Kind {
+    let known = a.known[a.parts[part].statement.to_u64()].columns
+    if column < known.len() { known[column] } else { .Text }
+}
+
+/// An integer column, or a text column that holds one.
+pub fn Answers.int(a: Answers, part: u64, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = a.cell(part, row, column) else { return .None }
+    if a.kind(part, column) == .Int { return .Some(int_of(cell)) }
+    let text = std.text.from_utf8_slice(cell) ?? return .None
+    let n = std.num.parse_i64(text) ?? return .None
+    .Some(n)
+}
+
+/// Any column as PostgreSQL prints it, except `bytea`: read that with [[Answers.cell]].
+pub fn Answers.text(a: Answers, part: u64, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = a.cell(part, row, column) else { return .None }
+    if a.kind(part, column) == .Int { return .Some("${int_of(cell)}") }
+    let text = std.text.from_utf8_slice(cell) ?? return .None
+    .Some(text)
+}
+
+pub fn Answers.bool(a: Answers, part: u64, row: u64, column: u64) -> Option<bool> {
+    let .Some(cell) = a.cell(part, row, column) else { return .None }
+    .Some(cell.len() == 1 && cell[0] == 't')
+}
+
+pub fn Answers.float(a: Answers, part: u64, row: u64, column: u64) -> Option<f64> {
+    let .Some(text) = a.text(part, row, column) else { return .None }
+    let x = std.num.parse_f64(text) ?? return .None
+    .Some(x)
+}
+
+/// Where reading the oldest reply stands.
+@derive(Copy, Eq, Show)
+enum Reading { NotYet, Whole, Broken }
+
+/// Reads on from where it stopped until `ReadyForQuery`. `asked` are the statements the oldest request asked.
+fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
+    loop {
+        let start = a.next
+        let have = a.data.len()
+        if have < start + 5 { return .NotYet }
+        let data = a.data.view_of()
+        let size = u32_at(data, start + 1)
+        if size < 4 || size > pg.MAX_MESSAGE_LEN { return .Broken }
+        let end = start + 1 + size
+        if have < end { return .NotYet }
+        match data[start] {
+            'D' => a.rows.push(Span { at: start + 5, size: size - 4 }),
+            '2' => {
+                if a.parts.len() >= asked.len() { return .Broken }
+                a.parts.push(Part { statement: asked[a.parts.len()], first: a.rows.len(), changed: 0 })
+            }
+            'C' => {
+                if a.parts.len() == 0 { return .Broken }
+                let last = a.parts.len() - 1
+                a.parts[last].changed = last_number(data[start + 5..end])
+            }
+            'E' => {
+                let body = data[start + 5..end]
+                // The name of the routine is never translated, the message is.
+                if field(body, 'R') == "RevalidateCachedQuery" { a.outdated = true }
+                if a.refused is .None { a.refused = .Some(.Refused { code: field(body, 'C'), message: field(body, 'M') }) }
+            }
+            'Z' => {
+                a.next = end
+                // A statement that opens a transaction would leave the next requests inside it.
+                if size != 5 || data[start + 5] != 'I' { return .Broken }
+                return if a.refused is .None && a.parts.len() != asked.len() { .Broken } else { .Whole }
+            }
+            'I' | 'N' | 'S' | 'A' | 'n' | '3' => {}
+            _ => return .Broken,
+        }
+        a.next = end
+    }
+}
+
+/// Forgets the reply just read and gives its bytes back.
+fn Answers.forget(mut a: Answers) {
+    a.rows.clear()
+    a.parts.clear()
+    a.refused = .None
+    a.outdated = false
+    if a.next == a.data.len() {
+        a.data.clear()
+        a.next = 0
+    }
+}
+
+/// Drops the bytes already read when more are about to come. Only between replies: rows hold positions.
+fn Answers.compact(mut a: Answers) {
+    if a.next > 0 && a.parts.len() == 0 && a.rows.len() == 0 {
+        a.data.consume(a.next)
+        a.next = 0
+    }
+}
+
+fn Answers.wipe(mut a: Answers) {
+    a.forget()
+    a.data.clear()
+    a.next = 0
+}
+
+fn u16_at(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
+
+fn u32_at(data: [u8], at: u64) -> u64 { (u16_at(data, at) << 16) | u16_at(data, at + 2) }
+
+/// A big-endian two's complement integer of 2, 4 or 8 bytes.
+priv fn int_of(cell: [u8]) -> i64 {
+    if cell.len() == 0 { return 0 }
+    let n: i64 = if cell[0] >= 128 { -1 } else { 0 }
+    for i in 0..cell.len() { n = (n << 8) | cell[i].to_i64() }
+    n
+}
+
+/// The last number of a command tag: `INSERT 0 3` is 3, `CREATE TABLE` is 0.
+priv fn last_number(tag: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..tag.len() {
+        if tag[i] >= '0' && tag[i] <= '9' { n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (tag[i] - '0').to_u64()) }
+        else if tag[i] != 0 { n = 0 }
+    }
+    n
+}
+
+/// One field of an `ErrorResponse`, empty if it is not there.
+priv fn field(body: [u8], tag: u8) -> str {
+    loop (at: u64 = 0) {
+        if at >= body.len() || body[at] == 0 { return "" }
+        let end = at + 1
+        while end < body.len() && body[end] != 0 { end += 1 }
+        if body[at] == tag { return std.text.from_utf8_slice(body[at + 1..end]) ?? "" }
+        continue(end + 1)
+    }
+}

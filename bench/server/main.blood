@@ -1,0 +1,184 @@
+/// The TechEmpower routes on BlooDust: /json, /plaintext, /db, /queries?q=N, /updates?q=N, /fortunes.
+/// `/db?id=N` asks for one row by name, so a judge outside can check every answer.
+namespace bench
+
+const SERVER: str = "Server: bloodust\r\n"
+const R_JSON: u32 = 1
+const R_PLAINTEXT: u32 = 2
+const R_DB: u32 = 3
+const R_QUERIES: u32 = 4
+const R_UPDATES: u32 = 5
+const R_FORTUNES: u32 = 6
+const WORLD: u64 = 0
+const FORTUNES: u64 = 1
+const UPDATE: u64 = 2
+
+@derive(std.Json)
+struct Message { message: str }
+
+@derive(Copy, std.Json)
+struct World { id: i64, randomNumber: i64 }
+
+fn page(content_type: str, move body: str) -> http.Response {
+    http.Response { status: 200, content_type: content_type.clone(), headers: SERVER, body: .Text(body) }
+}
+
+fn json_page(move body: str) -> http.Response { page("application/json", move body) }
+
+fn draw(seed: std.sync.Shared<std.sync.Atomic<u64>>) -> i64 {
+    let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(seed, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(0x9e37_79b9_7f4a_7c15, .Relaxed) })
+    (std.hash.mix64(n) % 10_000).to_i64() + 1
+}
+
+/// The number after `name=` in a query, if it is one.
+fn number(query: [u8], name: str) -> Option<i64> {
+    let text = std.text.from_utf8_slice(query) ?? return .None
+    if !text.starts_with(name) { return .None }
+    let n = std.num.parse_i64(text[name.len()..text.len()]) ?? return .None
+    .Some(n)
+}
+
+fn how_many(req: http.Request) -> u64 {
+    let n = number(req.query(), "q=") ?? 1
+    std.num.clamp<i64>(n, 1, 500).to_u64()
+}
+
+fn push_escaped(mut out: str, text: str) {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let safe = match text.byte(i) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            _ => "",
+        }
+        if safe.len() > 0 {
+            out.push(text[from..i])
+            out.push(safe)
+            from = i + 1
+        }
+    }
+    out.push(text[from..text.len()])
+}
+
+struct Fortune { id: i64, message: str }
+
+fn fortunes_page(rows: bloodust.Answers) -> http.Response {
+    let all: Vec<Fortune> = Vec.with_capacity(rows.count(0) + 1)
+    for i in 0..rows.count(0) { all.push(Fortune { id: rows.int(0, i, 0) ?? 0, message: rows.text(0, i, 1) ?? "" }) }
+    all.push(Fortune { id: 0, message: "Additional fortune added at request time." })
+    all.sort_by { a, b => std.Ord.cmp(a.message, b.message) }
+    let out = "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>"
+    for f in all {
+        out.push("<tr><td>${f.id}</td><td>")
+        push_escaped(mut out, f.message)
+        out.push("</td></tr>")
+    }
+    out.push("</table></body></html>")
+    page("text/html; charset=utf-8", move out)
+}
+
+layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/json", R_JSON)?
+        b.add(.Get, "/plaintext", R_PLAINTEXT)?
+        bloodust.on(mut b, .Get, "/db", R_DB)?
+        bloodust.on(mut b, .Get, "/queries", R_QUERIES)?
+        bloodust.on(mut b, .Get, "/updates", R_UPDATES)?
+        bloodust.on(mut b, .Get, "/fortunes", R_FORTUNES)?
+    }
+    fn statements() -> Vec<str> {
+        [
+            "SELECT id, randomnumber FROM world WHERE id = $$1",
+            "SELECT id, message FROM fortune",
+            "UPDATE world SET randomnumber = w.r FROM (SELECT unnest($$1::int[]) AS i, unnest($$2::int[]) AS r) AS w WHERE world.id = w.i",
+        ]
+    }
+    fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
+        match req.route_id() {
+            R_DB => {
+                let query = req.query()
+                let id = if query.len() == 0 { draw(seed) } else { number(query, "id=") ?? return .Reply(http.Response.status(400)) }
+                q.ask(WORLD, [.Int(id)])
+            }
+            R_FORTUNES => q.ask(FORTUNES, []),
+            R_UPDATES => {
+                // Drawn once, sorted, so that two requests lock rows in the same order.
+                let ids: Vec<i64> = Vec.new()
+                for _ in 0..how_many(req) { ids.push(draw(seed)) }
+                ids.sort()
+                let (wanted, fresh) = ("{", "{")
+                for i in 0..ids.len() {
+                    q.ask(WORLD, [.Int(ids[i])])
+                    if i > 0 {
+                        wanted.push(",")
+                        fresh.push(",")
+                    }
+                    wanted.push("${ids[i]}")
+                    fresh.push("${draw(seed)}")
+                }
+                wanted.push("}")
+                fresh.push("}")
+                q.ask(UPDATE, [.Text(wanted), .Text(fresh.clone())])
+                q.remember(0, move fresh)
+            }
+            _ => { for _ in 0..how_many(req) { q.ask(WORLD, [.Int(draw(seed))]) } }
+        }
+        .Wait
+    }
+    fn answer(call: bloodust.Call, rows: bloodust.Answers, mut _q: bloodust.Questions) -> bloodust.Next {
+        match call.route {
+            R_DB => {
+                if rows.count(0) == 0 { return .Reply(http.Response.status(404)) }
+                .Reply(json_page(std.json.encode(World { id: rows.int(0, 0, 0) ?? 0, randomNumber: rows.int(0, 0, 1) ?? 0 })))
+            }
+            R_FORTUNES => .Reply(fortunes_page(rows)),
+            R_UPDATES => {
+                let numbers = call.carry[1..call.carry.len() - 1].clone().split(",")
+                let worlds: Vec<World> = Vec.new()
+                for i in 0..numbers.len() { worlds.push(World { id: rows.int(i, 0, 0) ?? 0, randomNumber: std.num.parse_i64(numbers[i]) ?? 0 }) }
+                .Reply(json_page(std.json.encode(worlds)))
+            }
+            _ => {
+                let worlds: Vec<World> = Vec.new()
+                for i in 0..how_many_asked(rows) { worlds.push(World { id: rows.int(i, 0, 0) ?? 0, randomNumber: rows.int(i, 0, 1) ?? 0 }) }
+                .Reply(json_page(std.json.encode(worlds)))
+            }
+        }
+    }
+    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("bench: PostgreSQL: $what") }
+    fn inline(req: http.Request) -> http.Response {
+        if req.route_id() == R_JSON { return json_page(std.json.encode(Message { message: "Hello, World!" })) }
+        page("text/plain", "Hello, World!")
+    }
+}
+
+fn how_many_asked(rows: bloodust.Answers) -> u64 { rows.parts() }
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return fallback }
+    std.num.parse_u64(text) ?? fallback
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let database = pg.Config {
+        host: std.sys.Env.var("PGHOST") ?? "127.0.0.1", port: env_u64("PGPORT", 5432).to_u16(),
+        user: std.sys.Env.var("PGUSER") ?? "benchmarkdbuser", password: std.sys.Env.var("PGPASSWORD") ?? "",
+        database: std.sys.Env.var("PGDATABASE") ?? "hello_world", application_name: "bloodust",
+    }
+    let options = bloodust.Options {
+        addr: http.ANY_ADDR, port: env_u64("PORT", 8080).to_u16(), reactors: env_u64("REACTORS", 1), links: env_u64("LINKS", 1),
+        timeout_ms: env_u64("TIMEOUT_MS", 5000), nap_step_ns: env_u64("NAP_STEP_NS", 8_000), nap_max_ns: env_u64("NAP_MAX_NS", 200_000),
+    }
+    let seed = std.sync.Shared.new_atomic<u64>(std.sys.Clock.now())
+    defer seed.release_atomic()
+    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, Bench(seed) } { try bloodust.serve(move database, options) }
+    if ended is .Err(e) {
+        std.sys.Stdio.eprintln("bench: ${e.reason}")
+        return 1
+    }
+    0
+}

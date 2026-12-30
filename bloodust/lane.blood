@@ -1,0 +1,240 @@
+/// The lane: where a request leaves the HTTP loop and comes back with its answer, on the same thread.
+///
+/// `pkg/http` calls `try_submit` for each request and `drain_into` at the end of every turn of its loop. A lane
+/// over a pool of workers would wake a thread; this one asks PostgreSQL and collects what has arrived.
+namespace bloodust
+
+@derive(Copy)
+struct Pace { quick: u64, max_waiting: u64, nap_step_ns: u64, nap_max_ns: u64 }
+
+/// A pause after which the connections are looked at before they are used.
+const REST_NS: u64 = 50_000_000
+const GRACE_MS: u64 = 250
+
+/// Everything one reactor owns.
+struct Shard {
+    links: Vec<Link>,
+    questions: Questions,
+    /// Answers that needed no database, waiting for the end of the turn.
+    ready: Vec<http.OffloadResult<http.Outcome>>,
+    waiting: u64,
+    /// Turns in a row in which nothing arrived.
+    idle: u64,
+    /// When the last request came.
+    asked_at: u64,
+}
+
+fn Shard.new(options: Options) -> Shard {
+    let all: Vec<Link> = Vec.with_capacity(options.links + options.slow_links)
+    for _ in 0..options.links { all.push(Link.new(options.timeout_ms)) }
+    for _ in 0..options.slow_links { all.push(Link.new(options.slow_timeout_ms)) }
+    Shard { links: all, questions: Questions.new([]), ready: Vec.new(), waiting: 0, idle: 0, asked_at: 0 }
+}
+
+/// After a pause the connections may be dead: a restart of PostgreSQL is only seen by reading.
+fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
+    if s.waiting == 0 && now - s.asked_at > REST_NS { for at in 0..s.links.len() { s.links[at].look_alive(now) } }
+    s.asked_at = now
+}
+
+/// The link with the shortest line of its kind (the first `quick` links are the quick ones), among those that work.
+/// One that is down loses its line at once, so by length alone it would look the best and swallow every request.
+fn Shard.shortest(s: Shard, quick: u64, slow: bool) -> u64 {
+    let apart: bool = slow && s.links.len() > quick
+    let first: u64 = if apart { quick } else { 0 }
+    let end: u64 = if apart { s.links.len() } else { quick }
+    let best: u64 = first
+    for i in first + 1..end { if s.links[i].goes_before(s.links[best]) { best = i } }
+    best
+}
+
+/// Settles a request, or puts it in line. `link` is the line it already stood in, if any.
+fn Shard.follow(mut s: Shard, conn: http.ConnId, route: u32, link: Option<u64>, move next: Next, pace: Pace, now: u64) needs { App } {
+    match move next {
+        .Reply(response) => s.ready.push(http.OffloadResult { conn, value: .Reply(move response) }),
+        .Wait => {
+            let trouble: Option<Failure> =
+                if s.questions.count() == 0 || s.questions.misasked() { .Some(.Misasked) }
+                else if s.waiting >= pace.max_waiting { .Some(.Busy) }
+                else { .None }
+            if trouble is .Some(failure) {
+                let call = Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) }
+                s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+            } else {
+                let at = link ?? s.shortest(pace.quick, s.questions.slow)
+                // PostgreSQL stops a slow query by itself. Only if it does not is the connection given up, with whoever is behind.
+                let due = now + (s.links[at].timeout_ms + GRACE_MS) * 1_000_000
+                s.links[at].owe(conn, route, due, mut s.questions)
+                s.waiting += 1
+            }
+        }
+    }
+    s.questions.reset()
+}
+
+/// Settles every entry of link `at` whose reply is here.
+fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App, std.sys.Net } {
+    let settled: u64 = 0
+    while s.links[at].entries.len() > 0 {
+        let gone = s.links[at].lost > 0
+        if !gone {
+            match s.links[at].read_oldest() {
+                .NotYet => break,
+                .Broken => {
+                    s.links[at].trouble = "PostgreSQL answered out of turn"
+                    s.links[at].hang_up(now)
+                    continue
+                }
+                .Whole => {}
+            }
+        }
+        let .Some(entry) = s.links[at].entries.pop_front() else { break }
+        let Entry { conn, call, .. } = move entry
+        s.waiting -= 1
+        settled += 1
+        if gone {
+            s.links[at].lost -= 1
+            let failure: Failure = if s.links[at].timed_out { .TimedOut } else { .Lost }
+            s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+        } else if s.links[at].answers.refused is .Some(failure) {
+            s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+            let outdated = s.links[at].answers.outdated
+            s.links[at].answers.forget()
+            if outdated {
+                s.links[at].trouble = "a table changed: its statements are prepared again"
+                s.links[at].hang_up(now)
+            }
+        } else {
+            let next = App.answer(call, s.links[at].answers, mut s.questions)
+            s.links[at].answers.forget()
+            s.follow(conn, call.route, .Some(at), move next, pace, now)
+        }
+    }
+    if s.links[at].has_stray_reply() {
+        s.links[at].trouble = "PostgreSQL answered out of turn"
+        s.links[at].hang_up(now)
+    }
+    settled
+}
+
+/// Links that learned the statements before a table changed would read the new questions wrong.
+fn Shard.leave_outdated(mut s: Shard, now: u64) needs { std.sys.Net } {
+    for at in 0..s.links.len() {
+        if s.links[at].phase == .Ready && s.links[at].edition != s.questions.edition { s.links[at].hang_up(now) }
+    }
+}
+
+/// Tells the application why a link is down, once for each reason, until the link works again.
+fn Shard.tell(mut s: Shard, at: u64) needs { App } {
+    if s.links[at].phase == .Ready {
+        s.links[at].trouble = ""
+        s.links[at].told = ""
+    } else if s.links[at].trouble != s.links[at].told {
+        s.links[at].told = s.links[at].trouble.clone()
+        App.trouble(s.links[at].trouble)
+    }
+}
+
+/// One turn for every link: send, read, settle, and send again what the answers asked.
+fn Shard.turn(mut s: Shard, target: Target, dialer: Dialer, pace: Pace, now: u64)
+    -> bool needs { App, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    let moved = false
+    while dialer.made.try_recv() is .Ok(dialed) {
+        s.links[dialed.at].adopt(target, dialed, now)
+        moved = true
+    }
+    for at in 0..s.links.len() {
+        if !s.needs_turn(at) { continue }
+        let was_ready = s.links[at].phase == .Ready
+        if s.links[at].turn(at, target, dialer, mut s.questions, now) { moved = true }
+        if !was_ready && s.links[at].phase == .Ready { s.leave_outdated(now) }
+        if s.settle(at, pace, now) > 0 { moved = true }
+        s.tell(at)
+    }
+    moved
+}
+
+/// A link with nobody in line still goes on with its handshake, and starts one as soon as the site has work: no
+/// request would ever choose it while it is down.
+fn Shard.needs_turn(s: Shard, at: u64) -> bool {
+    s.links[at].entries.len() > 0 || s.links[at].is_connecting() || (s.links[at].phase == .Down && s.waiting > 0)
+}
+
+fn Shard.has_work(s: Shard) -> bool {
+    if s.waiting > 0 { return true }
+    for at in 0..s.links.len() { if s.links[at].is_connecting() { return true } }
+    false
+}
+
+/// How long to sleep when nothing moved: a little for each request in line while answers are expected at any
+/// moment, up to a millisecond when PostgreSQL is clearly busy with something long.
+fn Shard.nap(s: Shard, pace: Pace) -> u64 {
+    if s.idle > 16 { return std.num.min<u64>(1_000_000, pace.nap_max_ns * std.num.min<u64>(s.idle / 16, 64)) }
+    std.num.min<u64>(pace.nap_max_ns, pace.nap_step_ns * std.num.max<u64>(s.waiting, 1))
+}
+
+layer Lane(target: Target, dialer: Dialer, pace: Pace, shard: std.sync.Shared<std.sync.Mutex<Shard>>, wake: std.sync.Channel<http.OffloadWake>):
+    http.WorkerLane needs { App, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { 16_777_216 }
+    fn claim_reactor(_reactor_id: u64, move w: http.OffloadWake) -> bool { put_back(wake, move w) }
+    fn release_reactor(_reactor_id: u64) {
+        let mine = take_shard(shard)
+        for at in 0..mine.links.len() { mine.links[at].hang_up(0) }
+        give_shard(shard, move mine)
+    }
+    fn try_submit(_reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody)
+        -> Result<(), (http.Overloaded, http.Request)> {
+        let mine = take_shard(shard)
+        let now = std.sys.Clock.now()
+        mine.wake_up(now)
+        let next = App.ask(req, mut mine.questions)
+        mine.follow(conn, meta.route_id, .None, move next, pace, now)
+        give_shard(shard, move mine)
+        .Ok(())
+    }
+    fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let mine = take_shard(shard)
+        let before = out.len()
+        if mine.has_work() {
+            let moved = mine.turn(target, dialer, pace, std.sys.Clock.now())
+            if moved { mine.idle = 0 } else { mine.idle += 1 }
+            if mine.has_work() {
+                if !moved { std.sys.Clock.sleep(std.time.nanos(mine.nap(pace))) }
+                if wake.try_recv() is .Ok(w) {
+                    w.signal()
+                    let _ = put_back(wake, move w)
+                }
+            }
+        }
+        while mine.ready.try_pop() is .Some(done) { out.push(move done) }
+        give_shard(shard, move mine)
+        out.len() - before
+    }
+    fn in_flight() -> u64 { std.sync.Shared.with_mutex<Shard, u64>(shard, |mut s: Shard| -> u64 { s.waiting + s.ready.len() }) }
+}
+
+priv fn put_back(wake: std.sync.Channel<http.OffloadWake>, move w: http.OffloadWake) -> bool {
+    match wake.try_send(move w) {
+        .Ok(_) => true,
+        .Err(refused) => {
+            match move refused {
+                .Full { item } => item.release(),
+                .Closed { item } => item.release(),
+            }
+            false
+        }
+    }
+}
+
+/// The shard leaves its cell for the length of a call, so a handler never runs under the lock.
+priv fn take_shard(cell: std.sync.Shared<std.sync.Mutex<Shard>>) -> Shard {
+    let mine = Shard { links: Vec.new(), questions: Questions.empty(), ready: Vec.new(), waiting: 0, idle: 0, asked_at: 0 }
+    std.sync.Shared.with_mutex<Shard, ()>(cell, |mut s: Shard| { std.mem.swap(mut s, mut mine) })
+    mine
+}
+
+priv fn give_shard(cell: std.sync.Shared<std.sync.Mutex<Shard>>, move mine: Shard) {
+    std.sync.Shared.with_mutex<Shard, ()>(cell, |mut s: Shard| { std.mem.swap(mut s, mut mine) })
+}

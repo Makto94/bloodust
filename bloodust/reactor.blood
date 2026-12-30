@@ -197,14 +197,14 @@ priv fn Reactor.emit_immediate(mut r: Reactor, slot: u32, res: http.Response, ke
     let idx = slot.to_u64()
     if conn_pending_len(r.conns[idx]) == 0 {
         if r.conns[idx].send_inflight {
-            write_response(mut r.conns[idx].tx_next, res, mut r.date, keep_alive, is_head)
+            write_response(mut r.conns[idx].tx_next, res, mut r.date, WriteFlags { keep_alive, is_head })
         } else {
-            write_response(mut r.conns[idx].tx, res, mut r.date, keep_alive, is_head)
+            write_response(mut r.conns[idx].tx, res, mut r.date, WriteFlags { keep_alive, is_head })
             r.mark_tx(slot)
         }
     } else {
         let b = r.take_buf()
-        write_response(mut b, res, mut r.date, keep_alive, is_head)
+        write_response(mut b, res, mut r.date, WriteFlags { keep_alive, is_head })
         r.conns[idx].pending.push(.Ready { bytes: move b })
     }
 }
@@ -269,9 +269,9 @@ priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: 
             r.conns[idx].pending_head = 0
             let k = !(r.conns[idx].close_on_pending == seq)
             if r.conns[idx].send_inflight {
-                write_response(mut r.conns[idx].tx_next, res, mut r.date, k, false)
+                write_response(mut r.conns[idx].tx_next, res, mut r.date, WriteFlags { keep_alive: k, is_head: false })
             } else {
-                write_response(mut r.conns[idx].tx, res, mut r.date, k, false)
+                write_response(mut r.conns[idx].tx, res, mut r.date, WriteFlags { keep_alive: k, is_head: false })
                 r.mark_tx(conn.slot)
             }
             return
@@ -287,7 +287,7 @@ priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: 
     if found_at == std.u64.MAX { return }
     let k = !(r.conns[idx].close_on_pending == seq)
     let b = r.take_buf()
-    write_response(mut b, res, mut r.date, k, false)
+    write_response(mut b, res, mut r.date, WriteFlags { keep_alive: k, is_head: false })
     r.conns[idx].pending[found_at] = .Ready { bytes: move b }
     if found_at == head { r.flush_pending_front(conn.slot) }
 }
@@ -726,7 +726,7 @@ priv fn Reactor.poll_close_conn(mut r: Reactor, mut poller: std.sys.Poller, slot
 }
 
 priv fn Reactor.poll_housekeep_pg(mut r: Reactor, mut poller: std.sys.Poller, dialer: Dialer)
-    needs { App, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, crypto.Crypto } {
+    needs { App, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     while dialer.made.try_recv() is .Ok(dialed) {
         r.shard.links[dialed.at].adopt(r.target, dialed, r.now_ns)
         r.poll_sync_pg_fd(mut poller, dialed.at)
@@ -783,7 +783,12 @@ priv fn Reactor.run_poll(mut r: Reactor, move listener: std.os.Fd, dialer: Diale
     let accept_armed = true
     while r.running {
         let timeout_ns = if r.draining || r.shard.has_work() { ACTIVE_TIMEOUT_NS } else { IDLE_TIMEOUT_NS }
-        let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch { _ => 0 }
+        let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+            std.sys.IoError { kind: .Other { code }, .. } => {
+                if code == std.os.EINTR { 0 } else { fail Stopped { reason: "poll wait: errno $code" } }
+            }
+            std.sys.IoError { kind, .. } => fail Stopped { reason: "poll wait: ${std.text.show(kind)}" },
+        }
         r.now_ns = std.sys.Clock.now()
         r.date.refresh(r.now_ns)
 
@@ -805,7 +810,10 @@ priv fn Reactor.run_poll(mut r: Reactor, move listener: std.os.Fd, dialer: Diale
                                     std.sys.Net.close(move cfd) ?? ()
                                     continue
                                 }
-                                let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                                if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(_) {
+                                    std.sys.Net.close(move cfd) ?? ()
+                                    continue
+                                }
                                 let raw = std.os.into_raw(move cfd)
                                 let slot = r.alloc_conn(raw)
                                 let ctok = std.sys.Token { raw: TOKEN_HTTP_BASE + slot.to_u64() }
@@ -945,7 +953,10 @@ fn run_unified_reactor(target: Target, options: Options, stop: std.sync.WaitFlag
     scope {
         let dialing = fork { dial_for(target.path, dialer) }
         let ended = match move maybe_ring {
-            .Some(ring) => try reactor.run_uring(move ring, lraw, dialer, stop, over),
+            .Some(ring) => {
+                reactor.run_uring(move ring, lraw, dialer, stop, over)
+                Result<(), Stopped>.Ok(())
+            }
             .None => try reactor.run_poll(std.os.from_raw(lraw), dialer, stop, over),
         }
         std.tasks.Task.cancel(move dialing)

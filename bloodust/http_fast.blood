@@ -355,8 +355,13 @@ priv fn push_len_fast(mut out: std.bytes.Bytes, n: u64) {
     }
 }
 
+@derive(Copy)
+struct WriteFlags { keep_alive: bool, is_head: bool }
+
 /// Writes an `http.Response` straight into `out` with a 1-copy cached header prefix.
-fn write_response(mut out: std.bytes.Bytes, res: http.Response, mut date: FastDate, keep_alive: bool, is_head: bool) {
+fn write_response(mut out: std.bytes.Bytes, res: http.Response, mut date: FastDate, flags: WriteFlags) {
+    let keep_alive = flags.keep_alive
+    let is_head = flags.is_head
     let body_len: u64 = match res.body {
         .Empty => 0,
         .Text(s) => s.len(),

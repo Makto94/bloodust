@@ -183,6 +183,7 @@ priv fn UrCtx.new(nlinks: u64) -> UrCtx {
     for _ in 0..nlinks {
         pg_recv_armed.push(false)
         pg_recv_ud.push(0)
+        // Use push_recv_mshot on PG (0 recvfrom syscalls) and coalesce all chunks per CQE batch before settle_link!
         pg_use_poll.push(false)
         pg_need_write.push(false)
     }
@@ -408,7 +409,7 @@ priv fn ur_after_pg_data(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor
 }
 
 priv fn ur_housekeep_pg(mut ring: std.sys.Uring, mut ctx: UrCtx, mut r: Reactor, dialer: Dialer)
-    needs { App, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    needs { App, std.sys.Net, std.sys.Unix } {
     while dialer.made.try_recv() is .Ok(dialed) {
         r.shard.links[dialed.at].adopt(r.target, dialed, r.now_ns)
         ur_arm_pg_recv(mut ring, mut ctx, r, dialed.at)
@@ -469,8 +470,9 @@ priv fn ur_drain_all_cqes(
     mut ctx: UrCtx,
     mut r: Reactor,
     lraw: i32,
-) -> u32 needs { App, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
+) -> u32 needs { App, std.sys.Net, std.sys.Random, crypto.Crypto } {
     let count: u32 = 0
+    let pg_dirty_mask: u64 = 0
     while count < UR_MAX_CQES {
         let cqe = ring.pop_cqe()
         if !cqe.ok { break }
@@ -609,12 +611,25 @@ priv fn ur_drain_all_cqes(
             let at = slot_u64
             let valid = at < r.shard.links.len() && ctx.pg_recv_ud[at] == cqe.user_data
             if valid && cqe.res > 0 && has_buf {
-                if r.shard.links[at].phase == .Ready { r.shard.links[at].answers.compact() }
                 let bid = (cqe.flags >> 16).to_u16()
-                ring.copy_buf_into(bid, cqe.res.to_u32(), mut r.shard.links[at].answers.data)
-                ring.recycle_buf(bid)
-                if !more { ctx.pg_recv_armed[at] = false }
-                ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                if r.shard.links[at].phase == .Ready {
+                    if (pg_dirty_mask & (1 << at)) == 0 && at < 64 {
+                        r.shard.links[at].answers.compact()
+                    }
+                    ring.copy_buf_into(bid, cqe.res.to_u32(), mut r.shard.links[at].answers.data)
+                    ring.recycle_buf(bid)
+                    if !more { ctx.pg_recv_armed[at] = false }
+                    if at < 64 {
+                        pg_dirty_mask = pg_dirty_mask | (1 << at)
+                    } else {
+                        ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                    }
+                } else {
+                    ring.copy_buf_into(bid, cqe.res.to_u32(), mut r.shard.links[at].answers.data)
+                    ring.recycle_buf(bid)
+                    if !more { ctx.pg_recv_armed[at] = false }
+                    ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                }
                 if r.shard.links[at].fd >= 0 && !ctx.pg_recv_armed[at] {
                     ur_arm_pg_recv(mut ring, mut ctx, r, at)
                 }
@@ -655,6 +670,10 @@ priv fn ur_drain_all_cqes(
                     }
                 }
             } else if cqe.res == 0 {
+                if at < 64 && (pg_dirty_mask & (1 << at)) != 0 {
+                    pg_dirty_mask = pg_dirty_mask & ~(1 << at)
+                    ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                }
                 r.shard.links[at].trouble = "PostgreSQL closed the connection"
                 ur_hang_up_pg(mut ring, mut ctx, mut r, at)
             } else if cqe.res == UR_ERR_ECANCELED || cqe.res == UR_ERR_EAGAIN || cqe.res == UR_ERR_EINTR {
@@ -730,10 +749,13 @@ priv fn ur_drain_all_cqes(
                 } else {
                     ur_tune(ring, cqe.res)
                     let f = std.os.from_raw(cqe.res)
-                    let _ = try std.sys.Net.set_nonblocking(f, true)
-                    let raw = std.os.into_raw(move f)
-                    let slot = r.alloc_conn(raw)
-                    ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+                    if (try std.sys.Net.set_nonblocking(f, true)) is .Err(_) {
+                        std.sys.Net.close(move f) ?? ()
+                    } else {
+                        let raw = std.os.into_raw(move f)
+                        let slot = r.alloc_conn(raw)
+                        ur_arm_http_recv(mut ring, mut ctx, mut r, slot)
+                    }
                 }
             }
             if !r.draining && r.running { ur_arm_accept(mut ring, mut ctx, r, lraw) }
@@ -741,6 +763,15 @@ priv fn ur_drain_all_cqes(
             if ctx.timeout_armed && cqe.user_data == ctx.timeout_ud {
                 ctx.timeout_armed = false
                 ctx.timeout_ud = 0
+            }
+        }
+    }
+    if pg_dirty_mask != 0 {
+        for at in 0..r.shard.links.len() {
+            if at < 64 && (pg_dirty_mask & (1 << at)) != 0 {
+                if r.shard.links[at].fd >= 0 {
+                    ur_after_pg_data(mut ring, mut ctx, mut r, at)
+                }
             }
         }
     }
@@ -755,7 +786,7 @@ fn Reactor.run_uring(
     dialer: Dialer,
     stop: std.sync.WaitFlag,
     over: std.sync.WaitFlag,
-) needs { App, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } fails { Stopped } {
+) needs { App, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
     let ctx = UrCtx.new(r.shard.links.len())
     ur_arm_accept(mut ring, mut ctx, r, lraw)
     for at in 0..r.shard.links.len() { ur_arm_pg_recv(mut ring, mut ctx, r, at) }
@@ -784,9 +815,10 @@ fn Reactor.run_uring(
             }
         }
         // Ensure one timeout SQE is armed for stop/over and PG timeout/reconnect checks
-        let any_pg_write = false
-        for at in 0..ctx.pg_need_write.len() {
-            if ctx.pg_need_write[at] { any_pg_write = true; break }
+        let any_pg_write = for at in 0..ctx.pg_need_write.len() {
+            if ctx.pg_need_write[at] { break true }
+        } else {
+            false
         }
         if !ctx.timeout_armed {
             let delay = if any_pg_write {

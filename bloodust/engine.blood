@@ -41,6 +41,8 @@ pub shareable service App {
     /// Optional zero-allocation fast path for inline routes: write the complete HTTP/1.1 response into `tx`
     /// and return `true`, or return `false` to fall back to [[App.inline]].
     fn inline_into(_req: http.Request, mut _tx: std.bytes.Bytes, _date: [u8; 37], _keep_alive: bool, _is_head: bool) -> bool { false }
+    /// Optional ultra-fast zero-copy path for cached static inline routes that need only the route id.
+    fn inline_route_into(_route: u32, mut _tx: std.bytes.Bytes, _date: [u8; 37], _keep_alive: bool, _is_head: bool) -> bool { false }
     /// Optional zero-allocation fast path for database replies: write the complete HTTP/1.1 response into `tx`
     /// and return `.Written`, queue more queries and return `.Wait`, or return `.Fallback` for [[App.answer]].
     fn answer_into(

@@ -40,6 +40,9 @@ struct Conn {
     tx_next: std.bytes.Bytes,
     pending: Vec<PendingResp>,
     pending_head: u64,
+    /// Single in-flight DB request fast path: `0` = none, `1..u64.MAX` = 1 waiting seq, `u64.MAX` = use `pending`.
+    single_seq: u64,
+    single_close: bool,
     /// Keep-alive bit for the currently-front pending reply if it closes the connection.
     close_on_pending: u64,
 }
@@ -56,19 +59,95 @@ fn Conn.new_empty() -> Conn {
         tx_next: std.bytes.Bytes.new(),
         pending: Vec.new(),
         pending_head: 0,
+        single_seq: 0,
+        single_close: false,
         close_on_pending: 0,
     }
 }
 
+priv const SINGLE_NONE: u64 = 0
+priv const SINGLE_MULTI: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy)
+struct StaticRouteEntry {
+    valid: bool,
+    is_db: bool,
+    method: http.Method,
+    route_id: u32,
+    path_len: u8,
+    path: [u8; 48],
+}
+
+fn StaticRouteEntry.empty() -> StaticRouteEntry {
+    StaticRouteEntry { valid: false, is_db: false, method: .Get, route_id: 0, path_len: 0, path: [0; 48] }
+}
+
 @inline
 @overflow(wrap)
-priv fn conn_pending_len(c: Conn) -> u64 { c.pending.len() - c.pending_head }
+priv fn route_cache_slot(method: http.Method, path: [u8]) -> u64 {
+    let n = path.len()
+    let b0 = if n > 0 { path[0].to_u64() } else { 0 }
+    let b1 = if n > 1 { path[1].to_u64() } else { 0 }
+    let bl = if n > 0 { path[n - 1].to_u64() } else { 0 }
+    let m: u64 = if method is .Get { 0 } else if method is .Post { 3 } else { 7 }
+    (m + n * 31 + b0 * 7 + b1 * 13 + bl) & 15
+}
+
+@inline
+@overflow(wrap)
+priv fn bytes_eq_fixed(path: [u8], cached: [u8; 48], len: u64) -> bool {
+    if path.len() != len { return false }
+    for i in 0..len {
+        if path[i] != cached[i] { return false }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn has_percent(path: [u8]) -> bool {
+    for i in 0..path.len() {
+        if path[i] == 37 { return true }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn conn_pending_len(c: Conn) -> u64 {
+    if c.single_seq == SINGLE_NONE { 0 }
+    else if c.single_seq != SINGLE_MULTI { 1 }
+    else { c.pending.len() - c.pending_head }
+}
+
+@inline
+priv fn conn_promote_single(mut c: Conn) {
+    if c.single_seq != SINGLE_NONE && c.single_seq != SINGLE_MULTI {
+        c.pending.push(.Waiting { seq: c.single_seq })
+        if c.single_close { c.close_on_pending = c.single_seq }
+        c.single_seq = SINGLE_MULTI
+        c.single_close = false
+    }
+}
+
+@inline
+priv fn conn_push_waiting(mut c: Conn, seq: u64, keep_alive: bool) {
+    if c.single_seq == SINGLE_NONE {
+        c.single_seq = seq
+        c.single_close = !keep_alive
+    } else {
+        conn_promote_single(mut c)
+        c.pending.push(.Waiting { seq })
+        if !keep_alive { c.close_on_pending = seq }
+    }
+}
 
 struct Reactor {
     shard: Shard,
     target: Target,
     pace: Pace,
     router: http.Router,
+    route_cache: [StaticRouteEntry; 16],
     date: FastDate,
     req: http.Request,
     spans: [http.ParamSpan; 16],
@@ -143,7 +222,9 @@ priv fn Reactor.new(
     let max_headers = if options.http.max_headers == 0 { 100 } else { options.http.max_headers }
     let max_body = if options.http.max_body == 0 { 1_048_576 } else { options.http.max_body }
     Reactor {
-        shard, target, pace, router, date,
+        shard, target, pace, router,
+        route_cache: [StaticRouteEntry.empty(); 16],
+        date,
         req: empty_request(),
         spans: [http.ParamSpan { off: 0, len: 0 }; 16],
         conns: Vec.with_capacity(256),
@@ -206,6 +287,7 @@ priv fn Reactor.emit_immediate(mut r: Reactor, slot: u32, res: http.Response, ke
             r.mark_tx(slot)
         }
     } else {
+        conn_promote_single(mut r.conns[idx])
         let b = r.take_buf()
         write_response(mut b, res, mut r.date, WriteFlags { keep_alive, is_head })
         r.conns[idx].pending.push(.Ready { bytes: move b })
@@ -222,6 +304,7 @@ priv fn Reactor.emit_status_immediate(mut r: Reactor, slot: u32, status: u16, al
             r.mark_tx(slot)
         }
     } else {
+        conn_promote_single(mut r.conns[idx])
         let b = r.take_buf()
         write_status_reply(mut b, status, allow, r.date.line, keep_alive)
         r.conns[idx].pending.push(.Ready { bytes: move b })
@@ -229,6 +312,7 @@ priv fn Reactor.emit_status_immediate(mut r: Reactor, slot: u32, status: u16, al
 }
 
 priv fn Reactor.pop_front_ready(mut r: Reactor, idx: u64) -> Option<std.bytes.Bytes> {
+    if r.conns[idx].single_seq != SINGLE_MULTI { return .None }
     let h = r.conns[idx].pending_head
     if h >= r.conns[idx].pending.len() { return .None }
     if !(r.conns[idx].pending[h] is .Ready) { return .None }
@@ -238,6 +322,8 @@ priv fn Reactor.pop_front_ready(mut r: Reactor, idx: u64) -> Option<std.bytes.By
     if r.conns[idx].pending_head >= r.conns[idx].pending.len() {
         r.conns[idx].pending.clear()
         r.conns[idx].pending_head = 0
+        r.conns[idx].single_seq = SINGLE_NONE
+        r.conns[idx].single_close = false
     }
     match move slot_val {
         .Ready { bytes } => .Some(move bytes),
@@ -264,12 +350,27 @@ priv fn Reactor.flush_pending_front(mut r: Reactor, slot: u32) {
 priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: http.Response) {
     let idx = conn.slot.to_u64()
     if idx >= r.conns.len() || !r.conns[idx].live || r.conns[idx].closing || r.conns[idx].gen != conn.gen { return }
+    if r.conns[idx].single_seq == seq {
+        let k = !r.conns[idx].single_close
+        r.conns[idx].single_seq = SINGLE_NONE
+        r.conns[idx].single_close = false
+        if r.conns[idx].send_inflight {
+            write_response(mut r.conns[idx].tx_next, res, mut r.date, WriteFlags { keep_alive: k, is_head: false })
+        } else {
+            write_response(mut r.conns[idx].tx, res, mut r.date, WriteFlags { keep_alive: k, is_head: false })
+            r.mark_tx(conn.slot)
+        }
+        return
+    }
+    if r.conns[idx].single_seq != SINGLE_MULTI { return }
     let head = r.conns[idx].pending_head
-    let plen = conn_pending_len(r.conns[idx])
+    let plen = r.conns[idx].pending.len() - head
     if plen == 1 {
         if r.conns[idx].pending[head] is .Waiting { seq: fseq } && fseq == seq {
             r.conns[idx].pending.clear()
             r.conns[idx].pending_head = 0
+            r.conns[idx].single_seq = SINGLE_NONE
+            r.conns[idx].single_close = false
             let k = !(r.conns[idx].close_on_pending == seq)
             if r.conns[idx].send_inflight {
                 write_response(mut r.conns[idx].tx_next, res, mut r.date, WriteFlags { keep_alive: k, is_head: false })
@@ -329,8 +430,7 @@ priv fn Reactor.follow_db(
                 let seq = if existing_seq == 0 {
                     let s = r.next_seq
                     r.next_seq += 1
-                    r.conns[conn.slot.to_u64()].pending.push(.Waiting { seq: s })
-                    if !keep_alive { r.conns[conn.slot.to_u64()].close_on_pending = s }
+                    conn_push_waiting(mut r.conns[conn.slot.to_u64()], s, keep_alive)
                     s
                 } else {
                     existing_seq
@@ -383,10 +483,8 @@ fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net 
             let idx = conn.slot.to_u64()
             let conn_live = idx < r.conns.len() && r.conns[idx].live && !r.conns[idx].closing && r.conns[idx].gen == conn.gen
             if conn_live {
-                let head = r.conns[idx].pending_head
-                let plen = conn_pending_len(r.conns[idx])
-                if plen == 1 && r.conns[idx].pending[head] is .Waiting { seq: fseq } && fseq == seq {
-                    let k = !(r.conns[idx].close_on_pending == seq)
+                if r.conns[idx].single_seq == seq {
+                    let k = !r.conns[idx].single_close
                     let direct = if r.conns[idx].send_inflight {
                         App.answer_into(call, r.shard.links[at].answers, mut r.shard.questions, mut r.conns[idx].tx_next, mut r.scratch, r.date.line, k)
                     } else {
@@ -394,8 +492,8 @@ fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net 
                     }
                     match direct {
                         .Written => {
-                            r.conns[idx].pending.clear()
-                            r.conns[idx].pending_head = 0
+                            r.conns[idx].single_seq = SINGLE_NONE
+                            r.conns[idx].single_close = false
                             if !r.conns[idx].send_inflight { r.mark_tx(conn.slot) }
                             r.shard.links[at].answers.forget()
                             r.shard.questions.reset()
@@ -408,34 +506,63 @@ fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net 
                         }
                         .Fallback => {}
                     }
-                } else {
-                    let found_at: u64 = std.u64.MAX
-                    for i in head..r.conns[idx].pending.len() {
-                        if r.conns[idx].pending[i] is .Waiting { seq: ws } && ws == seq {
-                            found_at = i
-                            break
-                        }
-                    }
-                    if found_at != std.u64.MAX {
+                } else if r.conns[idx].single_seq == SINGLE_MULTI {
+                    let head = r.conns[idx].pending_head
+                    let plen = r.conns[idx].pending.len() - head
+                    if plen == 1 && r.conns[idx].pending[head] is .Waiting { seq: fseq } && fseq == seq {
                         let k = !(r.conns[idx].close_on_pending == seq)
-                        let b = r.take_buf()
-                        let direct = App.answer_into(call, r.shard.links[at].answers, mut r.shard.questions, mut b, mut r.scratch, r.date.line, k)
+                        let direct = if r.conns[idx].send_inflight {
+                            App.answer_into(call, r.shard.links[at].answers, mut r.shard.questions, mut r.conns[idx].tx_next, mut r.scratch, r.date.line, k)
+                        } else {
+                            App.answer_into(call, r.shard.links[at].answers, mut r.shard.questions, mut r.conns[idx].tx, mut r.scratch, r.date.line, k)
+                        }
                         match direct {
                             .Written => {
-                                r.conns[idx].pending[found_at] = .Ready { bytes: move b }
-                                if found_at == head { r.flush_pending_front(conn.slot) }
+                                r.conns[idx].pending.clear()
+                                r.conns[idx].pending_head = 0
+                                r.conns[idx].single_seq = SINGLE_NONE
+                                r.conns[idx].single_close = false
+                                if !r.conns[idx].send_inflight { r.mark_tx(conn.slot) }
                                 r.shard.links[at].answers.forget()
                                 r.shard.questions.reset()
                                 continue
                             }
                             .Wait => {
-                                r.put_buf(move b)
                                 r.shard.links[at].answers.forget()
                                 r.follow_db(conn, call.route, .Some(at), seq, .Wait, k)
                                 continue
                             }
-                            .Fallback => {
-                                r.put_buf(move b)
+                            .Fallback => {}
+                        }
+                    } else {
+                        let found_at: u64 = std.u64.MAX
+                        for i in head..r.conns[idx].pending.len() {
+                            if r.conns[idx].pending[i] is .Waiting { seq: ws } && ws == seq {
+                                found_at = i
+                                break
+                            }
+                        }
+                        if found_at != std.u64.MAX {
+                            let k = !(r.conns[idx].close_on_pending == seq)
+                            let b = r.take_buf()
+                            let direct = App.answer_into(call, r.shard.links[at].answers, mut r.shard.questions, mut b, mut r.scratch, r.date.line, k)
+                            match direct {
+                                .Written => {
+                                    r.conns[idx].pending[found_at] = .Ready { bytes: move b }
+                                    if found_at == head { r.flush_pending_front(conn.slot) }
+                                    r.shard.links[at].answers.forget()
+                                    r.shard.questions.reset()
+                                    continue
+                                }
+                                .Wait => {
+                                    r.put_buf(move b)
+                                    r.shard.links[at].answers.forget()
+                                    r.follow_db(conn, call.route, .Some(at), seq, .Wait, k)
+                                    continue
+                                }
+                                .Fallback => {
+                                    r.put_buf(move b)
+                                }
                             }
                         }
                     }
@@ -482,6 +609,88 @@ fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net }
                     h.target_off.to_u64(),
                     h.target_off.to_u64() + h.target_len.to_u64(),
                 )
+                let q_at = find_byte_fast(target_bytes, 0, target_bytes.len(), 63)
+                let path_slice = if q_at < target_bytes.len() { target_bytes[0..q_at] } else { target_bytes }
+                let cached_hit = false
+                let cached_is_db = false
+                let cached_route: u32 = 0
+                if path_slice.len() > 0 && path_slice.len() <= 48 {
+                    let cs = route_cache_slot(h.method, path_slice)
+                    let ce = r.route_cache[cs]
+                    if ce.valid && ce.method == h.method && bytes_eq_fixed(path_slice, ce.path, ce.path_len.to_u64()) {
+                        cached_hit = true
+                        cached_is_db = ce.is_db
+                        cached_route = ce.route_id
+                    }
+                }
+                if cached_hit {
+                    if !cached_is_db && q_at == target_bytes.len() && r.conns[idx].single_seq == SINGLE_NONE {
+                        let written = if r.conns[idx].send_inflight {
+                            App.inline_route_into(cached_route, mut r.conns[idx].tx_next, r.date.line, keep_alive, h.is_head)
+                        } else {
+                            let ok = App.inline_route_into(cached_route, mut r.conns[idx].tx, r.date.line, keep_alive, h.is_head)
+                            if ok { r.mark_tx(slot) }
+                            ok
+                        }
+                        if written {
+                            r.conns[idx].rx_at = h.req_end
+                            continue
+                        }
+                    }
+                    let path_len = q_at.to_u32()
+                    std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                    r.req.head = http.RequestHead {
+                        method: h.method,
+                        target: std.bytes.Span { off: h.target_off, len: h.target_len },
+                        path_len,
+                        minor: h.minor,
+                        headers: std.bytes.Span { off: h.hdr_off, len: h.hdr_len },
+                        header_count: h.hdr_count,
+                        content_length: h.body_len,
+                        chunked: false,
+                        keep_alive,
+                    }
+                    r.req.body_span = std.bytes.Span { off: h.body_start.to_u32(), len: h.body_len.to_u32() }
+                    r.req.param_count = 0
+                    r.req.route_id = cached_route
+                    r.req.match_status = 200
+                    if cached_is_db {
+                        r.shard.wake_up(r.now_ns)
+                        let next = App.ask(r.req, mut r.shard.questions)
+                        std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                        let cid = http.ConnId { slot, gen: r.conns[idx].gen }
+                        r.follow_db(cid, cached_route, .None, 0, move next, keep_alive)
+                    } else {
+                        let written = if r.conns[idx].single_seq == SINGLE_NONE {
+                            if r.conns[idx].send_inflight {
+                                App.inline_into(r.req, mut r.conns[idx].tx_next, r.date.line, keep_alive, h.is_head)
+                            } else {
+                                let ok = App.inline_into(r.req, mut r.conns[idx].tx, r.date.line, keep_alive, h.is_head)
+                                if ok { r.mark_tx(slot) }
+                                ok
+                            }
+                        } else {
+                            conn_promote_single(mut r.conns[idx])
+                            let b = r.take_buf()
+                            let ok = App.inline_into(r.req, mut b, r.date.line, keep_alive, h.is_head)
+                            if ok {
+                                r.conns[idx].pending.push(.Ready { bytes: move b })
+                            } else {
+                                r.put_buf(move b)
+                            }
+                            ok
+                        }
+                        if written {
+                            std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                        } else {
+                            let res = App.inline(r.req)
+                            std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                            r.emit_immediate(slot, res, keep_alive, h.is_head)
+                        }
+                    }
+                    r.conns[idx].rx_at = h.req_end
+                    continue
+                }
                 let matched = r.router.match_target_bytes(h.method, target_bytes, mut r.spans)
                 match matched {
                     .BadTarget => {
@@ -505,6 +714,20 @@ fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net }
                             h.target_len
                         }
                         let route_id = index.to_u32()
+                        let is_db = is_db_policy(policy)
+                        if param_count == 0 && path_len > 0 && path_len <= 48 && !has_percent(path_slice) && path_slice.len() == path_len.to_u64() {
+                            let cs = route_cache_slot(h.method, path_slice)
+                            let pbuf: [u8; 48] = [0; 48]
+                            for pi in 0..path_slice.len() { pbuf[pi] = path_slice[pi] }
+                            r.route_cache[cs] = StaticRouteEntry {
+                                valid: true,
+                                is_db,
+                                method: h.method,
+                                route_id,
+                                path_len: path_len.to_u8(),
+                                path: pbuf,
+                            }
+                        }
                         std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
                         r.req.head = http.RequestHead {
                             method: h.method,
@@ -527,14 +750,14 @@ fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net }
                         }
                         r.req.route_id = route_id
                         r.req.match_status = 200
-                        if is_db_policy(policy) {
+                        if is_db {
                             r.shard.wake_up(r.now_ns)
                             let next = App.ask(r.req, mut r.shard.questions)
                             std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
                             let cid = http.ConnId { slot, gen: r.conns[idx].gen }
                             r.follow_db(cid, route_id, .None, 0, move next, keep_alive)
                         } else {
-                            let written = if conn_pending_len(r.conns[idx]) == 0 {
+                            let written = if r.conns[idx].single_seq == SINGLE_NONE {
                                 if r.conns[idx].send_inflight {
                                     App.inline_into(r.req, mut r.conns[idx].tx_next, r.date.line, keep_alive, h.is_head)
                                 } else {
@@ -543,6 +766,7 @@ fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net }
                                     ok
                                 }
                             } else {
+                                conn_promote_single(mut r.conns[idx])
                                 let b = r.take_buf()
                                 let ok = App.inline_into(r.req, mut b, r.date.line, keep_alive, h.is_head)
                                 if ok {
@@ -604,6 +828,8 @@ fn Reactor.alloc_conn(mut r: Reactor, fd: i32) -> u32 {
     r.conns[idx].tx_next.clear()
     r.conns[idx].pending.clear()
     r.conns[idx].pending_head = 0
+    r.conns[idx].single_seq = SINGLE_NONE
+    r.conns[idx].single_close = false
     r.conns[idx].close_on_pending = 0
     r.open += 1
     slot
@@ -637,6 +863,8 @@ fn Reactor.free_conn_slot(mut r: Reactor, slot: u32) needs { std.sys.Net } {
         if p is .Ready { bytes } { r.put_buf(move bytes) }
     }
     r.conns[idx].pending_head = 0
+    r.conns[idx].single_seq = SINGLE_NONE
+    r.conns[idx].single_close = false
     r.open -= 1
     r.free.push(slot)
 }

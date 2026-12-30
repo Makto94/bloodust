@@ -83,11 +83,36 @@ priv fn push_json_head_and_len(mut tx: std.bytes.Bytes, date: [u8; 37], body_len
 
 @inline
 @overflow(wrap)
+priv fn push_i64_fast(mut out: std.bytes.Bytes, n: i64) {
+    if n >= 0 && n < 10_000 {
+        let u = n.to_u64()
+        if u < 10 {
+            out.push_byte((48 + u).to_u8())
+        } else if u < 100 {
+            out.push_byte((48 + u / 10).to_u8())
+            out.push_byte((48 + u % 10).to_u8())
+        } else if u < 1_000 {
+            out.push_byte((48 + u / 100).to_u8())
+            out.push_byte((48 + (u / 10) % 10).to_u8())
+            out.push_byte((48 + u % 10).to_u8())
+        } else {
+            out.push_byte((48 + u / 1_000).to_u8())
+            out.push_byte((48 + (u / 100) % 10).to_u8())
+            out.push_byte((48 + (u / 10) % 10).to_u8())
+            out.push_byte((48 + u % 10).to_u8())
+        }
+        return
+    }
+    out.push_i64(n)
+}
+
+@inline
+@overflow(wrap)
 priv fn push_world_json(mut out: std.bytes.Bytes, id: i64, random_number: i64) {
     out.push_bytes(b"{\"id\":")
-    out.push_i64(id)
+    push_i64_fast(mut out, id)
     out.push_bytes(b",\"randomNumber\":")
-    out.push_i64(random_number)
+    push_i64_fast(mut out, random_number)
     out.push_byte('}')
 }
 
@@ -402,6 +427,19 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
     fn inline(req: http.Request) -> http.Response {
         if req.route_id() == R_JSON { return page("application/json", JSON_HELLO.clone()) }
         page("text/plain", PLAIN_HELLO.clone())
+    }
+    fn inline_route_into(route: u32, mut tx: std.bytes.Bytes, date: [u8; 37], keep_alive: bool, is_head: bool) -> bool {
+        if !keep_alive || is_head { return false }
+        if route == R_JSON {
+            tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: bloodust\r\n")
+            tx.push_bytes(date)
+            tx.push_bytes(b"Content-Length: 27\r\n\r\n{\"message\":\"Hello, World!\"}")
+            return true
+        }
+        tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: bloodust\r\n")
+        tx.push_bytes(date)
+        tx.push_bytes(b"Content-Length: 13\r\n\r\nHello, World!")
+        true
     }
     fn inline_into(req: http.Request, mut tx: std.bytes.Bytes, date: [u8; 37], keep_alive: bool, is_head: bool) -> bool {
         if !keep_alive || is_head { return false }

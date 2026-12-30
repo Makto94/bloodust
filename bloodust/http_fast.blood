@@ -295,8 +295,8 @@ fn parse_request(buf: [u8], at: u64, max_head: u64, max_headers: u64, max_body: 
         let colon = find_byte_fast(buf, pos, cr, 58)
         if colon == cr || colon == pos { return .Err { status: 400 } }
         let name_len = colon - pos
-        let first = ascii_lower(buf[pos])
-        if first == 99 { // 'c'
+        let b0 = buf[pos]
+        if b0 == 99 || b0 == 67 { // 'c' | 'C'
             if name_len == 14 && match_ascii_ci(buf, pos, "content-length") {
                 let vs = trim_ows_start(buf, colon + 1, cr)
                 let ve = trim_ows_end(buf, vs, cr)
@@ -313,7 +313,7 @@ fn parse_request(buf: [u8], at: u64, max_head: u64, max_headers: u64, max_body: 
                     keep_alive = true
                 }
             }
-        } else if first == 116 { // 't'
+        } else if b0 == 116 || b0 == 84 { // 't' | 'T'
             if name_len == 17 && match_ascii_ci(buf, pos, "transfer-encoding") {
                 return .Err { status: 501 }
             }

@@ -1,0 +1,907 @@
+/// Unified single-thread-per-core reactor: owns HTTP sockets and PostgreSQL links on one thread
+/// with zero mutexes, zero `nanosleep`, and zero `eventfd` wakeups.
+namespace bloodust
+
+priv const TOKEN_ACCEPT: u64 = 0
+priv const TOKEN_PG_BASE: u64 = 1
+priv const TOKEN_PG_MAX: u64 = 1024
+priv const TOKEN_HTTP_BASE: u64 = 1024
+priv const HTTP_READ_MAX: u64 = 65_536
+priv const IDLE_TIMEOUT_NS: u64 = 100_000_000
+priv const ACTIVE_TIMEOUT_NS: u64 = 20_000_000
+priv const STOP_CHECK_NS: u64 = 25_000_000
+priv const LINK_CHECK_NS: u64 = 10_000_000
+priv const POLL_EVENTS_CAP: u64 = 512
+
+enum PendingResp {
+    Waiting { seq: u64 },
+    Ready { bytes: std.bytes.Bytes },
+}
+
+struct Conn {
+    fd: i32,
+    gen: u32,
+    live: bool,
+    eof_read: bool,
+    close_after_send: bool,
+    stop_reading: bool,
+    write_armed: bool,
+    queued_tx: bool,
+    rx: std.bytes.Bytes,
+    rx_at: u64,
+    tx: std.bytes.Bytes,
+    tx_sent: u64,
+    pending: Vec<PendingResp>,
+    pending_head: u64,
+    /// Keep-alive bit for the currently-front pending reply if it closes the connection.
+    close_on_pending: u64,
+}
+
+fn Conn.new_empty() -> Conn {
+    Conn {
+        fd: -1, gen: 1, live: false, eof_read: false, close_after_send: false, stop_reading: false,
+        write_armed: false, queued_tx: false,
+        rx: std.bytes.Bytes.new(), rx_at: 0,
+        tx: std.bytes.Bytes.new(), tx_sent: 0,
+        pending: Vec.new(),
+        pending_head: 0,
+        close_on_pending: 0,
+    }
+}
+
+@inline
+priv fn conn_pending_len(c: Conn) -> u64 { c.pending.len() - c.pending_head }
+
+struct Reactor {
+    shard: Shard,
+    target: Target,
+    pace: Pace,
+    router: http.Router,
+    date: FastDate,
+    req: http.Request,
+    conns: Vec<Conn>,
+    free: Vec<u32>,
+    open: u64,
+    max_conns: u64,
+    max_head: u64,
+    max_headers: u64,
+    max_body: u64,
+    next_seq: u64,
+    seq_queues: Vec<std.VecDeque<u64>>,
+    pg_fds: Vec<i32>,
+    pg_write_armed: Vec<bool>,
+    ready_tx: Vec<u32>,
+    buf_pool: Vec<std.bytes.Bytes>,
+    drain_ms: u64,
+    draining: bool,
+    drain_until: u64,
+    running: bool,
+    last_stop_check: u64,
+    last_link_check: u64,
+    now_ns: u64,
+}
+
+priv fn compile_router() -> http.Router needs { App } fails { Stopped } {
+    let rb = http.RouterBuilder.new()
+    App.routes(mut rb) catch {
+        http.RouteConflict.Duplicate { path, .. } => fail Stopped { reason: "two routes for $path" },
+        http.RouteConflict.InvalidPattern { path, reason, .. } => fail Stopped { reason: "route $path: $reason" },
+        http.RouteConflict.DuplicateRouteId { id } => fail Stopped { reason: "two routes with id $id" },
+        http.RouteConflict.AmbiguousParam { first_path, second_path, .. }
+            | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } =>
+            fail Stopped { reason: "$first_path and $second_path are ambiguous" },
+        http.RouteConflict.BacktrackLimitExceeded { .. } => fail Stopped { reason: "the routes are too ambiguous" },
+    }
+    rb.compile() catch {
+        http.RouteConflict.Duplicate { path, .. } => fail Stopped { reason: "two routes for $path" },
+        http.RouteConflict.InvalidPattern { path, reason, .. } => fail Stopped { reason: "route $path: $reason" },
+        http.RouteConflict.DuplicateRouteId { id } => fail Stopped { reason: "two routes with id $id" },
+        http.RouteConflict.AmbiguousParam { first_path, second_path, .. }
+            | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } =>
+            fail Stopped { reason: "$first_path and $second_path are ambiguous" },
+        http.RouteConflict.BacktrackLimitExceeded { .. } => fail Stopped { reason: "the routes are too ambiguous" },
+    }
+}
+
+priv fn Reactor.new(
+    move shard: Shard,
+    move target: Target,
+    options: Options,
+    move router: http.Router,
+    now_ns: u64,
+) -> Reactor needs { std.sys.Clock } {
+    let nlinks = shard.links.len()
+    let seq_queues: Vec<std.VecDeque<u64>> = Vec.with_capacity(nlinks)
+    let pg_fds: Vec<i32> = Vec.with_capacity(nlinks)
+    let pg_write_armed: Vec<bool> = Vec.with_capacity(nlinks)
+    for _ in 0..nlinks {
+        seq_queues.push(std.VecDeque.new<u64>())
+        pg_fds.push(-1)
+        pg_write_armed.push(false)
+    }
+    let pace = Pace {
+        quick: options.links, max_waiting: options.max_waiting,
+        nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns,
+    }
+    let date = FastDate.new()
+    date.refresh(now_ns)
+    let max_head = if options.http.max_head == 0 { 16_384 } else { options.http.max_head }
+    let max_headers = if options.http.max_headers == 0 { 100 } else { options.http.max_headers }
+    let max_body = if options.http.max_body == 0 { 1_048_576 } else { options.http.max_body }
+    Reactor {
+        shard, target, pace, router, date,
+        req: empty_request(),
+        conns: Vec.with_capacity(256),
+        free: Vec.with_capacity(64),
+        open: 0,
+        max_conns: options.max_conns,
+        max_head, max_headers, max_body,
+        next_seq: 1,
+        seq_queues, pg_fds, pg_write_armed,
+        ready_tx: Vec.with_capacity(128),
+        buf_pool: Vec.with_capacity(64),
+        drain_ms: options.drain_ms,
+        draining: false, drain_until: 0,
+        running: true,
+        last_stop_check: now_ns,
+        last_link_check: now_ns,
+        now_ns,
+    }
+}
+
+priv fn Reactor.take_buf(mut r: Reactor) -> std.bytes.Bytes {
+    if r.buf_pool.try_pop() is .Some(b) {
+        b.clear()
+        return b
+    }
+    std.bytes.Bytes.with_capacity(512)
+}
+
+priv fn Reactor.put_buf(mut r: Reactor, move b: std.bytes.Bytes) {
+    if r.buf_pool.len() < 128 && b.len() <= 65_536 {
+        b.clear()
+        r.buf_pool.push(move b)
+    }
+}
+
+priv fn Reactor.mark_tx(mut r: Reactor, slot: u32) {
+    let idx = slot.to_u64()
+    if !r.conns[idx].queued_tx && r.conns[idx].live {
+        r.conns[idx].queued_tx = true
+        r.ready_tx.push(slot)
+    }
+}
+
+priv fn Reactor.conn_wants_close(c: Conn) -> bool {
+    c.eof_read || c.close_after_send
+}
+
+priv fn Reactor.conn_drained(c: Conn) -> bool {
+    conn_pending_len(c) == 0 && c.tx_sent >= c.tx.len()
+}
+
+priv fn Reactor.emit_immediate(mut r: Reactor, slot: u32, res: http.Response, keep_alive: bool, is_head: bool) {
+    let idx = slot.to_u64()
+    if conn_pending_len(r.conns[idx]) == 0 {
+        write_response(mut r.conns[idx].tx, res, r.date.line, keep_alive, is_head)
+        r.mark_tx(slot)
+    } else {
+        let b = r.take_buf()
+        write_response(mut b, res, r.date.line, keep_alive, is_head)
+        r.conns[idx].pending.push(.Ready { bytes: move b })
+    }
+}
+
+priv fn Reactor.emit_status_immediate(mut r: Reactor, slot: u32, status: u16, allow: str, keep_alive: bool) {
+    let idx = slot.to_u64()
+    if conn_pending_len(r.conns[idx]) == 0 {
+        write_status_reply(mut r.conns[idx].tx, status, allow, r.date.line, keep_alive)
+        r.mark_tx(slot)
+    } else {
+        let b = r.take_buf()
+        write_status_reply(mut b, status, allow, r.date.line, keep_alive)
+        r.conns[idx].pending.push(.Ready { bytes: move b })
+    }
+}
+
+priv fn Reactor.pop_front_ready(mut r: Reactor, idx: u64) -> Option<std.bytes.Bytes> {
+    let h = r.conns[idx].pending_head
+    if h >= r.conns[idx].pending.len() { return .None }
+    if !(r.conns[idx].pending[h] is .Ready) { return .None }
+    let slot_val: PendingResp = PendingResp.Waiting { seq: 0 }
+    std.mem.swap(mut r.conns[idx].pending[h], mut slot_val)
+    r.conns[idx].pending_head = h + 1
+    if r.conns[idx].pending_head >= r.conns[idx].pending.len() {
+        r.conns[idx].pending.clear()
+        r.conns[idx].pending_head = 0
+    }
+    match move slot_val {
+        .Ready { bytes } => .Some(move bytes),
+        .Waiting { .. } => .None,
+    }
+}
+
+priv fn Reactor.flush_pending_front(mut r: Reactor, slot: u32) {
+    let idx = slot.to_u64()
+    let moved = false
+    loop {
+        let .Some(bytes) = r.pop_front_ready(idx) else { break }
+        r.conns[idx].tx.push_bytes(bytes.view_of())
+        r.put_buf(move bytes)
+        moved = true
+    }
+    if moved { r.mark_tx(slot) }
+}
+
+priv fn Reactor.deliver_reply(mut r: Reactor, conn: http.ConnId, seq: u64, res: http.Response) {
+    let idx = conn.slot.to_u64()
+    if idx >= r.conns.len() || !r.conns[idx].live || r.conns[idx].gen != conn.gen { return }
+    let head = r.conns[idx].pending_head
+    let plen = conn_pending_len(r.conns[idx])
+    if plen == 1 {
+        if r.conns[idx].pending[head] is .Waiting { seq: fseq } && fseq == seq {
+            r.conns[idx].pending.clear()
+            r.conns[idx].pending_head = 0
+            let k = !(r.conns[idx].close_on_pending == seq)
+            write_response(mut r.conns[idx].tx, res, r.date.line, k, false)
+            r.mark_tx(conn.slot)
+            return
+        }
+    }
+    let found_at: u64 = std.u64.MAX
+    for i in head..r.conns[idx].pending.len() {
+        if r.conns[idx].pending[i] is .Waiting { seq: ws } && ws == seq {
+            found_at = i
+            break
+        }
+    }
+    if found_at == std.u64.MAX { return }
+    let k = !(r.conns[idx].close_on_pending == seq)
+    let b = r.take_buf()
+    write_response(mut b, res, r.date.line, k, false)
+    r.conns[idx].pending[found_at] = .Ready { bytes: move b }
+    if found_at == head { r.flush_pending_front(conn.slot) }
+}
+
+priv fn Reactor.follow_db(
+    mut r: Reactor,
+    conn: http.ConnId,
+    route: u32,
+    existing_link: Option<u64>,
+    existing_seq: u64,
+    move next: Next,
+    keep_alive: bool,
+) needs { App } {
+    match move next {
+        .Reply(res) => {
+            if existing_seq == 0 {
+                r.emit_immediate(conn.slot, res, keep_alive, false)
+            } else {
+                r.deliver_reply(conn, existing_seq, res)
+            }
+        }
+        .Wait => {
+            let trouble: Option<Failure> =
+                if r.shard.questions.count() == 0 || r.shard.questions.misasked() { .Some(.Misasked) }
+                else if r.shard.waiting >= r.pace.max_waiting { .Some(.Busy) }
+                else { .None }
+            if trouble is .Some(failure) {
+                let call = Call { route, step: r.shard.questions.step, carry: std.mem.take(mut r.shard.questions.carry) }
+                let res = App.failed(call, failure)
+                if existing_seq == 0 {
+                    r.emit_immediate(conn.slot, res, keep_alive, false)
+                } else {
+                    r.deliver_reply(conn, existing_seq, res)
+                }
+            } else {
+                let seq = if existing_seq == 0 {
+                    let s = r.next_seq
+                    r.next_seq += 1
+                    r.conns[conn.slot.to_u64()].pending.push(.Waiting { seq: s })
+                    if !keep_alive { r.conns[conn.slot.to_u64()].close_on_pending = s }
+                    s
+                } else {
+                    existing_seq
+                }
+                let at = existing_link ?? r.shard.shortest(r.pace.quick, r.shard.questions.slow)
+                let due = r.now_ns + (r.shard.links[at].timeout_ms + GRACE_MS) * 1_000_000
+                r.shard.links[at].owe(conn, route, due, mut r.shard.questions)
+                r.seq_queues[at].push_back(seq)
+                r.shard.waiting += 1
+            }
+        }
+    }
+    r.shard.questions.reset()
+}
+
+priv fn Reactor.settle_link(mut r: Reactor, at: u64) -> u64 needs { App, std.sys.Net } {
+    let settled: u64 = 0
+    while r.shard.links[at].entries.len() > 0 {
+        let gone = r.shard.links[at].lost > 0
+        if !gone {
+            match r.shard.links[at].read_oldest() {
+                .NotYet => break,
+                .Broken => {
+                    r.shard.links[at].trouble = "PostgreSQL answered out of turn"
+                    r.shard.links[at].hang_up(r.now_ns)
+                    continue
+                }
+                .Whole => {}
+            }
+        }
+        let .Some(entry) = r.shard.links[at].entries.pop_front() else { break }
+        let seq = r.seq_queues[at].pop_front() ?? 0
+        let Entry { conn, call, .. } = move entry
+        r.shard.waiting -= 1
+        settled += 1
+        if gone {
+            r.shard.links[at].lost -= 1
+            let failure: Failure = if r.shard.links[at].timed_out { .TimedOut } else { .Lost }
+            r.deliver_reply(conn, seq, App.failed(call, failure))
+        } else if r.shard.links[at].answers.refused is .Some(failure) {
+            r.deliver_reply(conn, seq, App.failed(call, failure))
+            let outdated = r.shard.links[at].answers.outdated
+            r.shard.links[at].answers.forget()
+            if outdated {
+                r.shard.links[at].trouble = "a table changed: its statements are prepared again"
+                r.shard.links[at].hang_up(r.now_ns)
+            }
+        } else {
+            let next = App.answer(call, r.shard.links[at].answers, mut r.shard.questions)
+            r.shard.links[at].answers.forget()
+            r.follow_db(conn, call.route, .Some(at), seq, move next, true)
+        }
+    }
+    if r.shard.links[at].has_stray_reply() {
+        r.shard.links[at].trouble = "PostgreSQL answered out of turn"
+        r.shard.links[at].hang_up(r.now_ns)
+    }
+    settled
+}
+
+priv fn Reactor.process_conn_rx(mut r: Reactor, slot: u32) needs { App, std.sys.Net } {
+    let idx = slot.to_u64()
+    while r.conns[idx].live && !r.conns[idx].stop_reading {
+        let parsed = parse_request(
+            r.conns[idx].rx.view_of(),
+            r.conns[idx].rx_at,
+            r.max_head,
+            r.max_headers,
+            r.max_body,
+        )
+        match parsed {
+            .NeedMore => break,
+            .Err { status } => {
+                r.conns[idx].close_after_send = true
+                r.conns[idx].stop_reading = true
+                r.emit_status_immediate(slot, status, "", false)
+                break
+            }
+            .Ok(h) => {
+                let keep_alive = h.keep_alive && !r.draining
+                if !keep_alive {
+                    r.conns[idx].close_after_send = true
+                    r.conns[idx].stop_reading = true
+                }
+                let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+                let target_bytes = r.conns[idx].rx.view_range(
+                    h.target_off.to_u64(),
+                    h.target_off.to_u64() + h.target_len.to_u64(),
+                )
+                let matched = r.router.match_target_bytes(h.method, target_bytes, mut spans)
+                match matched {
+                    .BadTarget => {
+                        r.emit_status_immediate(slot, 400, "", keep_alive)
+                    }
+                    .NotFound => {
+                        r.emit_status_immediate(slot, 404, "", keep_alive)
+                    }
+                    .OptionsStar { allow } => {
+                        let a = allow.to_owned()
+                        r.emit_status_immediate(slot, 204, a, keep_alive)
+                    }
+                    .WrongMethod { allow } => {
+                        let a = allow.to_owned()
+                        r.emit_status_immediate(slot, 405, a, keep_alive)
+                    }
+                    .Found { index, param_count, query, has_query, policy } => {
+                        let path_len: u32 = if has_query {
+                            h.target_len - query.len - 1
+                        } else {
+                            h.target_len
+                        }
+                        let route_id = index.to_u32()
+                        std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                        r.req.head = http.RequestHead {
+                            method: h.method,
+                            target: std.bytes.Span { off: h.target_off, len: h.target_len },
+                            path_len,
+                            minor: h.minor,
+                            headers: std.bytes.Span { off: h.hdr_off, len: h.hdr_len },
+                            header_count: h.hdr_count,
+                            content_length: h.body_len,
+                            chunked: false,
+                            keep_alive,
+                        }
+                        r.req.body_span = std.bytes.Span { off: h.body_start.to_u32(), len: h.body_len.to_u32() }
+                        r.req.param_count = param_count
+                        for pi in 0..param_count.to_u64() {
+                            r.req.params[pi] = std.bytes.Span {
+                                off: h.target_off + spans[pi].off,
+                                len: spans[pi].len,
+                            }
+                        }
+                        r.req.route_id = route_id
+                        r.req.match_status = 200
+                        if is_db_policy(policy) {
+                            r.shard.wake_up(r.now_ns)
+                            let next = App.ask(r.req, mut r.shard.questions)
+                            std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                            let cid = http.ConnId { slot, gen: r.conns[idx].gen }
+                            r.follow_db(cid, route_id, .None, 0, move next, keep_alive)
+                        } else {
+                            let res = App.inline(r.req)
+                            std.mem.swap(mut r.conns[idx].rx, mut r.req.rx)
+                            r.emit_immediate(slot, res, keep_alive, h.is_head)
+                        }
+                    }
+                }
+                r.conns[idx].rx_at = h.req_end
+            }
+        }
+    }
+    if r.conns[idx].rx_at > 0 {
+        if r.conns[idx].rx_at >= r.conns[idx].rx.len() {
+            r.conns[idx].rx.clear()
+            r.conns[idx].rx_at = 0
+        } else {
+            r.conns[idx].rx.consume(r.conns[idx].rx_at)
+            r.conns[idx].rx_at = 0
+        }
+    }
+}
+
+priv fn Reactor.alloc_conn(mut r: Reactor, fd: i32) -> u32 {
+    let slot: u32 = if r.free.try_pop() is .Some(s) { s } else {
+        let s = r.conns.len().to_u32()
+        r.conns.push(Conn.new_empty())
+        s
+    }
+    let idx = slot.to_u64()
+    r.conns[idx].fd = fd
+    r.conns[idx].live = true
+    r.conns[idx].eof_read = false
+    r.conns[idx].close_after_send = false
+    r.conns[idx].stop_reading = false
+    r.conns[idx].write_armed = false
+    r.conns[idx].queued_tx = false
+    r.conns[idx].rx.clear()
+    r.conns[idx].rx_at = 0
+    r.conns[idx].tx.clear()
+    r.conns[idx].tx_sent = 0
+    r.conns[idx].pending.clear()
+    r.conns[idx].pending_head = 0
+    r.conns[idx].close_on_pending = 0
+    r.open += 1
+    slot
+}
+
+priv fn Reactor.free_conn_slot(mut r: Reactor, slot: u32) needs { std.sys.Net } {
+    let idx = slot.to_u64()
+    if !r.conns[idx].live { return }
+    let fd = r.conns[idx].fd
+    if fd >= 0 {
+        std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+        r.conns[idx].fd = -1
+    }
+    r.conns[idx].live = false
+    r.conns[idx].write_armed = false
+    r.conns[idx].queued_tx = false
+    let ng = r.conns[idx].gen
+    r.conns[idx].gen = if ng >= 0x7fff_ffff { 1 } else { ng + 1 }
+    r.conns[idx].rx.clear()
+    r.conns[idx].rx_at = 0
+    r.conns[idx].tx.clear()
+    r.conns[idx].tx_sent = 0
+    while r.conns[idx].pending.try_pop() is .Some(p) {
+        if p is .Ready { bytes } { r.put_buf(move bytes) }
+    }
+    r.conns[idx].pending_head = 0
+    r.open -= 1
+    r.free.push(slot)
+}
+
+priv fn Reactor.poll_sync_pg_fd(mut r: Reactor, mut poller: std.sys.Poller, at: u64) needs { std.sys.Poll } {
+    let want = r.shard.links[at].fd
+    let have = r.pg_fds[at]
+    if want == have { return }
+    if have >= 0 {
+        std.sys.Poll.deregister(mut poller, have) ?? ()
+        r.pg_write_armed[at] = false
+    }
+    if want >= 0 {
+        let tok = std.sys.Token { raw: TOKEN_PG_BASE + at }
+        std.sys.Poll.register(mut poller, want, tok, std.sys.Interest.of(.Readable)) ?? ()
+        r.pg_write_armed[at] = false
+    }
+    r.pg_fds[at] = want
+}
+
+priv fn Reactor.poll_flush_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    if r.shard.links[at].fd < 0 || r.shard.links[at].phase == .Down || r.shard.links[at].phase == .Dialing { return }
+    let is_ready = r.shard.links[at].phase == .Ready
+    let unsent = if is_ready {
+        r.shard.links[at].ask.len() - r.shard.links[at].ask_at
+    } else {
+        r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+    }
+    let need_write = false
+    if unsent > 0 {
+        let fd = std.os.from_raw(r.shard.links[at].fd)
+        let res = if is_ready {
+            try { send_some(fd, mut r.shard.links[at].ask, mut r.shard.links[at].ask_at)? }
+        } else {
+            try { send_some(fd, mut r.shard.links[at].hello, mut r.shard.links[at].hello_at)? }
+        }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Err(e) => {
+                r.shard.links[at].trouble = e.text.clone()
+                r.poll_hang_up_pg(mut poller, at)
+                return
+            }
+            .Ok(_) => {
+                let rem = if is_ready {
+                    r.shard.links[at].ask.len() - r.shard.links[at].ask_at
+                } else {
+                    r.shard.links[at].hello.len() - r.shard.links[at].hello_at
+                }
+                need_write = rem > 0
+            }
+        }
+    }
+    if need_write != r.pg_write_armed[at] && r.shard.links[at].fd >= 0 {
+        let tok = std.sys.Token { raw: TOKEN_PG_BASE + at }
+        let interest = if need_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        std.sys.Poll.modify(mut poller, r.shard.links[at].fd, tok, interest) ?? ()
+        r.pg_write_armed[at] = need_write
+    }
+}
+
+priv fn Reactor.poll_hang_up_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    if r.pg_fds[at] >= 0 {
+        std.sys.Poll.deregister(mut poller, r.pg_fds[at]) ?? ()
+        r.pg_fds[at] = -1
+        r.pg_write_armed[at] = false
+    }
+    r.shard.links[at].hang_up(r.now_ns)
+}
+
+priv fn Reactor.poll_read_pg(mut r: Reactor, mut poller: std.sys.Poller, at: u64)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Random, crypto.Crypto } {
+    if r.shard.links[at].fd < 0 || r.shard.links[at].phase == .Down || r.shard.links[at].phase == .Dialing { return }
+    if r.shard.links[at].phase == .Ready { r.shard.links[at].answers.compact() }
+    let fd = std.os.from_raw(r.shard.links[at].fd)
+    let got = try std.sys.Net.recv_upto(fd, mut r.shard.links[at].answers.data, READ_MAX)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Err(e) => {
+            if !would_block(e) {
+                r.shard.links[at].trouble = std.text.show(e)
+                r.poll_hang_up_pg(mut poller, at)
+            }
+            return
+        }
+        .Ok(n) => {
+            if n == 0 {
+                r.shard.links[at].trouble = "PostgreSQL closed the connection"
+                r.poll_hang_up_pg(mut poller, at)
+                return
+            }
+        }
+    }
+    if r.shard.links[at].answers.data.len() > r.target.max_answer {
+        r.shard.links[at].trouble = "an answer is larger than Options.max_answer"
+        r.poll_hang_up_pg(mut poller, at)
+        return
+    }
+    let was_ready = r.shard.links[at].phase == .Ready
+    if !was_ready {
+        let hs = try r.shard.links[at].shake_hands(r.target, mut r.shard.questions)
+        if hs is .Err(e) {
+            r.shard.links[at].trouble = std.text.show(e)
+            r.poll_hang_up_pg(mut poller, at)
+            return
+        }
+        if r.shard.links[at].phase == .Ready {
+            r.shard.leave_outdated(r.now_ns)
+            for j in 0..r.shard.links.len() { r.poll_sync_pg_fd(mut poller, j) }
+        }
+        let _ = r.settle_link(at)
+    } else {
+        let _ = r.settle_link(at)
+    }
+    r.shard.tell(at)
+}
+
+priv fn Reactor.poll_flush_conn_tx(mut r: Reactor, mut poller: std.sys.Poller, slot: u32)
+    needs { std.sys.Net, std.sys.Poll } {
+    let idx = slot.to_u64()
+    if !r.conns[idx].live { return }
+    let rem = r.conns[idx].tx.len() - r.conns[idx].tx_sent
+    if rem > 0 {
+        let fd = std.os.from_raw(r.conns[idx].fd)
+        let sent_res = try std.sys.Net.send_from(fd, r.conns[idx].tx, r.conns[idx].tx_sent)
+        let _ = std.os.into_raw(move fd)
+        match sent_res {
+            .Ok(n) => {
+                r.conns[idx].tx_sent += n
+                if r.conns[idx].tx_sent >= r.conns[idx].tx.len() {
+                    r.conns[idx].tx.clear()
+                    r.conns[idx].tx_sent = 0
+                }
+            }
+            .Err(e) => {
+                if !would_block(e) {
+                    r.poll_close_conn(mut poller, slot)
+                    return
+                }
+            }
+        }
+    }
+    if r.conns[idx].tx_sent >= r.conns[idx].tx.len() && conn_pending_len(r.conns[idx]) == 0 {
+        if r.conns[idx].eof_read || r.conns[idx].close_after_send {
+            r.poll_close_conn(mut poller, slot)
+            return
+        }
+    }
+    let need_write = r.conns[idx].tx_sent < r.conns[idx].tx.len()
+    if need_write != r.conns[idx].write_armed {
+        let tok = std.sys.Token { raw: TOKEN_HTTP_BASE + idx }
+        let interest = if need_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        std.sys.Poll.modify(mut poller, r.conns[idx].fd, tok, interest) ?? ()
+        r.conns[idx].write_armed = need_write
+    }
+}
+
+priv fn Reactor.poll_close_conn(mut r: Reactor, mut poller: std.sys.Poller, slot: u32)
+    needs { std.sys.Net, std.sys.Poll } {
+    let idx = slot.to_u64()
+    if !r.conns[idx].live { return }
+    let fd = r.conns[idx].fd
+    if fd >= 0 { std.sys.Poll.deregister(mut poller, fd) ?? () }
+    r.free_conn_slot(slot)
+}
+
+priv fn Reactor.poll_housekeep_pg(mut r: Reactor, mut poller: std.sys.Poller, dialer: Dialer)
+    needs { App, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, crypto.Crypto } {
+    while dialer.made.try_recv() is .Ok(dialed) {
+        r.shard.links[dialed.at].adopt(r.target, dialed, r.now_ns)
+        r.poll_sync_pg_fd(mut poller, dialed.at)
+    }
+    for at in 0..r.shard.links.len() {
+        let phase = r.shard.links[at].phase
+        if phase == .Down && (r.shard.waiting > 0 || r.shard.links[at].entries.len() > 0) {
+            if r.now_ns < r.shard.links[at].retry_at {
+                r.shard.links[at].lose_all()
+            } else if r.target.path.len() == 0 {
+                r.shard.links[at].dial(r.target, r.now_ns)
+                r.poll_sync_pg_fd(mut poller, at)
+            } else {
+                r.shard.links[at].phase = .Dialing
+                let _ = dialer.wanted.try_send(at)
+            }
+        } else if phase != .Ready && phase != .Down && phase != .Dialing {
+            if r.shard.links[at].oldest_is_late(r.now_ns) {
+                r.shard.links[at].lose_all()
+                r.shard.links[at].timed_out = true
+            }
+            if r.now_ns >= r.shard.links[at].give_up_at {
+                r.shard.links[at].trouble = "PostgreSQL did not answer within ${r.target.connect_ms} ms"
+                r.poll_hang_up_pg(mut poller, at)
+            }
+        } else if phase == .Ready && r.shard.links[at].oldest_is_late(r.now_ns) {
+            r.shard.links[at].trouble = "PostgreSQL did not answer within ${r.shard.links[at].timeout_ms} ms"
+            r.poll_hang_up_pg(mut poller, at)
+            r.shard.links[at].timed_out = true
+        }
+        if r.shard.links[at].lost > 0 {
+            let _ = r.settle_link(at)
+        }
+        r.shard.tell(at)
+    }
+}
+
+priv fn Reactor.run_poll(mut r: Reactor, move listener: std.os.Fd, dialer: Dialer, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
+    needs { App, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, crypto.Crypto }
+    fails { Stopped } {
+    let poller = std.sys.Poll.open() catch { e => {
+        std.sys.Net.close(move listener) ?? ()
+        fail Stopped { reason: "poll open: ${std.text.show(e.kind)}" }
+    } }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let lraw = std.os.into_raw(move listener)
+    defer { std.sys.Net.close(std.os.from_raw(lraw)) ?? () }
+    std.sys.Poll.register(mut poller, lraw, std.sys.Token { raw: TOKEN_ACCEPT }, std.sys.Interest.of(.Readable)) catch {
+        e => fail Stopped { reason: "poll register listener: ${std.text.show(e.kind)}" }
+    }
+    for at in 0..r.shard.links.len() { r.poll_sync_pg_fd(mut poller, at) }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(POLL_EVENTS_CAP)
+    let accept_armed = true
+    while r.running {
+        let timeout_ns = if r.draining || r.shard.has_work() { ACTIVE_TIMEOUT_NS } else { IDLE_TIMEOUT_NS }
+        let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch { _ => 0 }
+        r.now_ns = std.sys.Clock.now()
+        r.date.refresh(r.now_ns)
+
+        for ei in 0..nev {
+            let ev = events[ei]
+            let tok = ev.token.raw
+            if tok == TOKEN_ACCEPT {
+                if !r.draining {
+                    let lfd = std.os.from_raw(lraw)
+                    loop {
+                        let acc = try std.sys.Net.accept(lfd)
+                        match acc {
+                            .Err(e) => {
+                                if !would_block(e) { break }
+                                break
+                            }
+                            .Ok(cfd) => {
+                                if r.open >= r.max_conns {
+                                    std.sys.Net.close(move cfd) ?? ()
+                                    continue
+                                }
+                                let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                                let raw = std.os.into_raw(move cfd)
+                                let slot = r.alloc_conn(raw)
+                                let ctok = std.sys.Token { raw: TOKEN_HTTP_BASE + slot.to_u64() }
+                                let reg = try std.sys.Poll.register(mut poller, raw, ctok, std.sys.Interest.of(.Readable))
+                                if reg is .Err(_) {
+                                    r.free_conn_slot(slot)
+                                }
+                            }
+                        }
+                    }
+                    let _ = std.os.into_raw(move lfd)
+                }
+            } else if tok >= TOKEN_PG_BASE && tok < TOKEN_PG_MAX {
+                let at = tok - TOKEN_PG_BASE
+                if at < r.shard.links.len() {
+                    if ev.writable { r.poll_flush_pg(mut poller, at) }
+                    if ev.readable || ev.hangup || ev.error { r.poll_read_pg(mut poller, at) }
+                }
+            } else if tok >= TOKEN_HTTP_BASE {
+                let slot = (tok - TOKEN_HTTP_BASE).to_u32()
+                let idx = slot.to_u64()
+                if idx >= r.conns.len() || !r.conns[idx].live { continue }
+                if ev.writable && r.conns[idx].write_armed {
+                    r.poll_flush_conn_tx(mut poller, slot)
+                    if !r.conns[idx].live { continue }
+                }
+                if ev.readable || ev.hangup || ev.error {
+                    if !r.conns[idx].eof_read {
+                        let cfd = std.os.from_raw(r.conns[idx].fd)
+                        let rd = try std.sys.Net.recv_upto(cfd, mut r.conns[idx].rx, HTTP_READ_MAX)
+                        let _ = std.os.into_raw(move cfd)
+                        match rd {
+                            .Err(e) => {
+                                if !would_block(e) {
+                                    r.poll_close_conn(mut poller, slot)
+                                    continue
+                                }
+                            }
+                            .Ok(n) => {
+                                if n == 0 {
+                                    r.conns[idx].eof_read = true
+                                    r.conns[idx].close_after_send = true
+                                } else {
+                                    r.process_conn_rx(slot)
+                                }
+                            }
+                        }
+                    }
+                    if r.conns[idx].live && r.conns[idx].eof_read && Reactor.conn_drained(r.conns[idx]) {
+                        r.poll_close_conn(mut poller, slot)
+                    }
+                }
+            }
+        }
+
+        // Batch-flush all PG writes once per event batch!
+        for at in 0..r.shard.links.len() {
+            r.poll_flush_pg(mut poller, at)
+        }
+        // Batch-flush all HTTP connections that received new reply bytes!
+        while r.ready_tx.try_pop() is .Some(slot) {
+            let idx = slot.to_u64()
+            if idx < r.conns.len() && r.conns[idx].live {
+                r.conns[idx].queued_tx = false
+                r.poll_flush_conn_tx(mut poller, slot)
+            }
+        }
+
+        if r.now_ns - r.last_link_check >= LINK_CHECK_NS || r.shard.has_work() && nev == 0 {
+            r.last_link_check = r.now_ns
+            r.poll_housekeep_pg(mut poller, dialer)
+            // Re-flush PG links if housekeeping dialed/reconnected or settled lost entries!
+            for at in 0..r.shard.links.len() { r.poll_flush_pg(mut poller, at) }
+            while r.ready_tx.try_pop() is .Some(slot) {
+                let idx = slot.to_u64()
+                if idx < r.conns.len() && r.conns[idx].live {
+                    r.conns[idx].queued_tx = false
+                    r.poll_flush_conn_tx(mut poller, slot)
+                }
+            }
+        }
+
+        if r.now_ns - r.last_stop_check >= STOP_CHECK_NS || nev == 0 {
+            r.last_stop_check = r.now_ns
+            if !r.draining && (stop.is_set() || over.is_set()) {
+                r.draining = true
+                r.drain_until = r.now_ns + r.drain_ms * 1_000_000
+                if accept_armed {
+                    std.sys.Poll.deregister(mut poller, lraw) ?? ()
+                    accept_armed = false
+                }
+                for si in 0..r.conns.len() {
+                    if r.conns[si].live {
+                        r.conns[si].close_after_send = true
+                        if Reactor.conn_drained(r.conns[si]) { r.poll_close_conn(mut poller, si.to_u32()) }
+                    }
+                }
+            }
+            if r.draining {
+                let pending_work = r.shard.waiting > 0
+                if !pending_work && r.open == 0 { r.running = false }
+                else if r.now_ns >= r.drain_until { r.running = false }
+            }
+        }
+    }
+
+    for si in 0..r.conns.len() {
+        if r.conns[si].live { r.poll_close_conn(mut poller, si.to_u32()) }
+    }
+    for at in 0..r.shard.links.len() { r.poll_hang_up_pg(mut poller, at) }
+}
+
+/// Runs one self-contained reactor thread: compiles routes, connects PG link 0, listens, and serves.
+fn run_unified_reactor(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
+    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    let router = compile_router()?
+    let shard = Shard.new(options)
+    let dialer = Dialer.new(shard.links.len())
+    defer dialer.close()
+    shard.links[0].open_first(target, dialer, mut shard.questions)?
+
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: options.reactors > 1,
+        backlog: 4096,
+    }) catch { e => fail Stopped { reason: "cannot listen: ${std.text.show(e.kind)}" } }
+    std.sys.Net.set_nonblocking(listener, true) catch { e => {
+        std.sys.Net.close(move listener) ?? ()
+        fail Stopped { reason: "set_nonblocking: ${std.text.show(e.kind)}" }
+    } }
+
+    let now_ns = std.sys.Clock.now()
+    let reactor = Reactor.new(move shard, target.clone(), options, move router, now_ns)
+    scope {
+        let dialing = fork { dial_for(target.path, dialer) }
+        let ended = try reactor.run_poll(move listener, dialer, stop, over)
+        std.tasks.Task.cancel(move dialing)
+        if ended is .Err(e) { fail Stopped { reason: e.reason.clone() } }
+    }
+}

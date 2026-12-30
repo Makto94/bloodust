@@ -25,11 +25,94 @@ fn bytes_page(content_type: str, move out: std.bytes.Bytes) -> http.Response {
 }
 
 @inline
+@overflow(wrap)
+priv fn dec_len_i64(n: i64) -> u64 {
+    let v: u64 = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+    let sign: u64 = if n < 0 { 1 } else { 0 }
+    if v < 10 { sign + 1 }
+    else if v < 100 { sign + 2 }
+    else if v < 1_000 { sign + 3 }
+    else if v < 10_000 { sign + 4 }
+    else if v < 100_000 { sign + 5 }
+    else if v < 1_000_000 { sign + 6 }
+    else if v < 10_000_000 { sign + 7 }
+    else if v < 100_000_000 { sign + 8 }
+    else if v < 1_000_000_000 { sign + 9 }
+    else if v < 10_000_000_000 { sign + 10 }
+    else {
+        let len = sign + 11
+        let x = v / 100_000_000_000
+        while x > 0 {
+            len += 1
+            x /= 10
+        }
+        len
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_len_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 {
+        out.push_byte((48 + n).to_u8())
+    } else if n < 100 {
+        out.push_byte((48 + n / 10).to_u8())
+        out.push_byte((48 + n % 10).to_u8())
+    } else if n < 1000 {
+        out.push_byte((48 + n / 100).to_u8())
+        out.push_byte((48 + (n / 10) % 10).to_u8())
+        out.push_byte((48 + n % 10).to_u8())
+    } else {
+        out.push_u64(n)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_json_head_and_len(mut tx: std.bytes.Bytes, date: [u8; 37], body_len: u64, keep_alive: bool) {
+    tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: bloodust\r\n")
+    tx.push_bytes(date)
+    tx.push_bytes(b"Content-Length: ")
+    push_len_u64(mut tx, body_len)
+    if keep_alive {
+        tx.push_bytes(b"\r\n\r\n")
+    } else {
+        tx.push_bytes(b"\r\nConnection: close\r\n\r\n")
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_i64_fast(mut out: std.bytes.Bytes, n: i64) {
+    if n >= 0 && n < 10_000 {
+        let u = n.to_u64()
+        if u < 10 {
+            out.push_byte((48 + u).to_u8())
+        } else if u < 100 {
+            out.push_byte((48 + u / 10).to_u8())
+            out.push_byte((48 + u % 10).to_u8())
+        } else if u < 1_000 {
+            out.push_byte((48 + u / 100).to_u8())
+            out.push_byte((48 + (u / 10) % 10).to_u8())
+            out.push_byte((48 + u % 10).to_u8())
+        } else {
+            out.push_byte((48 + u / 1_000).to_u8())
+            out.push_byte((48 + (u / 100) % 10).to_u8())
+            out.push_byte((48 + (u / 10) % 10).to_u8())
+            out.push_byte((48 + u % 10).to_u8())
+        }
+        return
+    }
+    out.push_i64(n)
+}
+
+@inline
+@overflow(wrap)
 priv fn push_world_json(mut out: std.bytes.Bytes, id: i64, random_number: i64) {
     out.push_bytes(b"{\"id\":")
-    out.push_i64(id)
+    push_i64_fast(mut out, id)
     out.push_bytes(b",\"randomNumber\":")
-    out.push_i64(random_number)
+    push_i64_fast(mut out, random_number)
     out.push_byte('}')
 }
 
@@ -152,6 +235,79 @@ priv fn bytes_less(a: [u8], b: [u8]) -> bool {
     a.len() < b.len()
 }
 
+@overflow(wrap)
+priv fn fortunes_into(rows: bloodust.Answers, mut tx: std.bytes.Bytes, mut scratch: std.bytes.Bytes, date: [u8; 37], keep_alive: bool) {
+    let count = rows.count(0)
+    let total = count + 1
+    scratch.clear()
+    scratch.push_bytes(b"<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>")
+    if total <= 32 {
+        let order: [u64; 32] = [0; 32]
+        for i in 0..total { order[i] = i }
+        for i in 1..total {
+            let key_idx = order[i]
+            let key_msg = if key_idx == count { ADDED_FORTUNE } else { rows.cell(0, key_idx, 1) ?? b"" }
+            let j = i
+            while j > 0 {
+                let prev_idx = order[j - 1]
+                let prev_msg = if prev_idx == count { ADDED_FORTUNE } else { rows.cell(0, prev_idx, 1) ?? b"" }
+                if !bytes_less(key_msg, prev_msg) { break }
+                order[j] = prev_idx
+                j -= 1
+            }
+            order[j] = key_idx
+        }
+        for k in 0..total {
+            let idx = order[k]
+            let id = if idx == count { 0 } else { rows.int(0, idx, 0) ?? 0 }
+            let msg = if idx == count { ADDED_FORTUNE } else { rows.cell(0, idx, 1) ?? b"" }
+            scratch.push_bytes(b"<tr><td>")
+            scratch.push_i64(id)
+            scratch.push_bytes(b"</td><td>")
+            push_escaped_bytes(mut scratch, msg)
+            scratch.push_bytes(b"</td></tr>")
+        }
+    } else {
+        let order: Vec<u64> = Vec.with_capacity(total)
+        for i in 0..total { order.push(i) }
+        for i in 1..total {
+            let key_idx = order[i]
+            let key_msg = if key_idx == count { ADDED_FORTUNE } else { rows.cell(0, key_idx, 1) ?? b"" }
+            let j = i
+            while j > 0 {
+                let prev_idx = order[j - 1]
+                let prev_msg = if prev_idx == count { ADDED_FORTUNE } else { rows.cell(0, prev_idx, 1) ?? b"" }
+                if !bytes_less(key_msg, prev_msg) { break }
+                order[j] = prev_idx
+                j -= 1
+            }
+            order[j] = key_idx
+        }
+        for k in 0..total {
+            let idx = order[k]
+            let id = if idx == count { 0 } else { rows.int(0, idx, 0) ?? 0 }
+            let msg = if idx == count { ADDED_FORTUNE } else { rows.cell(0, idx, 1) ?? b"" }
+            scratch.push_bytes(b"<tr><td>")
+            scratch.push_i64(id)
+            scratch.push_bytes(b"</td><td>")
+            push_escaped_bytes(mut scratch, msg)
+            scratch.push_bytes(b"</td></tr>")
+        }
+    }
+    scratch.push_bytes(b"</table></body></html>")
+    tx.reserve(160 + scratch.len())
+    tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nServer: bloodust\r\n")
+    tx.push_bytes(date)
+    tx.push_bytes(b"Content-Length: ")
+    push_len_u64(mut tx, scratch.len())
+    if keep_alive {
+        tx.push_bytes(b"\r\n\r\n")
+    } else {
+        tx.push_bytes(b"\r\nConnection: close\r\n\r\n")
+    }
+    tx.push_bytes(scratch.view_of())
+}
+
 fn fortunes_page(rows: bloodust.Answers) -> http.Response {
     let count = rows.count(0)
     let total = count + 1
@@ -271,6 +427,101 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
     fn inline(req: http.Request) -> http.Response {
         if req.route_id() == R_JSON { return page("application/json", JSON_HELLO.clone()) }
         page("text/plain", PLAIN_HELLO.clone())
+    }
+    fn inline_route_into(route: u32, mut tx: std.bytes.Bytes, date: [u8; 37], keep_alive: bool, is_head: bool) -> bool {
+        if !keep_alive || is_head { return false }
+        if route == R_JSON {
+            tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: bloodust\r\n")
+            tx.push_bytes(date)
+            tx.push_bytes(b"Content-Length: 27\r\n\r\n{\"message\":\"Hello, World!\"}")
+            return true
+        }
+        tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: bloodust\r\n")
+        tx.push_bytes(date)
+        tx.push_bytes(b"Content-Length: 13\r\n\r\nHello, World!")
+        true
+    }
+    fn inline_into(req: http.Request, mut tx: std.bytes.Bytes, date: [u8; 37], keep_alive: bool, is_head: bool) -> bool {
+        if !keep_alive || is_head { return false }
+        if req.route_id() == R_JSON {
+            tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: bloodust\r\n")
+            tx.push_bytes(date)
+            tx.push_bytes(b"Content-Length: 27\r\n\r\n{\"message\":\"Hello, World!\"}")
+            return true
+        }
+        tx.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: bloodust\r\n")
+        tx.push_bytes(date)
+        tx.push_bytes(b"Content-Length: 13\r\n\r\nHello, World!")
+        true
+    }
+    fn answer_into(
+        call: bloodust.Call,
+        rows: bloodust.Answers,
+        mut _q: bloodust.Questions,
+        mut tx: std.bytes.Bytes,
+        mut scratch: std.bytes.Bytes,
+        date: [u8; 37],
+        keep_alive: bool,
+    ) -> bloodust.DirectReply {
+        match call.route {
+            R_DB => {
+                if rows.count(0) == 0 {
+                    tx.push_bytes(b"HTTP/1.1 404 Not Found\r\n")
+                    tx.push_bytes(date)
+                    if keep_alive {
+                        tx.push_bytes(b"Content-Length: 0\r\n\r\n")
+                    } else {
+                        tx.push_bytes(b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                    }
+                    return .Written
+                }
+                let (id, rn) = rows.int4_pair(0, 0) ?? (0, 0)
+                let body_len = 23 + dec_len_i64(id) + dec_len_i64(rn)
+                tx.reserve(160 + body_len)
+                push_json_head_and_len(mut tx, date, body_len, keep_alive)
+                push_world_json(mut tx, id, rn)
+                .Written
+            }
+            R_FORTUNES => {
+                fortunes_into(rows, mut tx, mut scratch, date, keep_alive)
+                .Written
+            }
+            R_UPDATES => {
+                let n = call.carry_ints.len()
+                scratch.clear()
+                scratch.reserve(n * 38 + 2)
+                scratch.push_byte('[')
+                for i in 0..n {
+                    if i > 0 { scratch.push_byte(',') }
+                    let id = match rows.int4_pair(i, 0) {
+                        .Some((x, _)) => x,
+                        .None => rows.int(i, 0, 0) ?? 0,
+                    }
+                    push_world_json(mut scratch, id, call.carry_ints[i].to_i64())
+                }
+                scratch.push_byte(']')
+                tx.reserve(160 + scratch.len())
+                push_json_head_and_len(mut tx, date, scratch.len(), keep_alive)
+                tx.push_bytes(scratch.view_of())
+                .Written
+            }
+            _ => {
+                let n = how_many_asked(rows)
+                scratch.clear()
+                scratch.reserve(n * 38 + 2)
+                scratch.push_byte('[')
+                for i in 0..n {
+                    if i > 0 { scratch.push_byte(',') }
+                    let (id, rn) = rows.int4_pair(i, 0) ?? (0, 0)
+                    push_world_json(mut scratch, id, rn)
+                }
+                scratch.push_byte(']')
+                tx.reserve(160 + scratch.len())
+                push_json_head_and_len(mut tx, date, scratch.len(), keep_alive)
+                tx.push_bytes(scratch.view_of())
+                .Written
+            }
+        }
     }
 }
 

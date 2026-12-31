@@ -59,6 +59,28 @@ pub fn Answers.count(a: Answers, part: u64) -> u64 {
 /// How many rows question `part` inserted, updated, deleted or selected.
 pub fn Answers.changed(a: Answers, part: u64) -> u64 { if part < a.parts.len() { a.parts[part].changed } else { 0 } }
 
+/// A copy of the answer to question `part` alone, as its question 0: it lives as long as you need.
+pub fn Answers.only(a: Answers, part: u64) -> Answers {
+    if part >= a.parts.len() { return Answers.nothing() }
+    let first = a.parts[part].first
+    let count = a.count(part)
+    let copy = Answers {
+        known: [a.known[a.parts[part].statement.to_u64()].clone()], data: std.bytes.Bytes.new(), from: 0, next: 0, rows: Vec.with_capacity(count),
+        parts: [Part { statement: 0, first: 0, changed: a.parts[part].changed }], refused: .None, outdated: false, open: false,
+    }
+    if count > 0 {
+        let from = a.rows[first].at
+        let last = a.rows[first + count - 1]
+        copy.data.push_bytes(a.data.view_of()[from..last.at + last.size])
+        for i in first..first + count { copy.rows.push(Span { at: a.rows[i].at - from, size: a.rows[i].size }) }
+    }
+    copy
+}
+
+priv fn Answers.nothing() -> Answers {
+    Answers { known: Vec.new(), data: std.bytes.Bytes.new(), from: 0, next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false, open: false }
+}
+
 /// The raw bytes of one cell: `None` for NULL and for a cell that does not exist.
 pub fn Answers.cell(a: Answers, part: u64, row: u64, column: u64) -> Option<[u8]> from { a } {
     if row >= a.count(part) { return .None }

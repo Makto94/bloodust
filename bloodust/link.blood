@@ -19,6 +19,7 @@ pub struct Call {
 struct Entry {
     conn: http.ConnId,
     call: Call,
+    kept: Option<Kept>,
     asked: Vec<u32>,
     due: u64,
     /// The edition of [[Questions.known]] its questions were written in.
@@ -158,14 +159,15 @@ priv fn of_pg(e: pg.Error) -> Trouble { Trouble { text: std.text.show(e) } }
 struct Dialed { at: u64, fd: i32, trouble: str }
 
 /// Where a reactor asks for sockets, and where they come back.
-struct Dialer { wanted: std.sync.Channel<u64>, made: std.sync.Channel<Dialed> }
+struct Dialer { wanted: std.sync.Channel<u64>, made: std.sync.Channel<Dialed>, hands: Hands }
 
 fn Dialer.new(links: u64) -> Dialer {
-    Dialer { wanted: std.sync.Channel.new<u64>(links), made: std.sync.Channel.new<Dialed>(links) }
+    Dialer { wanted: std.sync.Channel.new<u64>(links), made: std.sync.Channel.new<Dialed>(links), hands: Hands.new(64) }
 }
 
 fn Dialer.close(move d: Dialer) needs { std.sys.Net } {
-    let Dialer { wanted, made } = move d
+    let Dialer { wanted, made, hands } = move d
+    hands.close()
     wanted.release()
     while made.try_recv() is .Ok(dialed) { if dialed.fd >= 0 { std.sys.Net.close(std.os.from_raw(dialed.fd)) ?? () } }
     made.release()
@@ -471,7 +473,7 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
         l.ask.push_str("S\0\0\0\x04")
     }
     l.entries.push_back(Entry {
-        conn, due, edition: q.edition, asked: std.mem.take(mut q.asked),
+        conn, due, edition: q.edition, kept: q.kept.take(), asked: std.mem.take(mut q.asked),
         call: Call { route, step: q.step, carry: std.mem.take(mut q.carry) },
     })
     q.reset()

@@ -47,10 +47,14 @@ pub struct Questions {
     carry: str,
     slow: bool,
     held: Hold,
+    job: Option<Job>,
+    kept: Option<Kept>,
+    /// The words of the statements, for [[Questions.find]].
+    texts: Vec<str>,
 }
 
 pub fn Questions.new(known: Vec<Statement>) -> Questions {
-    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No }
+    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new() }
 }
 
 /// How many questions have been asked since the last request.
@@ -65,6 +69,24 @@ pub fn Questions.remember(mut q: Questions, step: u32, move carry: str) {
 /// Sends this request to the slow links, if there are any: a query that may take long must not stand in front of the
 /// quick ones. It counts on the first ask only; what [[App.answer]] asks stays on the same link.
 pub fn Questions.take_your_time(mut q: Questions) { q.slow = true }
+
+/// What a request takes along from one round to the next, beside `step` and `carry`: itself, and what it was told.
+pub struct Kept { pub req: http.Request, pub said: Vec<Said>, pub note: str }
+
+/// The outcome of one question, or of one piece of work.
+pub enum Said { Rows(Answers), Refused(Failure), Done(Option<str>) }
+
+/// Keeps `kept` until the answer comes: [[Questions.take_kept]] gives it back there, also in [[App.refused]] and
+/// [[App.worked]]. Without this the request itself is gone after [[App.ask]].
+pub fn Questions.keep(mut q: Questions, move kept: Kept) { q.kept = .Some(move kept) }
+
+pub fn Questions.take_kept(mut q: Questions) -> Option<Kept> { q.kept.take() }
+
+/// The index of the statement that reads exactly `text`.
+pub fn Questions.find(q: Questions, text: str) -> Option<u64> {
+    for i in 0..q.texts.len() { if q.texts[i] == text { return .Some(i) } }
+    .None
+}
 
 /// Asks statement `index` of [[App.statements]]. A wrong index, a wrong number of values, or bytes for a parameter
 /// that is not `bytea` or text ask nothing, and the request ends with [[Failure.Misasked]].
@@ -124,6 +146,8 @@ fn Questions.reset(mut q: Questions) {
     q.carry = ""
     q.slow = false
     q.held = .No
+    q.job = .None
+    q.kept = .None
 }
 
 priv fn in_binary(oid: u32, value: Value) -> bool {
@@ -190,5 +214,5 @@ priv fn close_frame(mut out: std.bytes.Bytes, at: u64) {
 
 /// A stand-in that owns no memory.
 fn Questions.empty() -> Questions {
-    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No }
+    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new() }
 }

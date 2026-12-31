@@ -48,10 +48,10 @@ test "a held request is answered only when its commit is confirmed" {
         let s = holding(1)
         assert s.line.len() == 0 && s.links[1].entries.len() == 1 && s.links[0].entries.len() == 0
         hears(mut s, "BEGIN", true, b"T")
-        assert s.settle_held(1, 2) == 1
+        assert s.settle_held(1, PACE, 2) == 1
         assert s.ready.len() == 0 && s.waiting == 1 && s.links[1].entries.len() == 1
         hears(mut s, "COMMIT", false, b"I")
-        assert s.settle_held(1, 3) == 1
+        assert s.settle_held(1, PACE, 3) == 1
         assert s.last_status() == 201 && s.waiting == 0 && s.links[1].phase == .Ready
     }
 }
@@ -61,16 +61,16 @@ test "a commit that did not happen is never told as done" {
         // PostgreSQL says ROLLBACK to the COMMIT of a transaction that had failed.
         let turned = holding(1)
         hears(mut turned, "BEGIN", true, b"T")
-        let _ = turned.settle_held(1, 2)
+        let _ = turned.settle_held(1, PACE, 2)
         hears(mut turned, "ROLLBACK", false, b"I")
-        let _ = turned.settle_held(1, 3)
+        let _ = turned.settle_held(1, PACE, 3)
         assert turned.ready.len() == 1 && turned.last_status() == 503 && turned.waiting == 0
         // The connection ends before the confirmation.
         let cut = holding(1)
         hears(mut cut, "BEGIN", true, b"T")
-        let _ = cut.settle_held(1, 2)
+        let _ = cut.settle_held(1, PACE, 2)
         cut.links[1].hang_up(3)
-        let _ = cut.settle_held(1, 3)
+        let _ = cut.settle_held(1, PACE, 3)
         assert cut.ready.len() == 1 && cut.last_status() == 503 && cut.links[1].kept is .None
     }
 }
@@ -79,10 +79,10 @@ test "undo answers at once, and the link is free only after the rollback" {
     provide { std.sys.Net.Live, Quick } {
         let s = holding(9)
         hears(mut s, "BEGIN", true, b"T")
-        let _ = s.settle_held(1, 2)
+        let _ = s.settle_held(1, PACE, 2)
         assert s.last_status() == 402 && s.waiting == 1 && s.free_held() is .None
         hears(mut s, "ROLLBACK", false, b"I")
-        let _ = s.settle_held(1, 3)
+        let _ = s.settle_held(1, PACE, 3)
         assert s.ready.len() == 1 && s.waiting == 0 && s.free_held() is .Some(1)
     }
 }
@@ -91,7 +91,7 @@ test "a statement that ends the transaction by itself ends the connection" {
     provide { std.sys.Net.Live, Quick } {
         let s = holding(1)
         hears(mut s, "BEGIN", true, b"I")
-        let _ = s.settle_held(1, 2)
+        let _ = s.settle_held(1, PACE, 2)
         assert s.last_status() == 503 && s.links[1].phase == .Down && s.waiting == 0
     }
 }
@@ -114,17 +114,34 @@ test "the line for a held link is not endless" {
     }
 }
 
-test "a request can be held only where there are links for it, and from its first round" {
+test "a request can be held only where there are links for it" {
     provide { Mute } {
         let s = Shard.new(Options { links: 1 })
         s.questions = asking(1)
         s.questions.hold()
         s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1)
         assert s.last_status() == 500 && s.waiting == 0
-        let late = Shard.new(Options { links: 1, held_links: 1 })
-        late.questions = asking(1)
-        late.questions.hold()
-        late.follow(http.RequestMeta {}.conn_id, 1, .Some(0), .Wait, PACE, 1)
-        assert late.last_status() == 500 && late.waiting == 0
+    }
+}
+
+test "work goes out, comes back, and is not waited for forever" {
+    provide { Quick } {
+        let s = Shard.new(Options { links: 1, hands: 1 })
+        let hands = Hands.new(4)
+        defer hands.close()
+        for _ in 0..2 {
+            s.questions.work("add", "1")
+            s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1)
+        }
+        assert s.waiting == 2 && s.turn_work(hands, PACE, 1) && s.errands.len() == 0
+        let first = hands.wanted.try_recv()?
+        assert first.name == "add" && first.input == "1"
+        assert hands.made.try_send(Done { id: first.id, output: .Some("2") }) is .Ok(_)
+        // `Quick` has no `worked`: the default answers with an error, and the request is over.
+        assert s.turn_work(hands, PACE, 2) && s.last_status() == 500 && s.waiting == 1
+        assert s.turn_work(hands, PACE, 2_000_000_000) && s.last_status() == 504 && s.waiting == 0 && s.jobs.len() == 0
+        // Too late for the second.
+        assert hands.made.try_send(Done { id: 2, output: .None }) is .Ok(_)
+        assert s.turn_work(hands, PACE, 3) && s.ready.len() == 2
     }
 }

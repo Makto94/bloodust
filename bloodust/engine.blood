@@ -29,6 +29,14 @@ pub shareable service App {
     fn trouble(what: str) -> ();
     /// A route that needs no database.
     fn inline(req: http.Request) -> http.Response;
+    /// PostgreSQL refused a question, and nothing of its round was written; a held request lost its whole transaction.
+    /// Without this, [[App.failed]] answers. It may ask again: a held request then starts a new transaction.
+    fn refused(call: Call, failure: Failure, mut _q: Questions) -> Next { .Reply(App.failed(call, failure)) }
+    /// Does what [[Questions.work]] asked for, beside the reactor: it may block, and give up with `None`. What it needs goes
+    /// in the `needs` of your layer. Put a limit on whatever it waits for: a stop waits for it.
+    fn work(_name: str, _input: str) -> Option<str> { .None }
+    /// The work is done: answer, or ask.
+    fn worked(call: Call, _output: Option<str>, mut _q: Questions) -> Next { .Reply(App.failed(call, .Misasked)) }
 }
 
 /// 503 for what may work in a moment (also SQLSTATE 40001 and 40P01), 504 for what took too long, 409 when somebody already has it (SQLSTATE 23505
@@ -83,6 +91,9 @@ pub struct Options {
     /// Extra connections per reactor for the requests that call [[Questions.hold]]: how many transactions one reactor
     /// may have open at once. The others wait in line, as long as `timeout_ms`.
     pub held_links: u64 = 0,
+    /// Threads per reactor for [[App.work]], and how long a request waits for one.
+    pub hands: u64 = 0,
+    pub work_ms: u64 = 10_000,
     /// How long a connection may take to be ready.
     pub connect_ms: u64 = 2000,
     /// Requests that may wait at once on one reactor; past this they get 503.
@@ -104,10 +115,10 @@ pub struct Options {
 fn Options.problem(o: Options) -> Option<str> {
     if o.workers > 256 { return .Some("workers must be at most 256") }
     if o.reactors == 0 || o.links == 0 { return .Some("reactors and links must be at least 1") }
-    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 || o.held_links > 1024 { return .Some("reactors, links, slow_links and held_links must be at most 1024") }
+    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 || o.held_links > 1024 || o.hands > 1024 { return .Some("reactors, links, slow_links, held_links and hands must be at most 1024") }
     // PostgreSQL's own limit for `statement_timeout`, where 0 would mean no limit at all.
-    for ms in [o.timeout_ms, o.slow_timeout_ms, o.connect_ms] {
-        if ms == 0 || ms > 2_147_483_647 { return .Some("timeout_ms, slow_timeout_ms and connect_ms must be from 1 to 2147483647") }
+    for ms in [o.timeout_ms, o.slow_timeout_ms, o.connect_ms, o.work_ms] {
+        if ms == 0 || ms > 2_147_483_647 { return .Some("timeout_ms, slow_timeout_ms, connect_ms and work_ms must be from 1 to 2147483647") }
     }
     if o.nap_step_ns > 1_000_000_000 || o.nap_max_ns > 1_000_000_000 { return .Some("nap_step_ns and nap_max_ns must be at most a second") }
     if o.drain_ms > 2_147_483_647 { return .Some("drain_ms must be at most 2147483647") }
@@ -201,13 +212,26 @@ priv fn run_shards(target: Target, options: Options, stop: std.sync.WaitFlag, ov
 priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
     needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
     let shard = Shard.new(options)
+    shard.questions.texts = target.statements.clone()
     let dialer = Dialer.new(shard.links.len())
     defer dialer.close()
     scope {
         let dialing = fork { dial_all(target, options.roots_pem, dialer, options.links + options.slow_links + options.held_links) }
+        let working = fork { work_all(dialer.hands, options.hands) }
         let outcome = try run_loop(move shard, target, options, dialer, stop, over)
         std.tasks.Task.cancel(move dialing)
+        std.tasks.Task.cancel(move working)
         outcome?
+    }
+}
+
+priv fn work_all(hands: Hands, more: u64) needs { App, std.tasks.Tasks } {
+    if more == 0 { return }
+    if more == 1 { return work_for(hands) }
+    scope {
+        let other = fork { work_for(hands) }
+        work_all(hands, more - 1)
+        other.join_ok()
     }
 }
 
@@ -231,7 +255,7 @@ priv fn run_loop(move shard: Shard, target: Target, options: Options, dialer: Di
         drain_ms: options.drain_ms,
     }
     let pace = Pace {
-        quick: options.links, max_waiting: options.max_waiting, nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns,
+        quick: options.links, max_waiting: options.max_waiting, nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns, work_ms: options.work_ms,
     }
     if options.front == .Lean {
         let served = serve_lean(mut shard, target, dialer, options, pace, stop, over)

@@ -147,7 +147,7 @@ fn handshake(oid: u32) -> std.bytes.Bytes {
     out
 }
 
-const PACE: Pace = Pace { quick: 2, max_waiting: 100, nap_step_ns: 1, nap_max_ns: 1 }
+const PACE: Pace = Pace { quick: 2, max_waiting: 100, nap_step_ns: 1, nap_max_ns: 1, work_ms: 1000 }
 
 /// Turns until every link is ready, or gives up.
 fn Shard.settle_down(mut s: Shard, target: Target, dialer: Dialer, now: u64)
@@ -318,7 +318,7 @@ test "a short parameter description is refused" {
 
 test "past max_waiting a request is told at once" {
     let s = Shard.new(Options { links: 1 })
-    let pace = Pace { quick: 1, max_waiting: 1, nap_step_ns: 1, nap_max_ns: 1 }
+    let pace = Pace { quick: 1, max_waiting: 1, nap_step_ns: 1, nap_max_ns: 1, work_ms: 1000 }
     s.questions = asking(1)
     provide { Mute } {
         s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, pace, 0)

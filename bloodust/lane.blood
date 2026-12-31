@@ -5,7 +5,7 @@
 namespace bloodust
 
 @derive(Copy)
-struct Pace { quick: u64, max_waiting: u64, nap_step_ns: u64, nap_max_ns: u64 }
+struct Pace { quick: u64, max_waiting: u64, nap_step_ns: u64, nap_max_ns: u64, work_ms: u64 }
 
 /// The largest page. `pkg/http` closes the connection without a word when a page and its head pass this.
 const MAX_PAGE: u64 = 16_777_216
@@ -19,6 +19,11 @@ struct Shard {
     held_from: u64,
     line: std.VecDeque<Held>,
     questions: Questions,
+    /// Work handed over, and what has not left yet: see `hands.blood`.
+    jobs: Vec<Busy>,
+    errands: std.VecDeque<Job>,
+    jobs_given: u64,
+    has_hands: bool,
     /// Answers that needed no database, waiting for the end of the turn.
     ready: Vec<http.OffloadResult<http.Outcome>>,
     waiting: u64,
@@ -32,11 +37,13 @@ fn Shard.new(options: Options) -> Shard {
     for _ in 0..options.slow_links { all.push(Link.new(options.slow_timeout_ms, false)) }
     let held_from = all.len()
     for _ in 0..options.held_links { all.push(Link.new(options.timeout_ms, true)) }
-    Shard { links: all, held_from, line: std.VecDeque.new<Held>(), questions: Questions.new([]), ready: Vec.new(), waiting: 0, idle: 0 }
+    Shard { links: all, held_from, line: std.VecDeque.new<Held>(), questions: Questions.new([]), jobs: Vec.new(), errands: std.VecDeque.new<Job>(), jobs_given: 0,
+        has_hands: options.hands > 0, ready: Vec.new(), waiting: 0, idle: 0 }
 }
 
 /// A stand-in that owns nothing.
-fn Shard.empty() -> Shard { Shard { links: Vec.new(), held_from: 0, line: std.VecDeque.new<Held>(), questions: Questions.empty(), ready: Vec.new(), waiting: 0, idle: 0 } }
+fn Shard.empty() -> Shard { Shard { links: Vec.new(), held_from: 0, line: std.VecDeque.new<Held>(), questions: Questions.empty(), jobs: Vec.new(),
+        errands: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, ready: Vec.new(), waiting: 0, idle: 0 } }
 
 /// A connection that rested may be dead, or hold a reply nobody asked for: only reading tells.
 fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
@@ -65,21 +72,26 @@ fn Shard.shortest(s: Shard, quick: u64, slow: bool) -> u64 {
     best
 }
 
+/// Whether the application returned `.Wait` without asking anything that can be done.
+priv fn Shard.is_misasked(s: Shard) -> bool {
+    if s.questions.job is .Some(_) { return !s.has_hands }
+    s.questions.count() == 0 || s.questions.misasked() || (s.questions.held != .No && s.held_from == s.links.len())
+}
+
 /// Settles a request, or puts it in line. `link` is the line it already stood in, if any.
 fn Shard.follow(mut s: Shard, conn: http.ConnId, route: u32, link: Option<u64>, move next: Next, pace: Pace, now: u64) needs { App } {
     match move next {
         .Reply(response) | .Undo(response) => s.reply(conn, move response),
         .Wait => {
             let trouble: Option<Failure> =
-                if s.questions.count() == 0 || s.questions.misasked() { .Some(.Misasked) }
-                // Only a new request may be held, or its first round would stay outside the transaction.
-                else if s.questions.held != .No && (link is .Some(_) || s.held_from == s.links.len()) { .Some(.Misasked) }
+                if s.is_misasked() { .Some(.Misasked) }
                 else if s.waiting >= pace.max_waiting { .Some(.Busy) }
                 else { .None }
             if trouble is .Some(failure) {
                 let call = Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) }
                 s.reply(conn, App.failed(call, failure))
-            } else if s.questions.held != .No { s.line_up(conn, route, now) } else {
+            } else if s.questions.job.take() is .Some(job) { s.line_up_work(conn, route, move job, pace, now) }
+            else if s.questions.held != .No { s.line_up(conn, route, now) } else {
                 let at = link ?? s.shortest(pace.quick, s.questions.slow)
                 // PostgreSQL stops a slow query by itself. Only if it does not is the connection given up, with whoever is behind.
                 let due = now + (s.links[at].timeout_ms + GRACE_MS) * 1_000_000
@@ -108,7 +120,7 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
             }
         }
         let .Some(entry) = s.links[at].entries.pop_front() else { break }
-        let Entry { conn, call, .. } = move entry
+        let Entry { conn, call, kept, .. } = move entry
         s.waiting -= 1
         settled += 1
         if s.links[at].leaving { s.links[at].owed -= 1 }
@@ -117,11 +129,14 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
             let failure: Failure = if s.links[at].timed_out { .TimedOut } else { .Lost }
             s.reply(conn, App.failed(call, failure))
         } else if s.links[at].answers.refused is .Some(failure) {
-            s.reply(conn, App.failed(call, failure))
+            s.questions.kept = move kept
+            let next = App.refused(call, failure, mut s.questions)
             let outdated = s.links[at].answers.outdated
             s.links[at].answers.forget()
+            s.follow(conn, call.route, .Some(at), move next, pace, now)
             if outdated { s.links[at].leave("a table changed: its statements are prepared again", now) }
         } else {
+            s.questions.kept = move kept
             let next = App.answer(call, s.links[at].answers, mut s.questions)
             s.links[at].answers.forget()
             s.follow(conn, call.route, .Some(at), move next, pace, now)
@@ -163,13 +178,14 @@ fn Shard.turn(mut s: Shard, target: Target, dialer: Dialer, pace: Pace, now: u64
         s.links[dialed.at].adopt(target, dialed, now)
         moved = true
     }
+    if s.jobs.len() > 0 && s.turn_work(dialer.hands, pace, now) { moved = true }
     if s.line.len() > 0 && s.start_held(now) { moved = true }
     for at in 0..s.links.len() {
         if !s.needs_turn(at) { continue }
         let was_ready = s.links[at].phase == .Ready
         if s.links[at].turn(at, target, dialer, mut s.questions, now) { moved = true }
         if !was_ready && s.links[at].phase == .Ready { s.leave_outdated(now) }
-        if (if s.is_held(at) { s.settle_held(at, now) } else { s.settle(at, pace, now) }) > 0 { moved = true }
+        if (if s.is_held(at) { s.settle_held(at, pace, now) } else { s.settle(at, pace, now) }) > 0 { moved = true }
         s.tell(at)
     }
     moved

@@ -17,7 +17,8 @@ enum Hold { No, Plain, Serializable }
 /// Keeps one connection for this request until it is answered: what [[App.ask]] and every [[App.answer]] ask is one
 /// transaction. It can read, decide and write, with `select ... for update` where two requests may meet.
 /// [[Next.Reply]] commits, and is sent once PostgreSQL has confirmed; [[Next.Undo]] rolls back; a refused question
-/// rolls back and goes to [[App.failed]]. It needs [[Options.held_links]], and counts in [[App.ask]] only.
+/// rolls back and goes to [[App.failed]]. It needs [[Options.held_links]], and may come later than [[App.ask]]: then what was asked
+/// before is already saved.
 pub fn Questions.hold(mut q: Questions) { q.held = .Plain }
 
 /// Like [[Questions.hold]], in a `SERIALIZABLE` transaction. PostgreSQL may refuse one with SQLSTATE 40001, even at the
@@ -25,7 +26,7 @@ pub fn Questions.hold(mut q: Questions) { q.held = .Plain }
 pub fn Questions.hold_serializable(mut q: Questions) { q.held = .Serializable }
 
 /// A request in line for a connection of its own. Nothing of it has left.
-struct Held { conn: http.ConnId, call: Call, asked: Vec<u32>, bytes: std.bytes.Bytes, hold: Hold, edition: u64, due: u64 }
+struct Held { conn: http.ConnId, call: Call, kept: Option<Kept>, asked: Vec<u32>, bytes: std.bytes.Bytes, hold: Hold, edition: u64, due: u64 }
 
 /// Parse, Bind and Execute without a name or parameters: only for what the engine asks by itself.
 fn push_command(mut out: std.bytes.Bytes, text: str) {
@@ -45,7 +46,7 @@ fn Shard.is_held(s: Shard, at: u64) -> bool { at >= s.held_from }
 fn Shard.line_up(mut s: Shard, conn: http.ConnId, route: u32, now: u64) {
     let due = now + (s.links[s.held_from].timeout_ms + GRACE_MS) * 1_000_000
     s.line.push_back(Held {
-        conn, due, hold: s.questions.held, edition: s.questions.edition, asked: std.mem.take(mut s.questions.asked),
+        conn, due, kept: s.questions.kept.take(), hold: s.questions.held, edition: s.questions.edition, asked: std.mem.take(mut s.questions.asked),
         bytes: std.mem.replace(mut s.questions.bytes, std.bytes.Bytes.with_capacity(1024)),
         call: Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) },
     })
@@ -88,8 +89,8 @@ fn Link.begin(mut l: Link, move held: Held, now: u64) {
     l.ask.push_bytes(held.bytes.view_of())
     let asked: Vec<u32> = [OPENING]
     for index in held.asked { asked.push(index) }
-    let Held { conn, call, edition, .. } = move held
-    l.stand(Entry { conn, call: move call, asked: move asked, due: l.limit(now), edition })
+    let Held { conn, call, kept, edition, .. } = move held
+    l.stand(Entry { conn, call: move call, kept: move kept, asked: move asked, due: l.limit(now), edition })
 }
 
 fn Link.limit(l: Link, now: u64) -> u64 { now + (l.timeout_ms + GRACE_MS) * 1_000_000 }
@@ -101,13 +102,13 @@ priv fn Link.stand(mut l: Link, move entry: Entry) {
 }
 
 /// Asks for the end of the transaction. The edition is the link's own: these replies have no columns.
-priv fn Link.finish(mut l: Link, conn: http.ConnId, move call: Call, how: u32, now: u64) {
+priv fn Link.finish(mut l: Link, conn: http.ConnId, move call: Call, move kept: Option<Kept>, how: u32, now: u64) {
     push_command(mut l.ask, if how == COMMITTING { "COMMIT" } else { "ROLLBACK" })
-    l.stand(Entry { conn, call: move call, asked: [how], due: l.limit(now), edition: l.edition })
+    l.stand(Entry { conn, call: move call, kept: move kept, asked: [how], due: l.limit(now), edition: l.edition })
 }
 
 /// Settles what held link `at` has heard. One request, so at most one entry at a time.
-fn Shard.settle_held(mut s: Shard, at: u64, now: u64) -> u64 needs { App, std.sys.Net } {
+fn Shard.settle_held(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App, std.sys.Net } {
     let settled: u64 = 0
     while s.links[at].entries.len() > 0 {
         let gone = s.links[at].lost > 0
@@ -123,8 +124,8 @@ fn Shard.settle_held(mut s: Shard, at: u64, now: u64) -> u64 needs { App, std.sy
             }
         }
         let .Some(entry) = s.links[at].entries.pop_front() else { break }
-        let Entry { conn, call, asked, .. } = move entry
-        let kept = s.links[at].kept.take()
+        let Entry { conn, call, kept, asked, .. } = move entry
+        let answer = s.links[at].kept.take()
         let stage = asked[0]
         s.waiting -= 1
         settled += 1
@@ -135,15 +136,18 @@ fn Shard.settle_held(mut s: Shard, at: u64, now: u64) -> u64 needs { App, std.sy
         } else if s.links[at].answers.refused is .Some(failure) {
             let outdated = s.links[at].answers.outdated
             let open = s.links[at].answers.open
-            let failed: Option<http.Response> = if stage == UNDOING { .None } else { .Some(App.failed(call, failure)) }
+            s.questions.kept = move kept
+            let next: Option<Next> = if stage == UNDOING { .None } else { .Some(App.refused(call, failure, mut s.questions)) }
             s.links[at].answers.forget()
-            if move failed is .Some(response) { s.reply(conn, move response) }
+            // Nothing of this transaction is left. If it asks again, it begins from its first question.
+            if move next is .Some(then) { s.follow(conn, call.route, .None, move then, pace, now) }
             if outdated || stage == UNDOING { s.links[at].leave("a table changed: its statements are prepared again", now) }
             else if open { s.undo(at, conn, move call, now) }
         } else if stage == COMMITTING || stage == UNDOING {
             s.links[at].answers.forget()
-            if move kept is .Some(response) { s.reply(conn, move response) }
+            if move answer is .Some(response) { s.reply(conn, move response) }
         } else {
+            s.questions.kept = move kept
             let next = App.answer(call, s.links[at].answers, mut s.questions)
             s.links[at].answers.forget()
             s.follow_held(at, conn, call.route, move next, now)
@@ -159,7 +163,7 @@ fn Shard.settle_held(mut s: Shard, at: u64, now: u64) -> u64 needs { App, std.sy
 }
 
 priv fn Shard.undo(mut s: Shard, at: u64, conn: http.ConnId, move call: Call, now: u64) {
-    s.links[at].finish(conn, move call, UNDOING, now)
+    s.links[at].finish(conn, move call, .None, UNDOING, now)
     s.waiting += 1
 }
 
@@ -170,7 +174,7 @@ priv fn Shard.follow_held(mut s: Shard, at: u64, conn: http.ConnId, route: u32, 
         .Reply(response) => {
             // Not said yet: PostgreSQL may still refuse, for a constraint that waits for the end.
             s.links[at].kept = .Some(move response)
-            s.links[at].finish(conn, move call, COMMITTING, now)
+            s.links[at].finish(conn, move call, s.questions.kept.take(), COMMITTING, now)
             s.waiting += 1
         }
         .Undo(response) => {
@@ -179,7 +183,7 @@ priv fn Shard.follow_held(mut s: Shard, at: u64, conn: http.ConnId, route: u32, 
         }
         .Wait => {
             let trouble: Option<Failure> =
-                if s.questions.count() == 0 || s.questions.misasked() { .Some(.Misasked) }
+                if s.questions.count() == 0 || s.questions.misasked() || s.questions.job is .Some(_) { .Some(.Misasked) }
                 // Written for tables that changed after this transaction began.
                 else if s.questions.edition != s.links[at].edition { .Some(.Busy) }
                 else { .None }
@@ -189,7 +193,7 @@ priv fn Shard.follow_held(mut s: Shard, at: u64, conn: http.ConnId, route: u32, 
             } else {
                 s.links[at].ask.push_bytes(s.questions.bytes.view_of())
                 s.links[at].stand(Entry {
-                    conn, call: move call, asked: std.mem.take(mut s.questions.asked), due: s.links[at].limit(now), edition: s.questions.edition,
+                    conn, call: move call, kept: s.questions.kept.take(), asked: std.mem.take(mut s.questions.asked), due: s.links[at].limit(now), edition: s.questions.edition,
                 })
                 s.waiting += 1
             }

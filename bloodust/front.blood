@@ -96,7 +96,8 @@ fn keep_room(mut rooms: Vec<std.bytes.Bytes>, move room: std.bytes.Bytes) {
 }
 
 /// `pkg/http` reads the unusual requests. This takes the first one whole and stops it there: the answer it leaves
-/// is a stand-in as large as `pkg/http` lets answers pile up, and never reaches the client.
+/// is a stand-in as large as `pkg/http` lets answers pile up, and never reaches the client. The size is in its head,
+/// because the body of an answer to `HEAD` is dropped.
 struct Catch { req: Option<http.Request>, close: bool }
 
 impl http.Handler for Catch {
@@ -106,10 +107,9 @@ impl http.Handler for Catch {
         copy.push_bytes(rx[0..req.wire_len()])
         h.req = .Some(http.Request.from_wire(req, move copy))
         h.close = close
-        tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
-        tx.push_u64(http.PIPE_CAP)
+        tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Room: ")
+        tx.push_bytes(Vec.filled<u8>(http.PIPE_CAP, 'x').view_of())
         tx.push_str(if close { "\r\nConnection: close\r\n\r\n" } else { "\r\n\r\n" })
-        tx.push_bytes(Vec.filled<u8>(http.PIPE_CAP, 0).view_of())
     }
 }
 
@@ -422,7 +422,11 @@ priv fn Front.ask_http(mut f: Front, rules: Rules, at: u64) -> bool needs { App,
     f.catch_one.req = .None
     http.received_with(mut f.seats[at].conn, mut f.catch_one, rules.config, f.now)
     let .Some(req) = f.catch_one.req.take() else { return !(f.seats[at].conn.phase() is .Reading { .. }) }
-    f.seats[at].conn.tx = std.bytes.Bytes.new()
+    // Begins anew behind it: `pkg/http` would remember a blank line that it skipped, and refuse the next one.
+    let rest = http.uring.take_bytes(mut f.seats[at].conn.rx)
+    rest.consume(f.seats[at].conn.at)
+    f.seats[at].conn = http.Conn.open(rules.config, f.now.ms)
+    f.seats[at].conn.rx = move rest
     let owed = Owed { close: f.catch_one.close || req.head.minor == 0, head_only: req.head.method is .Head }
     match find_route(f.router, mut f.spans, mut req) {
         .Postgres => f.ask(rules, at, req, owed),

@@ -1,0 +1,27 @@
+namespace bloodust
+
+/// The path of the first request in `raw` that [[Catch]] took, and how many bytes it left.
+fn first_caught(raw: str) -> (str, u64) {
+    let now = http.Now { ms: 0, date: http.date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+    let c = http.Conn.open(http.Config {}, 0)
+    c.rx.push_str(raw)
+    let h = Catch { req: .None, close: false }
+    http.received_with(mut c, mut h, http.Config {}, now)
+    let left = c.rx.len() - c.at
+    let .Some(req) = h.req.take() else { return ("none", left) }
+    (std.text.from_utf8_slice(req.path()) ?? "?", left)
+}
+
+test "an unusual HEAD does not swallow the request behind it" {
+    let next = "GET /b HTTP/1.1\r\nHost: a\r\n\r\n"
+    let (path, left) = first_caught("HEAD /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n$next")
+    assert path == "/a"
+    assert left == next.len()
+}
+
+test "neither does an unusual GET" {
+    let next = "GET /b HTTP/1.1\r\nHost: a\r\n\r\n"
+    let (path, left) = first_caught("GET /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n$next")
+    assert path == "/a"
+    assert left == next.len()
+}

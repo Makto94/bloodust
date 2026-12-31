@@ -16,4 +16,5 @@ check that a client cannot tell which one it met.
   connections die, workers that fall, connections that died at rest, a slow query in front of quick ones, stopping under load, and TLS with
   real certificates. The first lines of each say what it wants.
 
-[`../dust`](../dust) does the same to the framework: `break.py` moves money between accounts, kills connections, and counts.
+[`../dust`](../dust) does the same to the framework: `break.py` moves money between accounts, kills connections, and counts; `stop.py` stops it
+at work; `rest.py` puts a firewall in the way that forgets.

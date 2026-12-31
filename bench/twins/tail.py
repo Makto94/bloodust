@@ -1,4 +1,5 @@
-"""One request in chunks, good or malformed, with more bytes behind it: the server must answer and stay up.  tail.py [PORT]"""
+"""One request in chunks, good or malformed, with more bytes behind it: the server must answer and stay up. Then unusual requests in a
+row on one connection: each must get its own answer.  tail.py [PORT]"""
 import socket, sys, time
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080; bad = 0
 
@@ -21,4 +22,12 @@ for path in (b"/store", b"/body", b"/none", b"/hello/%zz", b"/hello/a%2fb", b"/n
                 if not got.startswith(b"HTTP/1.1 ") or not alive:
                     bad += 1; print("WRONG", path, version, close, tail, got[:40], "alive" if alive else "THE SERVER IS GONE")
                     if not alive: sys.exit(1)
+NEXT = b"GET /hello/%s HTTP/1.1\r\nHost: a\r\n\r\n"
+ODD = {"HEAD in chunks": b"HEAD /hello/a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HEAD that expects": b"HEAD /hello/a HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok",
+       "HEAD after a blank line": b"\r\nHEAD /hello/a HTTP/1.1\r\nHost: a\r\n\r\n"}
+for name, odd in ODD.items():
+    got = talk(odd + NEXT % b"one" + odd + NEXT % b"two")
+    if got.count(b"HTTP/1.1 200") != 4 or not 0 < got.find(b"one") < got.find(b"two"): bad += 1; print("WRONG", name, got[:300])
+got = talk(b"".join(b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n%d\r\n" % i for i in range(1, 8)))
+if got.count(b"HTTP/1.1 201") != 7: bad += 1; print("WRONG a blank line after each body", got[-200:])
 print("tail: wrong", bad); sys.exit(bool(bad))

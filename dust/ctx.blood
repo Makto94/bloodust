@@ -41,6 +41,7 @@ pub struct Ctx {
     wants: Vec<Want>,
     hold: Hold,
     held_at: u64,
+    slow: bool,
     /// Refused questions nobody has looked at.
     unread: Vec<u64>,
     seed: [u64; 4],
@@ -56,12 +57,20 @@ pub fn Ctx.path<T: http.ParamValue>(c: Ctx, name: str) -> T fails { Stop } {
     let at: u64 = 0
     for piece in (c.req.route_pattern() ?? "").to_owned().split("{") {
         if at > 0 && (piece.starts_with("$name}") || piece == name) {
-            let text = c.req.param(at - 1) ?? fail stop(404)
+            let text = piece_of(c.req, at - 1) ?? fail stop(404)
             return T.from_param(text) catch { _ => fail stop(404) }
         }
         at += 1
     }
     fail .No { status: 500, why: "the route has no {$name}" }
+}
+
+/// Piece `at` of the path that a pattern left open, with its `%20` and the like read.
+fn piece_of(req: http.Request, at: u64) -> Option<str> {
+    let raw = req.param(at) ?? return .None
+    let text = ""
+    std.url.decode_segment(raw, mut text) ?? return .None
+    .Some(text)
 }
 
 /// The query string as a struct with `@derive(http.Query)`. 400 when it does not fit.

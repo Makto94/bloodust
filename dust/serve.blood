@@ -134,6 +134,7 @@ fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules
                 }
             }
             q.remember(asked, "")
+            if c.slow { q.take_your_time() }
             match hold {
                 .No => {}
                 .Plain => q.hold(),
@@ -157,11 +158,11 @@ fn note(c: Ctx, marks: [u64; 8], status: u16, why: str, rules: Rules) needs { st
     if rules.log == .Nothing || (rules.log == .Trouble && status < 500 && took < SLOW_NS) { return }
     // The path only: a query string may hold what a log must not.
     let path = std.text.from_utf8_slice(c.req.path()) ?? "?"
-    std.sys.Stdio.eprintln("dust: ${std.text.show(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": $why" } else { "" }}")
+    std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": $why" } else { "" }}")
 }
 
 fn send_file(files: Vec<File>, req: http.Request) -> http.Response needs { Site } {
-    let path = req.param(0) ?? ""
+    let path = piece_of(req, 0) ?? ""
     for file in files {
         if file.path != path { continue }
         let response = if req.header("if-none-match") == .Some(file.tag.clone()) { http.Response.empty(304) }

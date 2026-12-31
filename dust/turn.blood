@@ -47,7 +47,7 @@ enum Outcome {
 fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
     let bloodust.Kept { req, said, marks } = move kept
     Ctx {
-        req, said, at: 0, wants: [], hold: .No, held_at: 0, unread: [], now: marks[WALL].to_i64(), drawn: 0,
+        req, said, at: 0, wants: [], hold: .No, held_at: 0, slow: false, unread: [], now: marks[WALL].to_i64(), drawn: 0,
         seed: [marks[SEED], marks[SEED + 1], marks[SEED + 2], marks[SEED + 3]], secret: rules.secret.clone(), safe_cookies: rules.safe_cookies,
         keep_s: rules.keep_s, session: Session { read: false, changed: false, words: [] },
     }

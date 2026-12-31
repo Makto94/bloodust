@@ -1,0 +1,127 @@
+/// A site made to be broken: see `break.py`.
+namespace dustlab
+
+const MONEY: str = "SELECT money FROM purse WHERE id = $$1"
+const TAKE: str = "UPDATE purse SET money = money - $$2 WHERE id = $$1"
+const GIVE: str = "UPDATE purse SET money = money + $$2 WHERE id = $$1"
+const NOTE: str = "INSERT INTO moved (id, note) VALUES ($$1, $$2)"
+const SEATS: str = "SELECT count(*) FROM seat"
+const SIT: str = "INSERT INTO seat (who) VALUES ($$1)"
+const SLEEP: str = "SELECT 1::bigint FROM pg_sleep($$1::float8 / 1000)"
+const DONE: str = "INSERT INTO done (id) VALUES ($$1) ON CONFLICT (id) DO UPDATE SET times = done.times + 1"
+const LATE: str = "INSERT INTO late (n) VALUES ($$1)"
+
+layer Lab: dust.Site needs { std.sys.Clock } {
+    fn routes(mut r: dust.Routes) {
+        r.post("/move/{id}/{from}/{to}/{sum}") { c => try move_money(mut c) }
+        r.post("/lock/{id}/{from}/{to}/{sum}") { c => try move_with_locks(mut c) }
+        r.post("/sit/{who}") { c => try sit(mut c) }
+        r.post("/late/{n}") { c => try late(mut c) }
+        r.get("/sleep/{ms}") { c => try sleep(mut c) }
+        r.get("/work/{ms}") { c => try work(mut c) }
+        r.get("/endless") { c => try endless(mut c) }
+        r.get("/unlisted") { c => try unlisted(mut c) }
+        r.post("/token") { c => try token(mut c) }
+        r.get("/session/{word}") { c => try session(mut c) }
+        r.post("/hidden/{id}") { c => try hidden(mut c) }
+        r.health("/up")
+    }
+    fn statements() -> Vec<str> {
+        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone()]
+    }
+    fn migrations() -> Vec<str> {
+        ["""
+        CREATE TABLE purse (id bigint PRIMARY KEY, money bigint NOT NULL CHECK (money >= 0));
+        INSERT INTO purse SELECT i, 1000 FROM generate_series(1, 8) i;
+        CREATE TABLE moved (id bigint PRIMARY KEY, note text NOT NULL);
+        CREATE TABLE seat (who bigint NOT NULL);
+        CREATE TABLE done (id bigint PRIMARY KEY, times bigint NOT NULL DEFAULT 1);
+        CREATE TABLE late (n bigint NOT NULL, UNIQUE (n) DEFERRABLE INITIALLY DEFERRED)
+        """]
+    }
+    fn work(name: str, input: str) -> Option<str> {
+        if name == "sleep" { std.sys.Clock.sleep(std.time.millis(std.num.parse_i64(input) ?? 0)) }
+        if name == "job" && input == "never" { return .None }
+        .Some("$name $input")
+    }
+}
+
+/// Money goes from one purse to another as if nobody else were there. A conflict starts it again by itself.
+fn move_money(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let sum = c.path<i64>("sum")?
+    c.hold_serializable()?
+    let has = c.one<i64>(MONEY, [.Int(c.path<i64>("from")?)])?
+    if has < sum { fail dust.stop(402) }
+    write(mut c, sum)?
+}
+
+/// The same without reading first: two of them in opposite directions block each other, and PostgreSQL ends one.
+fn move_with_locks(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold()?
+    write(mut c, c.path<i64>("sum")?)?
+}
+
+fn write(mut c: dust.Ctx, sum: i64) -> http.Response fails { dust.Stop } {
+    let id = c.path<i64>("id")?
+    let _ = c.run(TAKE, [.Int(c.path<i64>("from")?), .Int(sum)])?
+    let _ = c.run(GIVE, [.Int(c.path<i64>("to")?), .Int(sum)])?
+    let _ = c.ask(NOTE, [.Int(id), .Text(c.token())])
+    c.later("job", "$id")
+    http.Response.text(201, "moved\n")
+}
+
+/// Twenty seats, however many ask at once.
+fn sit(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold_serializable()?
+    if c.one<i64>(SEATS, [])? >= 20 { fail dust.stop(409) }
+    let _ = c.run(SIT, [.Int(c.path<i64>("who")?)])?
+    http.Response.text(201, "yours\n")
+}
+
+/// PostgreSQL refuses only when the transaction ends.
+fn late(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold()?
+    let _ = c.run(LATE, [.Int(c.path<i64>("n")?)])?
+    http.Response.text(201, "in time\n")
+}
+
+fn sleep(mut c: dust.Ctx) -> http.Response fails { dust.Stop } { http.Response.text(200, "${c.one<i64>(SLEEP, [.Int(c.path<i64>("ms")?)])?}\n") }
+
+fn work(mut c: dust.Ctx) -> http.Response fails { dust.Stop } { http.Response.text(200, c.work("sleep", "${c.path<i64>("ms")?}")? ?? "gave up") }
+
+fn endless(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let n: i64 = 0
+    while n >= 0 { n += c.one<i64>(SEATS, [])? }
+    http.Response.text(200, "never")
+}
+
+fn unlisted(mut c: dust.Ctx) -> http.Response fails { dust.Stop } { http.Response.text(200, "${c.one<i64>("SELECT 2", [])?}") }
+
+/// The same handler runs three times, and its token must be one.
+fn token(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let first = c.token()
+    let _ = c.one<i64>(SEATS, [])?
+    let _ = c.one<i64>(SEATS, [])?
+    http.Response.text(200, "$first ${c.token()}\n")
+}
+
+fn session(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let before = c.recall("word") ?? "nothing"
+    let _ = c.one<i64>(SEATS, [])?
+    c.remember("word", c.path<str>("word")?)
+    http.Response.text(200, before)
+}
+
+/// A refusal that nobody looks at must not become a yes.
+fn hidden(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = c.ask(NOTE, [.Int(c.path<i64>("id")?), .Text("hidden")])
+    http.Response.text(201, "written\n")
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Lab } {
+        let held = std.num.parse_u64(std.sys.Env.var("HELD") ?? "4") ?? 4
+        let front: bloodust.Front.Kind = if std.sys.Env.var("LEAN") == .Some("1") { .Lean } else { .Standard }
+        dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors: 2 } })
+    }
+}

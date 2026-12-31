@@ -12,3 +12,8 @@ check that a client cannot tell which one it met.
 - `python3 storm.py 30 "psql -qtAX <database> -c" "<command that stops the server>"`. Clients pipeline, vanish, read slowly;
   a table changes type and PostgreSQL drops its connections. Then the server is stopped at full load. Every answer must
   belong to its request and every confirmed write must be in the table.
+- `hold.py`, `crew.py PROGRAM ...`, `stale.py PROGRAM ...`, `tail.py`, `drain.py`, `stop.sh` and `tls.sh PROGRAM`: transactions held open while
+  connections die, workers that fall, connections that died at rest, a slow query in front of quick ones, stopping under load, and TLS with
+  real certificates. The first lines of each say what it wants.
+
+[`../dust`](../dust) does the same to the framework: `break.py` moves money between accounts, kills connections, and counts.

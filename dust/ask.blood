@@ -79,6 +79,10 @@ pub fn Ctx.run(mut c: Ctx, sql: str, values: [bloodust.Value]) -> u64 fails { St
     c.changed(asked)?
 }
 
+/// Sends this request to the connections of `slow_links`, if there are any: a report must not stand in front of the quick pages.
+/// Call it before the first question. A transaction has a connection of its own anyway.
+pub fn Ctx.take_your_time(mut c: Ctx) { c.slow = true }
+
 /// From here on every question belongs to one transaction. It is saved when the handler returns a response, which leaves only when
 /// PostgreSQL has confirmed; `fail` undoes it. Lock what you decide on with `SELECT … FOR UPDATE`.
 pub fn Ctx.hold(mut c: Ctx) fails { Stop } { c.hold_as(.Plain)? }

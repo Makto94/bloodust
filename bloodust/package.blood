@@ -2,7 +2,7 @@
 /// connections, so a request that waits for PostgreSQL is a ledger entry and never a task, a thread or a lock.
 Package {
     name: "bloodust"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "crypto", source: .Blood }

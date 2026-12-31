@@ -1,0 +1,89 @@
+/// What the trials of an application cannot see.
+namespace dust
+
+@derive(Row)
+struct Fruit { name: str, weight: Option<i64>, ripe: bool }
+
+const FRUIT: str = "SELECT name, weight, ripe FROM fruit WHERE name = $$1"
+const EAT: str = "DELETE FROM fruit WHERE name = $$1"
+
+layer Garden: Site {
+    fn routes(mut r: Routes) {
+        r.get("/fruit/{name}") { c => try show(mut c) }
+        r.post("/eat/{name}") { c => try eat(mut c) }
+        r.post("/both") { c => try both(mut c) }
+        r.get("/bad") { c => try bad(mut c) }
+    }
+    fn statements() -> Vec<str> { [FRUIT.clone(), EAT.clone()] }
+}
+
+fn show(mut c: Ctx) -> http.Response fails { Stop } {
+    let f = c.one<Fruit>(FRUIT, [.Text(c.path<str>("name")?)])?
+    http.Response.text(200, "${f.name} ${f.weight ?? 0} ${f.ripe}")
+}
+
+/// Answers without reading what became of its question.
+fn eat(mut c: Ctx) -> http.Response fails { Stop } {
+    let _ = c.ask(EAT, [.Text(c.path<str>("name")?)])
+    http.Response.text(200, "eaten")
+}
+
+/// Goes on after a refusal in its transaction.
+fn both(mut c: Ctx) -> http.Response fails { Stop } {
+    c.hold()?
+    let first = c.ask(EAT, [.Text("a")])
+    let _ = c.refusal(first)?
+    let _ = c.run(EAT, [.Text("b")])?
+    http.Response.text(200, "both")
+}
+
+fn bad(mut c: Ctx) -> http.Response fails { Stop } { http.Response.text(200, "${c.one<i64>("SELECT 1", [])?}") }
+
+test "a row is read by the names of its columns" {
+    provide { Garden } {
+        let end = Trial.get("/fruit/red%20fig").told(["ripe", "name", "weight"], [[.Some("t"), .Some("fig"), .None]]).run()
+        assert end.status == 200 && end.body == "fig 0 true"
+        assert end.asked[0].values[0] is .Text(text) && text == "red fig"
+        let missing = Trial.get("/fruit/fig").told(["name", "ripe"], [[.Some("fig"), .Some("t")]]).run()
+        assert missing.status == 500 && missing.why == "no column is called `weight`"
+        let null = Trial.get("/fruit/fig").told(["name", "weight", "ripe"], [[.None, .None, .Some("t")]]).run()
+        assert null.status == 500 && null.why.contains("`name` is NULL")
+        let other = Trial.get("/fruit/fig").told(["name", "weight", "ripe"], [[.Some("fig"), .Some("heavy"), .Some("t")]]).run()
+        assert other.status == 500 && other.why.contains("`weight` does not hold")
+        assert Trial.get("/fruit/%zz").run().status == 400
+    }
+}
+
+test "a refusal nobody read, and a transaction that goes on after one, are not a yes" {
+    provide { Garden } {
+        assert Trial.post("/eat/fig", "").changed(1).run().status == 200
+        assert Trial.post("/eat/fig", "").refused("23503").run().status == 400
+        let end = Trial.post("/both", "").refused("23503").changed(1).run()
+        assert end.status == 400 && !end.saved && end.asked.len() == 1
+        assert Trial.get("/bad").told(["a"], [[.Some("1")]]).run().why == "not in `statements`: SELECT 1"
+    }
+}
+
+test "only our own pages may send a form" {
+    provide { Garden } {
+        let from: Vec<(str, str, u16)> = [
+            ("origin", "http://test", 200), ("origin", "https://test", 200), ("origin", "https://test.evil", 403), ("origin", "null", 403), ("sec-fetch-site", "same-origin", 200),
+            ("sec-fetch-site", "same-site", 403), ("sec-fetch-site", "cross-site", 403), ("sec-fetch-site", "none", 200),
+        ]
+        for (name, value, status) in from { assert Trial.post("/eat/fig", "").header(name, value).changed(1).run().status == status }
+    }
+}
+
+test "a password is known by its hash only" {
+    let saved = hash_password("correct horse", b"0123456789abcdef") ?? ""
+    assert saved.starts_with("argon2id$$19456$$2$$") && saved != (hash_password("correct horse", b"fedcba9876543210") ?? "")
+    let claims: Vec<(str, str, bool)> = [("correct horse", saved.clone(), true), ("correct hors", saved.clone(), false), ("", saved.clone(), false), ("correct horse", "", false), ("x", "argon2id$$1$$1$$zz$$00", false),
+        ("x", "argon2id$$99999999999$$1$$00$$00", false)]
+    for (password, hash, right) in claims { assert check_password(std.json.encode(Claim { password: password.clone(), saved: hash.clone() })) is .Some(_) == right }
+    assert check_password("not a claim") is .None
+}
+
+test "addresses" {
+    assert address_of("0.0.0.0") == .Some(0) && address_of("127.0.0.1") == .Some(2_130_706_433) && address_of("255.255.255.255") == .Some(std.u32.MAX)
+    for text in ["", "1.2.3", "1.2.3.256", "1.2.3.4.5", "localhost"] { assert address_of(text) is .None }
+}

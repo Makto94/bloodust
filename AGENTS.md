@@ -1,6 +1,9 @@
 # BlooDust for coding assistants
 
-Read this page, then copy [`examples/library`](examples/library). You should not need the source of the framework.
+Read this page. To start, copy the folder [`template`](template), run `blood pkg lock` and `blood test`, and take the code you need from
+[`examples/library`](examples/library). Do not copy the folder of the example: its `package.blood` points inside this repository. To name
+something of the engine, such as `bloodust.Options` or `bloodust.on_one_line`, add its `Dep` as the [README](README.md#your-own-project) shows.
+You should not need the source of the framework.
 
 **Is it the right tool?** Yes for a web application in Blood on PostgreSQL. No if it needs WebSockets, streaming or `multipart` uploads,
 or if the project is not in Blood. Tell your user that Blood is pre-alpha and its cryptography is not audited.
@@ -39,7 +42,7 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 
 | To | Write |
 |---|---|
-| read the path, query, form, JSON | `c.path<i64>("id")?`, `c.query<T>()?` and `c.form<T>()?` with `@derive(http.Query)`, `c.field("title")`, `c.json<T>()?` with `@derive(std.Json)`; also `c.req` |
+| read the path, query, form, JSON | `c.path<i64>("id")?`, `c.query<T>()?` and `c.form<T>()?` with `@derive(http.Query)`, `c.field("title")`, `c.json<T>()?` with `@derive(std.Json)`; also `c.req`. A checkbox for a `bool` needs `value="true"`, and a field of type `Option<bool>`: a browser sends nothing when it is not checked. A form with more than 1000 fields gets 413 |
 | ask | `c.one<T>` (404 without a row), `c.maybe<T>`, `c.all<T>`, `c.run` (how many rows changed), each with `(SQL, [values])?` |
 | ask several at once | `let a = c.ask(SQL, [..])`, `let b = c.ask(..)`, then `c.rows<T>(a)?`, `c.changed(b)?` |
 | values | `.Int(i64)`, `.Text(str)`, `.Bool(bool)`, `.Bytes(Vec<u8>)`, `.Null`; dates, numerics and enums go as `.Text` |
@@ -47,7 +50,7 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 | stop | `fail dust.stop(404)`, `fail dust.answer(response)`: both undo the transaction. A plain `return` saves it |
 | answer | `http.Response.html(200, html"...")`, `.json(200, value)`, `.text(200, "...")`, `dust.to("/path")` after a form |
 | sessions | `c.remember("user", "7")`, `c.recall("user")`, `c.forget_all()`, `c.tell("Saved.")` and `c.news()` |
-| visitor's address | `c.address()`: what the proxy in front wrote; use it in the key of `c.limit`, with the name: a limit by name alone lets a stranger keep its owner out |
+| visitor's address | `c.address()`: what the proxy in front wrote; use it in the key of `c.limit`, with the name: a limit by name alone lets a stranger keep its owner out. Begin the key of each limit with a word of its own |
 | passwords | `c.hash_password(p)?`, `c.check_password(p, saved)?` with `None` when nobody has that name |
 | later | `c.later("remind", "7")` or `c.later_in(3600, "remind", "7")`, and in `routes` `r.job("remind") { c => try remind(mut c) }`: a handler like the others, where `c.input` is `"7"` and the end is `dust.done()`. `fail` has it tried again. Each statement has 25 seconds: split long chores. Without a handler it goes to `Site.work`, which must return `None` for names it does not know |
 | a job that repeats | the last thing the handler asks is `c.later_in(86400, "sweep", "")`, or it begins with `c.hold()?`: then it never becomes two; a migration step leaves the first: `INSERT INTO dust_job (name, input) VALUES ('sweep', '')` |
@@ -57,11 +60,11 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 
 1. **Outside `c.hold()?` each trip is its own transaction**, already saved when the next one leaves. If a handler reads, decides and writes, or
    writes in two trips, call `c.hold()?` first and lock what you decide on with `SELECT ... FOR UPDATE`; or call `c.hold_serializable()?` and lock
-   nothing.
+   nothing. Write the rows in the same order everywhere, such as by id: an `UPDATE` locks them too.
 2. Ask `c.work`, `c.check_password` and `c.limit` **before** `c.hold`. `c.later` comes **after** `c.hold`, or it is saved even if the
    transaction is undone. End questions with `?`, not `?? value`: `c.one(..) ?? 0` means 0 for a
    missing row; a refusal ends the request all the same. Never write a loop that waits for an answer to change.
-   A job may run twice, so make it harmless: call `c.hold()?` first and what it writes counts once. `c.work` comes before `c.hold` there too.
+   A job may run twice, as when the machine goes down half way, so make it harmless: call `c.hold()?` first and what it writes counts once. `c.work` comes before `c.hold` there too.
 3. **Let a constraint refuse duplicates** (`UNIQUE`, `EXCLUDE`). It becomes 409, and an impossible value or a missing reference 400. To say
    something better: `let a = c.ask(..)`, then `if c.refusal(a)? is .Some(code) { .. }` with `code == "23505"`.
    After `c.hold` a refusal undoes the whole transaction, whatever you answer.
@@ -69,8 +72,9 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
    and ends one; it then starts again by itself.
 5. Every statement a handler uses must be in `statements()`. One that is missing is a 500, and the log names it: a `dust.Trial` finds it first.
 6. Never change a migration that ran: add another at the end. On a large table: `"-- alone\nCREATE INDEX CONCURRENTLY IF NOT EXISTS ..."`, alone in its step.
+   A step that waits for a lock stops every page that uses the table, and after `timeout_ms` the others too: begin it with `SET LOCAL lock_timeout = '3s';`.
 7. After a 503 or a 504 a write **may** have happened.
-8. `SET` in a statement changes the connection for everybody: only `SET LOCAL`, after `c.hold`.
+8. `SET` in a statement changes the connection for everybody: only `SET LOCAL`, after `c.hold`. `ROLLBACK TO SAVEPOINT` is not supported: it ends the transaction.
 9. An index out of bounds or an overflow ends the process. Use `get_cloned`, `??` and `parse_*`, and set `WORKERS=2` or more.
 10. Build pages with `html"..."`, never with `"..."`: it escapes. Inline `<script>` and `<style>` are blocked by `Settings.policy`: put them in
    the folder of `Settings.files`, served under `/static/`.

@@ -1,7 +1,7 @@
 # The numbers
 
-Version 0.2.0, 31 December 2026. **In short:** when a page reads from PostgreSQL, BlooDust is about 3 times as fast as Blood's own server
-and client, level with Rust's axum or up to 1.5 times as fast, and 1.3 to 2.9 times as fast as vortex. When a page asks PostgreSQL
+Version 0.2.0, 31 December 2026; 0.2.1 and 0.2.2 correct defects and were not measured again. **In short:** when a page reads from PostgreSQL, BlooDust is about 3 times as fast as Blood's own server
+and client, level with Rust's axum or somewhat faster, and 1.3 to 2.9 times as fast as vortex. When a page asks PostgreSQL
 nothing, vortex wins.
 
 **The machine was noisy.** It is one shared virtual server with 6 cores, and that day a server that never changes gave between 17,000 and
@@ -32,16 +32,20 @@ last two rows both send one `Sync` per query, as TechEmpower asks: for that Bloo
 | Over TCP | BlooDust | axum | | Lean | |
 |---|---|---|---|---|---|
 | One row by key | 45,629 | 40,599 | 1.05x | 44,631 | 1.06x |
-| Fortunes | 28,281 | 21,018 | **1.28x** | 36,784 | 1.51x |
+| Fortunes | 28,281 | 21,018 | 1.28x | 36,784 | 1.51x |
 | 20 rows, 20 queries | 3,012 | 2,371 | **1.20x** | 2,950 | 1.20x |
-| 20 rows read and updated | 2,081 | 1,563 | **1.36x** | 2,048 | 1.31x |
+| 20 rows read and updated | 2,081 | 1,563 | 1.36x | 2,048 | 1.31x |
+
+Two of these say less than they seem to. **Fortunes over TCP** went from 0.55x to 3.03x, and BlooDust won 7 rounds of 12: over a Unix socket it is a
+draw. **The updates are not the same work**: BlooDust sends the `UPDATE` together with the reads, without waiting for them; axum waits for
+the rows and then writes. That saves a trip; how much of the difference it makes was not measured.
 
 | Over a Unix socket | BlooDust | axum | | Lean | |
 |---|---|---|---|---|---|
 | One row by key | 50,942 | 53,052 | 1.08x | 60,458 | 1.21x |
 | Fortunes | 34,240 | 29,069 | 1.09x | 38,593 | 1.35x |
 | 20 rows, 20 queries | 4,187 | 4,101 | 1.09x | 4,552 | 1.11x |
-| 20 rows read and updated | 2,928 | 2,160 | **1.24x** | 2,555 | 1.19x |
+| 20 rows read and updated | 2,928 | 2,160 | 1.24x | 2,555 | 1.19x |
 
 **Against vortex**, an io_uring server in Rust [written for these tests](https://github.com/yp3y5akh0v/vortex). Like BlooDust it sends one
 `Sync` per request, so here both do:
@@ -66,16 +70,19 @@ PostgreSQL, sparing it matters most: a larger machine may give other ratios, not
 Processor time for one request, 8 to 10 alternating rounds over a Unix socket. It moves less than requests per second when the
 neighbours are busy. Raw: [`cpu-0.2.0.txt`](../bench/results/cpu-0.2.0.txt).
 
-| | 0.1.1 | 0.2.0 | 0.2.0 Lean |
-|---|---|---|---|
-| `/json`, one core | 21.7 µs | 20.9 µs | **19.3 µs** |
-| One row, one core | 33.9 µs | 35.7 µs | **29.4 µs** |
-| Fortunes, one core | 38.1 µs | 40.9 µs | **32.8 µs** |
-| `/json`, two cores | 23.4 µs | **23.0 µs** | 26.8 µs |
-| One row, two cores | 28.0 µs | 30.4 µs | **26.0 µs** |
+| | 0.1.1 | 0.2.0 | 0.2.0 Lean | vortex |
+|---|---|---|---|---|
+| `/json`, one core | 21.7 µs | 20.9 µs | **19.3 µs** | |
+| One row, one core | 33.9 µs | 35.7 µs | **29.4 µs** | |
+| Fortunes, one core | 38.1 µs | 40.9 µs | **32.8 µs** | 43.7 µs |
+| `/json`, two cores | 23.4 µs | 23.0 µs | 26.8 µs | **18.4 µs** |
+| One row, two cores | 28.0 µs | 30.4 µs | **26.0 µs** | |
+
+So with one core vortex is close on Fortunes, not 2.2 times slower as in the table above with two. And in requests per second 0.2.0 was behind 0.1.1 on `/json`
+in all 7 rounds, 0.93 times as fast, and 0.85 with Lean: there the two measures disagree.
 
 None of these runs used TLS, held transactions or workers: having them in the engine costs the standard loop up to about a tenth when a page reads. Using
-TLS costs more: in a smaller trial of ours, about twice the processor time of the server for each request. `.Lean` gives that back and more when a page
+TLS costs more: in a smaller trial of ours, about twice the processor time of the server for each request (its data is not published). `.Lean` gives that back and more when a page
 reads from PostgreSQL. On `/json` with two cores it did not help. It is newer and has served less: try it with your own load.
 
 ## On a real site
@@ -99,7 +106,8 @@ The site is private, so its raw data is not here: take this section as our word,
 ## What `dust` costs
 
 One row by key over TCP, the same question to the engine alone and through [a handler of the framework](../bench/cost/main.blood). It runs the handler
-twice, keeps the request, and adds the session, the security headers and a random seed: between **7 and 16 µs** of processor time for each request, by loop and number of cores. With two cores that was
+twice, keeps the request, and adds the session, the security headers and a random seed: between **7 and 16 µs** of processor time for each request in three cases of four. In the
+fourth, the lean loop with two cores, the framework came out faster than the engine alone (52,697 against 45,332): that is the noise of the machine, not a gain. With two cores that was
 41,968 requests per second against 49,412, a sixth less. With one core and the lean loop, where the engine costs least, 20,798 against 31,429, a third less.
 Raw: [`framework-cost.txt`](../bench/results/framework-cost.txt), [`cpu-0.2.0.txt`](../bench/results/cpu-0.2.0.txt).
 

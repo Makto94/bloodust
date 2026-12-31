@@ -1,6 +1,7 @@
 # The engine, for coding assistants
 
-Only for applications written on `bloodust` without `dust`. Copy [`examples/booking`](../examples/booking/main.blood).
+Only for applications written on `bloodust` without `dust`. Take the code from
+[`examples/booking`](../examples/booking/main.blood) and the `package.blood` from [the guide of the engine](engine.md#its-packageblood): the one of the example points inside this repository.
 
 ## The shape of an application
 

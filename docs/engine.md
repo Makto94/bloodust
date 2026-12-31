@@ -64,7 +64,7 @@ Package {
     deps: [
         Dep {
             name: "bloodust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.1", path: "bloodust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.2", path: "bloodust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "crypto", source: .Blood }
@@ -91,7 +91,9 @@ Package {
 - `App.refused` lets a handler answer a refusal by itself, or ask again: `q.keep` holds the request for it.
 - `q.work(name, input)` hands something slow to `App.work` on another thread (`Options.hands`, 1); `App.worked` gets the outcome. `q.reckon`
   is the same for what keeps a processor busy, on threads of its own (`Options.sum_hands`, 1): a slow service must not stop the passwords.
-- `App.beside` runs next to the reactors, for chores that repeat.
+- `App.beside` runs next to the reactors, for chores that repeat; a stop cancels it. `App.chores` is for what must not be cut half way: nothing
+  cancels it, and it learns that a stop has begun.
+- `App.unserved` is the answer to a request that no route takes (404, 405).
 - `App.trouble` gets a line for each request that failed because of a mistake, a missing table, a limit of time or a lost connection.
   Values that PostgreSQL refused (400, 409) are the visitor's business and are not told.
 
@@ -113,7 +115,10 @@ several requests at once, TLS servers that lie or stop talking. No request got s
   a held transaction that never came to its `COMMIT`.
 - **After changing the type of a column, restart the application.** A column you *read* is noticed: the
   first request on each connection gets 500, and the next ones work. One you *compare or write* is not: the route may answer errors (`42883`, `42804`), refuse values that only fit the new type, or pass
-  them through the old one, until the application restarts.
+  them through the old one, until the application restarts. While the connections begin again, other requests may get 503 too.
+- A table locked for longer than `timeout_ms`, as by a long `ALTER TABLE`, can stop the pages that do not use it too: set `lock_timeout` in your migrations.
+- A connection to another machine that rested for a minute is opened again before it is used, because a firewall may have forgotten it.
+- An answer must leave within 30 seconds (`Options.http.write_ms`): who downloads more slowly gets it cut. A proxy in front takes it at once.
 - If a statement can no longer be prepared after a reconnection, every route answers 503 until it can.
 - The host name of PostgreSQL is resolved once, at start.
 - **Connect to PostgreSQL directly, not through PgBouncer.** Its usual configuration refuses the `statement_timeout` that is sent at the

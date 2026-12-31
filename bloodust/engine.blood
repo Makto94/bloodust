@@ -128,7 +128,7 @@ pub struct Options {
     /// `work_ms` and `timeout_ms` together, it can cut a request whose work is done and not yet written down.
     pub drain_ms: u64 = 16_000,
     /// Lets another copy of the program listen on the same port, so that a new version starts before the old one is told to
-    /// stop. Otherwise a second copy does not start.
+    /// stop. Otherwise a second copy does not start, unless both start in the same instant.
     pub share_port: bool = false,
     /// Certificates (PEM) to trust for TLS to PostgreSQL, such as the one your provider gives. Empty: the system's.
     pub roots_pem: str = "",

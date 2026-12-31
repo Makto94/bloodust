@@ -1,7 +1,7 @@
 # BlooDust
 
 **A web framework for [Blood](https://github.com/anomalyco/blood) and PostgreSQL, on an engine that reads from the database
-as fast as Rust's axum or faster in our tests.** Pages, forms, sessions, transactions, migrations and jobs. No C, no `unsafe`.
+about as fast as Rust's axum in our tests, or a little faster.** Pages, forms, sessions, transactions, migrations and jobs. No C, no `unsafe`.
 
 ```blood
 /// Reads, decides and writes in one transaction: the last copy goes to one reader, however many ask at once.
@@ -40,7 +40,7 @@ Open http://localhost:8080. It is a lending library in [one file](examples/libra
 [its SQL](examples/library/sql.blood) and [its tests](examples/library/library_tests.blood): accounts, a page, forms, a transaction,
 a job, JSON.
 
-**Working with a coding assistant?** Tell it: *read [AGENTS.md](AGENTS.md), then start from examples/library*.
+**Working with a coding assistant?** Tell it: *read [AGENTS.md](AGENTS.md), then start from the template*.
 
 ## What is in it
 
@@ -73,7 +73,7 @@ Package {
     deps: [
         Dep {
             name: "dust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.1", path: "dust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.2", path: "dust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "crypto", source: .Blood }
@@ -93,7 +93,7 @@ Package {
 To name something of the engine too, such as `bloodust.Options`, replace the first line of `grants` with this one in `deps`:
 
 ```blood
-Dep { name: "bloodust", source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.1", path: "bloodust" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "bloodust", source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.2", path: "bloodust" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 A whole program is a layer and a `main`:
@@ -122,6 +122,7 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 
 **In production**
 
+- Build with `blood build --release -o out/notes`, then `out/notes migrate` and `out/notes`. `blood run` is for trying: it is much slower.
 - Put a proxy with HTTPS in front, and let it pass the `Host` header, against which forms are checked, and add the address of the visitor. In nginx:
   `proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. Whoever reaches the program without the proxy
   can write any address, and pass the limits that count by address.
@@ -135,8 +136,8 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 - The user of PostgreSQL that serves need not own the tables: let the owner run `your-program migrate`, and give the other
   `SELECT` on `dust_step`, and `SELECT, INSERT, UPDATE, DELETE` on `dust_hit`, `dust_job` and your own. Connect directly: PgBouncer in its usual configuration refuses it.
 - A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
-  first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop answers whoever is waiting, for up to 16 seconds (`drain_ms`), and the log says what it had to cut. Docker kills after 10 seconds: give it `--stop-timeout 20`. A job that is running is cut 19 seconds
-  after the stop when there are workers, and done again later. Without workers the stop waits for the end of the job.
+  first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop answers whoever is waiting, for up to 16 seconds (`drain_ms`), and the log says what it had to cut. Docker kills after 10 seconds: give it `--stop-timeout 20`. A stop begins no other job and lets
+  the one at hand end. With workers it is cut 19 seconds after the stop, and done again later; without them the stop waits for it, however long.
 - The version before can be started again after a migration, as long as its statements still work.
 - A password costs about 50 ms of a processor. One thread checks them, about 20 a second (`sum_hands`): more are 504, for everybody. Limit who enters **and** who joins, by
   address and in all, as the example does.
@@ -169,7 +170,7 @@ loses and how to repeat them are in [`docs/numbers.md`](docs/numbers.md).
 | Requests per second | BlooDust | axum, tokio-postgres | | Blood's `pkg/http` + `pkg/pg` | |
 |---|---|---|---|---|---|
 | One row by key | 45,629 | 40,599 | 1.05x, a draw | 13,306 | **3.3x** |
-| A page: read, sort, HTML | 28,281 | 21,018 | **1.28x** | 9,897 | **2.8x** |
+| A page: read, sort, HTML | 28,281 | 21,018 | 1.28x, ahead in 7 rounds of 12 | 9,897 | **2.8x** |
 
 The machine is shared and was noisy, so each ratio is the median of the rounds, not the first number divided by the second. On a page that asks PostgreSQL
 nothing, [vortex](https://github.com/yp3y5akh0v/vortex) is faster. `dust` takes 7 to 16 µs more of a processor for each request: between a sixth and a third fewer requests

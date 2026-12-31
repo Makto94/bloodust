@@ -195,7 +195,7 @@ pub fn Answers.text(a: Answers, part: u64, row: u64, column: u64) -> Option<str>
     .Some(text)
 }
 
-/// A boolean column. `None` also for a column of another type.
+/// A boolean column. `None` for anything else, but a text that is just `t` or `f` looks the same.
 pub fn Answers.bool(a: Answers, part: u64, row: u64, column: u64) -> Option<bool> {
     let .Some(cell) = a.cell(part, row, column) else { return .None }
     if a.kind(part, column) != .Text || cell.len() != 1 { return .None }

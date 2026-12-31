@@ -29,6 +29,7 @@ layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.post("/job/{name}/{input}") { c => try leave_job(mut c) }
         r.job("job") { c => try once(mut c) }
         r.job("tally") { c => try tally(mut c) }
+        r.job("charge") { c => try charge(mut c) }
         r.post("/tally") { c => try tally(mut c) }
         r.post("/tally/{steps}") { c => try slow_tally(mut c) }
         r.post("/pay/{id}/{ms}") { c => try pay(mut c) }
@@ -138,6 +139,14 @@ fn slow_tally(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
 fn pay(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let _ = c.work("sleep", "${c.path<i64>("ms")?}")?
     let _ = c.run(NOTE, [.Int(c.path<i64>("id")?), .Text("paid")])?
+    dust.done()
+}
+
+/// The same as a job: a stop must not have the service told twice.
+fn charge(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = c.work("sleep", c.input.clone())?
+    c.hold()?
+    let _ = c.run(DONE, [.Int(1)])?
     dust.done()
 }
 

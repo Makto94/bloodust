@@ -11,7 +11,8 @@ def swap(path, old, new):
     assert text.count(old) == 1, (path, old)
     open(path, "w", encoding="utf8", newline="\n").write(text.replace(old, new))
 swap("bloodust/question.blood", r'q.bytes.push_str("E\0\0\0\t\0\0\0\0\0")', r'q.bytes.push_str("E\0\0\0\t\0\0\0\0\0S\0\0\0\x04")')
-swap("bloodust/link.blood", '    l.ask.push_str("S\\0\\0\\0\\x04")\n', "")
-swap("bloodust/answer.blood", "                return if a.refused is .None && a.parts.len() != asked.len() { .Broken } else { .Whole }",
-     "                if a.refused is .None && a.parts.len() < asked.len() { continue }\n                return .Whole")
+swap("bloodust/link.blood", '        l.ask.push_str("S\\0\\0\\0\\x04")\n', "")
+swap("bloodust/link.blood", '        l.later.push_str("S\\0\\0\\0\\x04")\n', "")
+swap("bloodust/answer.blood", "if a.refused is .None && a.parts.len() != asked.len() { return .Broken }",
+     "if a.refused is .None && a.parts.len() < asked.len() { continue }")
 P

@@ -1,0 +1,25 @@
+# What `dust` costs: the same question through the engine alone (dust_tcp_uring, lean_tcp_uring) and through a handler of the framework (cost_tcp, cost_lean).
+round=1 arm=dust_tcp_uring path=/db?id=4321 rps=48216 app_us=37.6 pg_us=37.2 app_cores=1.81 pg_cores=1.79 p50=4104 p99=34907 errors=0
+round=1 arm=cost_tcp path=/db?id=4321 rps=39364 app_us=45.7 pg_us=42.2 app_cores=1.80 pg_cores=1.66 p50=4937 p99=63955 errors=0
+round=1 arm=lean_tcp_uring path=/db?id=4321 rps=42161 app_us=40.6 pg_us=40.5 app_cores=1.71 pg_cores=1.71 p50=4492 p99=73632 errors=0
+round=1 arm=cost_lean path=/db?id=4321 rps=47244 app_us=39.5 pg_us=36.8 app_cores=1.87 pg_cores=1.74 p50=4332 p99=37552 errors=0
+round=2 arm=cost_tcp path=/db?id=4321 rps=37604 app_us=49.0 pg_us=42.7 app_cores=1.84 pg_cores=1.61 p50=5013 p99=60791 errors=0
+round=2 arm=lean_tcp_uring path=/db?id=4321 rps=43681 app_us=38.2 pg_us=40.2 app_cores=1.67 pg_cores=1.76 p50=4461 p99=36002 errors=0
+round=2 arm=cost_lean path=/db?id=4321 rps=52935 app_us=35.6 pg_us=34.0 app_cores=1.89 pg_cores=1.80 p50=3999 p99=25677 errors=0
+round=2 arm=dust_tcp_uring path=/db?id=4321 rps=52714 app_us=34.7 pg_us=35.1 app_cores=1.83 pg_cores=1.85 p50=4076 p99=34071 errors=0
+round=3 arm=lean_tcp_uring path=/db?id=4321 rps=37008 app_us=43.8 pg_us=45.1 app_cores=1.62 pg_cores=1.67 p50=4808 p99=60256 errors=0
+round=3 arm=cost_lean path=/db?id=4321 rps=36620 app_us=48.9 pg_us=44.8 app_cores=1.79 pg_cores=1.64 p50=5053 p99=43010 errors=0
+round=3 arm=dust_tcp_uring path=/db?id=4321 rps=41367 app_us=42.9 pg_us=41.9 app_cores=1.78 pg_cores=1.73 p50=4561 p99=34786 errors=0
+round=3 arm=cost_tcp path=/db?id=4321 rps=47942 app_us=40.4 pg_us=35.5 app_cores=1.94 pg_cores=1.70 p50=4603 p99=19537 errors=0
+round=4 arm=cost_lean path=/db?id=4321 rps=55018 app_us=34.7 pg_us=33.1 app_cores=1.91 pg_cores=1.82 p50=3979 p99=14067 errors=0
+round=4 arm=dust_tcp_uring path=/db?id=4321 rps=50608 app_us=36.5 pg_us=35.6 app_cores=1.85 pg_cores=1.80 p50=4063 p99=23558 errors=0
+round=4 arm=cost_tcp path=/db?id=4321 rps=44573 app_us=42.9 pg_us=38.0 app_cores=1.91 pg_cores=1.70 p50=4668 p99=29632 errors=0
+round=4 arm=lean_tcp_uring path=/db?id=4321 rps=46983 app_us=37.4 pg_us=38.5 app_cores=1.76 pg_cores=1.81 p50=4456 p99=34075 errors=0
+round=5 arm=dust_tcp_uring path=/db?id=4321 rps=36296 app_us=47.9 pg_us=45.7 app_cores=1.74 pg_cores=1.66 p50=5025 p99=85232 errors=0
+round=5 arm=cost_tcp path=/db?id=4321 rps=28005 app_us=62.7 pg_us=54.0 app_cores=1.76 pg_cores=1.51 p50=6014 p99=102717 errors=0
+round=5 arm=lean_tcp_uring path=/db?id=4321 rps=53368 app_us=33.7 pg_us=34.5 app_cores=1.80 pg_cores=1.84 p50=3972 p99=32440 errors=0
+round=5 arm=cost_lean path=/db?id=4321 rps=59026 app_us=32.6 pg_us=31.2 app_cores=1.92 pg_cores=1.84 p50=3783 p99=20345 errors=0
+round=6 arm=cost_tcp path=/db?id=4321 rps=52773 app_us=36.7 pg_us=33.7 app_cores=1.94 pg_cores=1.78 p50=4236 p99=17405 errors=0
+round=6 arm=lean_tcp_uring path=/db?id=4321 rps=53441 app_us=33.5 pg_us=34.2 app_cores=1.79 pg_cores=1.83 p50=3875 p99=37242 errors=0
+round=6 arm=cost_lean path=/db?id=4321 rps=52459 app_us=36.2 pg_us=34.5 app_cores=1.90 pg_cores=1.81 p50=4107 p99=22570 errors=0
+round=6 arm=dust_tcp_uring path=/db?id=4321 rps=52149 app_us=35.9 pg_us=35.3 app_cores=1.87 pg_cores=1.84 p50=4040 p99=20884 errors=0

@@ -27,6 +27,9 @@ arm() { case $1 in
   dust_unix) dust /var/run/postgresql ;;
   dust_tcp_uring) dust 127.0.0.1 --security-opt seccomp=unconfined ;;
   dust_unix_uring) dust /var/run/postgresql --security-opt seccomp=unconfined ;;
+  lean_tcp_uring) dust 127.0.0.1 --security-opt seccomp=unconfined -e LEAN=1 ;;
+  lean_unix_uring) dust /var/run/postgresql --security-opt seccomp=unconfined -e LEAN=1 ;;
+  cost_tcp|cost_lean) READY=/up; PORT=8080; start $IMG /b/cost -v "$D/bin:/b:ro" --security-opt seccomp=unconfined -e PORT=8080 -e LEAN=$([ "$1" = cost_lean ] && echo 1 || echo 0) -e "SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" -e "DATABASE_URL=postgres://$U@127.0.0.1/hello_world?sslmode=disable" ;;
   dust_tcp_l*) LINKS=${1#dust_tcp_l} dust 127.0.0.1 ;;
   vortex_unix_*) vortex 0 "${1#vortex_unix_}" -e DB_UNIX=/var/run/postgresql/.s.PGSQL.5432 ;;
   vortex_sq_*) vortex 1 "${1#vortex_sq_}" ;;
@@ -57,7 +60,7 @@ up)
   podman run -d --name bloodust-wrk --network container:bloodust-pg --cpuset-cpus 4,5 --ulimit nofile=65536 -v $RUN:/run-dir:ro $IMG sleep infinity >/dev/null ;;
 build)
   [ -d "$D/toolchain" ] || cp -a "$B/toolchain" "$D/toolchain"; C=$B/cache/bloodust; mkdir -p "$D/bin" "$C"
-  timeout 230 podman run --rm --name bloodust-build --cpuset-cpus 0-4 -v "$D:/w" -v "$D/..:/src" -v "$C:/cache" -w /src -e BLOOD_CC=clang -e BLOOD_CACHE_DIR=/cache ${NATIVE:+-e BLOOD_CPU=native} $IMG sh -c "export PATH=/w/toolchain:\$PATH; blood build --release --lto thin -o /w/bin/${OUT:-dust} bench.main" </dev/null ;;
+  timeout 230 podman run --rm --name bloodust-build --cpuset-cpus 0-4 -v "$D:/w" -v "$D/..:/src" -v "$C:/cache" -w /src -e BLOOD_CC=clang -e BLOOD_CACHE_DIR=/cache ${NATIVE:+-e BLOOD_CPU=native} $IMG sh -c "export PATH=/w/toolchain:\$PATH; blood build --release --lto thin -o /w/bin/${OUT:-dust} ${PROGRAM:-bench}.main" </dev/null ;;
 round) r=$2; shift 2; V=("$@"); n=${#V[@]}; for i in $(seq 0 $((n-1))); do measure "${V[$(((i+r-1)%n))]}" "$r"; done ;;
 checks) arm "$2"; sql "select id, randomnumber from world" > "$D/table.txt"; timeout 90 nsenter -t $PID -n python3 -I "$RUN/check.py" "$D/table.txt" || true; stop ;;
 down) for c in app wrk pg; do podman rm -f -t 0 bloodust-$c >/dev/null 2>&1 || true; done; rm -rf "$D/sock" ;;

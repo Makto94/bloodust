@@ -1,0 +1,29 @@
+/// `/db?id=N` with the framework: the same question and the same answer as the one of `bench/server`.
+namespace cost
+
+@derive(http.Query)
+struct Which { id: i64 }
+
+@derive(dust.Row, std.Json)
+struct World { id: i64, randomnumber: i64 }
+
+layer Cost: dust.Site {
+    fn routes(mut r: dust.Routes) {
+        r.get("/db") { c => try one_row(mut c) }
+        r.health("/up")
+    }
+    fn statements() -> Vec<str> { ["SELECT id, randomnumber FROM world WHERE id = $$1"] }
+}
+
+fn one_row(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let which = c.query<Which>()?
+    let world = c.one<World>("SELECT id, randomnumber FROM world WHERE id = $$1", [.Int(which.id)])?
+    http.Response.json(200, world)
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Cost } {
+        let front: bloodust.Front.Kind = if std.sys.Env.var("LEAN") == .Some("1") { .Lean } else { .Standard }
+        dust.run(dust.Settings { engine: bloodust.Options { reactors: 2, links: 1, front } })
+    }
+}

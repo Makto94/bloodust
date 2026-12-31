@@ -1,7 +1,7 @@
 # BlooDust
 
-**A web framework for [Blood](https://github.com/anomalyco/blood) and PostgreSQL, on an engine that answers more requests per second
-than Rust's axum in our tests.** Pages, forms, sessions, transactions, migrations and jobs. No C, no `unsafe`.
+**A web framework for [Blood](https://github.com/anomalyco/blood) and PostgreSQL, on an engine that reads from the database
+as fast as Rust's axum or faster in our tests.** Pages, forms, sessions, transactions, migrations and jobs. No C, no `unsafe`.
 
 ```blood
 /// Reads, decides and writes in one transaction: the last copy goes to one reader, however many ask at once.
@@ -155,20 +155,17 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 
 ## How fast
 
-The engine alone, one row by key, same machine and same PostgreSQL 18, 256 connections, two cores each. The raw rounds, the cases it
+The engine alone, over TCP, same machine and same PostgreSQL 18, 256 connections, two cores each. The raw rounds, the cases it
 loses and how to repeat them are in [`docs/numbers.md`](docs/numbers.md).
 
-| | requests per second | |
-|---|---|---|
-| **BlooDust**, over TCP | **59,849** | |
-| axum with tokio-postgres and pipelining | 46,112 | 1.30x |
-| Blood's own `pkg/http` + `pkg/pg` | 16,533 | 3.5x, in another round |
+| Requests per second | BlooDust | axum, tokio-postgres | | Blood's `pkg/http` + `pkg/pg` | |
+|---|---|---|---|---|---|
+| One row by key | 45,629 | 40,599 | 1.05x, a draw | 13,306 | **3.3x** |
+| A page: read, sort, HTML | 28,281 | 21,018 | **1.28x** | 9,897 | **2.8x** |
 
-`dust` costs about a third of that on the smallest page there is. The [engine](docs/engine.md) can be used by itself.
-
-The same test over a Unix socket, where [vortex](https://github.com/yp3y5akh0v/vortex) can run too. It wins `/json`, which asks PostgreSQL nothing:
-
-![Requests per second for one row by key over a Unix socket: BlooDust 70,396, axum 58,887, vortex 29,011](video/still.jpg)
+The machine is shared and was noisy, so each ratio is the median of the rounds, not the first number divided by the second. On a page that asks PostgreSQL
+nothing, [vortex](https://github.com/yp3y5akh0v/vortex) is faster. `dust` takes about 9 µs more for each request: between a sixth and a third fewer requests
+on the smallest page there is. The [engine](docs/engine.md) can be used by itself.
 
 ## License
 

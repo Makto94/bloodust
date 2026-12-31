@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["dust", "examples/booking", "examples/clubs", "examples/library", "bloodust", "bench/server", "bench/twins", "bench/dust"]
+    members: ["dust", "examples/booking", "examples/clubs", "examples/library", "bloodust", "bench/server", "bench/twins", "bench/dust", "bench/cost"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]

@@ -1,82 +1,87 @@
 # The numbers
 
-These are of the engine alone, at version 0.1.1, before TLS, held transactions and workers were added. No round has been run again
-since. The framework costs something on top: see the end of this page.
+Version 0.2.0, 31 December 2026. **In short:** when a page reads from PostgreSQL, BlooDust is about 3 times as fast as Blood's own server
+and client, level with Rust's axum or up to 1.5 times as fast, and 1.3 to 2.9 times as fast as vortex. When a page asks PostgreSQL
+nothing, vortex wins.
 
-Requests per second, same machine, same PostgreSQL 18, 256 connections, two cores for the server and two for PostgreSQL.
+**The machine was noisy.** It is one shared virtual server with 6 cores, and that day a server that never changes gave between 17,000 and
+103,000 answers per second from one round to another. So each ratio below is taken inside a round, where the servers run one
+after the other, and is the median of 5 to 16 rounds. It is not the first column divided by the second. **Below 1.1x, read a draw.** No round was
+left out, and none had an error: [`rounds-0.2.0.txt`](../bench/results/rounds-0.2.0.txt),
+[`summary-0.2.0.txt`](../bench/results/summary-0.2.0.txt), with the smallest and the largest ratio of each pair.
+
+Requests per second, same machine, same PostgreSQL 18, 256 connections, two cores for the server and two for PostgreSQL. "Lean" is BlooDust
+with `front: .Lean`, its own HTTP loop on io_uring; without it, the loop is the one of `pkg/http`.
 
 **If you write Blood today**, over TCP:
 
-| | BlooDust | Blood's `pkg/http` + `pkg/pg` | |
-|---|---|---|---|
-| One row by key | **57,684** | 16,533 | 3.5x |
-| Fortunes: read, sort, HTML | **57,161** | 13,812 | 4.1x |
-| 20 rows, 20 queries, one `Sync` each | **2,948** | 916 | 3.2x |
+| | BlooDust | Blood's `pkg/http` + `pkg/pg` | | Lean | |
+|---|---|---|---|---|---|
+| One row by key | 45,629 | 13,306 | **3.3x** | 44,631 | 3.2x |
+| Fortunes: read, sort, HTML | 28,281 | 9,897 | **2.8x** | 36,784 | 3.6x |
+| 20 rows, 20 queries, one `Sync` each | 3,012 | 775 | **3.7x** | 2,950 | 3.7x |
 
 The Blood server is [ours too](https://github.com/Makto94/blood-vs-rust): 32 threads that wait, 32 connections kept open.
 It waits for each answer before the next query, because that is what `pkg/pg` does in ordinary code: in the last row most of the
-gain is that BlooDust sends all twenty at once. These are requests under full load. A quiet site gains less: on the real one
-below the median answer went from 6.3 to 4.9 ms.
+gain is that BlooDust sends all twenty at once. These are requests under full load: a quiet site gains less.
 
-**Against Rust**, over a Unix socket and over TCP. axum is the
-[TechEmpower](https://github.com/TechEmpower/FrameworkBenchmarks) entry with tokio-postgres and pipelining:
+**Against axum**, the [TechEmpower](https://github.com/TechEmpower/FrameworkBenchmarks) entry with tokio-postgres and pipelining. In the
+last two rows both send one `Sync` per query, as TechEmpower asks: for that BlooDust is
+[a build of its own](../bench/one-sync-per-query.sh), because normally it sends one per request.
 
-| | BlooDust | axum | | BlooDust, TCP | axum, TCP | |
-|---|---|---|---|---|---|---|
-| One row by key | **70,396** | 58,887 | 1.20x | **59,849** | 46,112 | 1.30x |
-| Fortunes | **51,540** | 48,882 | 1.05x | **53,666** | 42,111 | 1.27x |
-| 20 rows, 20 queries, one `Sync` each | **4,710** | 3,859 | 1.22x | **2,948** | 2,547 | 1.16x |
-| 20 rows read and updated, one `Sync` each | **3,032** | 2,126 | 1.43x | **2,100** | 1,659 | 1.27x |
+| Over TCP | BlooDust | axum | | Lean | |
+|---|---|---|---|---|---|
+| One row by key | 45,629 | 40,599 | 1.05x | 44,631 | 1.06x |
+| Fortunes | 28,281 | 21,018 | **1.28x** | 36,784 | 1.51x |
+| 20 rows, 20 queries | 3,012 | 2,371 | **1.20x** | 2,950 | 1.20x |
+| 20 rows read and updated | 2,081 | 1,563 | **1.36x** | 2,048 | 1.31x |
 
-> **Correction, 30 December.** The first version of this page, and our video, said 2x to 3x for the last two rows. BlooDust
-> normally sends one `Sync` per request, axum one per query, and TechEmpower asks for one per query: much of that gain was
-> the protocol, not the engine. The rows above use [a build that sends as many as axum](../bench/one-sync-per-query.sh).
+| Over a Unix socket | BlooDust | axum | | Lean | |
+|---|---|---|---|---|---|
+| One row by key | 50,942 | 53,052 | 1.08x | 60,458 | 1.21x |
+| Fortunes | 34,240 | 29,069 | 1.09x | 38,593 | 1.35x |
+| 20 rows, 20 queries | 4,187 | 4,101 | 1.09x | 4,552 | 1.11x |
+| 20 rows read and updated | 2,928 | 2,160 | **1.24x** | 2,555 | 1.19x |
 
-axum's own entry with a pool of 56 connections did 15,159 on the first row over TCP.
-
-[vortex](https://github.com/yp3y5akh0v/vortex) is an io_uring server in Rust written for these tests. Like BlooDust it sends one
+**Against vortex**, an io_uring server in Rust [written for these tests](https://github.com/yp3y5akh0v/vortex). Like BlooDust it sends one
 `Sync` per request, so here both do:
 
-| Over a Unix socket | BlooDust | vortex | |
-|---|---|---|---|
-| One row by key | **70,396** | 29,011 | 2.43x |
-| Fortunes | **51,540** | 29,171 | 1.77x |
-| 20 queries | **8,795** | 6,578 | 1.34x |
-| 20 updates | **4,603** | 3,169 | 1.45x |
-| `/json`, no database | 90,957 | **102,928** | **vortex wins** |
+| Over a Unix socket | BlooDust | vortex | | Lean | |
+|---|---|---|---|---|---|
+| One row by key | 50,942 | 20,958 | **2.4x** | 60,458 | 2.9x |
+| Fortunes | 34,240 | 14,073 | **2.2x** | 38,593 | 2.8x |
+| 20 queries | 8,374 | 5,220 | **1.5x** | 7,564 | 1.5x |
+| 20 updates | 4,260 | 3,196 | **1.3x** | 4,219 | 1.4x |
+| `/json`, no database | 73,330 | 92,979 | 0.80x, **vortex wins** | 69,315 | 0.79x |
+
+vortex did not start on this kernel without [a change of ours](../bench/vortex-local.sh), explained with
+[the numbers of 0.1.1](numbers-0.1.1.md). It runs with 7 connections per thread: with one, like BlooDust, it was slower.
 
 **Where the gain comes from.** PostgreSQL is the slow half, and it works less when questions arrive together: it wakes
-once, reads once and writes once for many of them. BlooDust packs them that way with two connections in all.
+once, reads once and writes once for many of them. BlooDust packs them that way with two connections in all. With only two cores for
+PostgreSQL, sparing it matters most: a larger machine may give other ratios, not tried. These are not official TechEmpower results.
 
-**Read these before you quote a number:**
+## Did 0.2.0 become slower, and is `.Lean` worth it?
 
-- One shared 6-core virtual server, medians of 5 to 10 rounds of 5 seconds. Rounds differ by up to 30%, so 1.05x is a
-  draw. Every round is in [`bench/results`](../bench/results).
-- The rounds against vortex, and the first two rows against axum, ran just before the last fixes to reconnection. Five short
-  rounds before and after those fixes showed no loss of speed.
-- With only two cores for PostgreSQL, sparing it matters most. A larger machine may give other ratios: not tried.
-- These are not official TechEmpower results. vortex did not start on this kernel, because Ubuntu's 6.8 build checks one
-  io_uring call the wrong way round. [`vortex-local.sh`](../bench/vortex-local.sh) uses a buffer per connection instead, and
-  adds Unix sockets, which help it. It runs with 7 connections per thread: with one, like BlooDust, it did 6,637 on the
-  first row.
-- Correction, 31 December: we wrote that this kernel refuses that call. It accepts it with a nonzero reserved field. On
-  `/json`, vortex with its own shared buffers was not measurably faster than with our patch.
+Processor time for one request, 8 to 10 alternating rounds over a Unix socket. It moves less than requests per second when the
+neighbours are busy. Raw: [`cpu-0.2.0.txt`](../bench/results/cpu-0.2.0.txt).
 
-**Why vortex wins `/json`.** Both servers on one core, 8 alternating rounds, processor time for one request:
-
-| | in the kernel | in the server | total |
+| | 0.1.1 | 0.2.0 | 0.2.0 Lean |
 |---|---|---|---|
-| vortex, built without its profile-guided steps | 14.8 µs | 0.3 µs | 15.1 µs |
-| BlooDust | 14.9 µs | **3.3 µs** | 18.2 µs |
+| `/json`, one core | 21.7 µs | 20.9 µs | **19.3 µs** |
+| One row, one core | 33.9 µs | 35.7 µs | **29.4 µs** |
+| Fortunes, one core | 38.1 µs | 40.9 µs | **32.8 µs** |
+| `/json`, two cores | 23.4 µs | **23.0 µs** | 26.8 µs |
+| One row, two cores | 28.0 µs | 30.4 µs | **26.0 µs** |
 
-The network work is the same. The gap is our own code and `pkg/http` around each request. Raw rounds:
-[`json-cpu-split.txt`](../bench/results/json-cpu-split.txt).
+TLS, held transactions and workers cost the standard loop little: up to about a tenth when a page reads. `.Lean` gives that back and more when a page
+reads from PostgreSQL. On `/json` with two cores it did not help. It is newer and has served less: try it with your own load.
 
 ## On a real site
 
 We ran it next to the engine that serves the club pages of a live football site, also written in Blood, and asked both
 the same thing: 89,377 reads built from the day's real visits, on the live database, read only. **No answer was
-different and none failed.** The last 21,019 were asked to a build that differs from this version only in
+different and none failed.** The last 21,019 were asked to a build that differs from version 0.1.1 only in
 how it treats one kind of database error. This is its longest run, 17,393 reads:
 
 | | Engine of today | BlooDust |
@@ -92,9 +97,10 @@ The site is private, so its raw data is not here: take this section as our word,
 
 ## What `dust` costs
 
-One row by key, one connection of `wrk` for 64 clients, everything on two shared cores: the engine alone answered about 24,000
-requests per second, a `dust` handler about 16,000. For that it runs the handler twice, keeps the request, and adds the
-session, the security headers and a random seed.
+One row by key over TCP, the same question to the engine alone and through [a handler of the framework](../bench/cost/main.blood). It runs the handler
+twice, keeps the request, and adds the session, the security headers and a random seed: about **9 µs** of its own time for each request. With two cores that was
+41,968 requests per second against 49,412, a sixth less. With one core and the lean loop, where the engine costs least, 20,798 against 31,429, a third less.
+Raw: [`framework-cost.txt`](../bench/results/framework-cost.txt), [`cpu-0.2.0.txt`](../bench/results/cpu-0.2.0.txt).
 
 ## Measure it yourself
 
@@ -106,12 +112,14 @@ git clone https://github.com/Makto94/bloodust && git clone https://github.com/yp
   podman build -t localhost/vortex:local -f vortex.dockerfile .)
 cd bloodust/bench
 ./compare.sh up && ./compare.sh build
-./compare.sh round 1 dust_unix_uring vortex_unix_7 axum_unix
-./compare.sh round 1 dust_tcp_uring blood_tcp pool_tcp
+./compare.sh round 1 json dust_unix_uring lean_unix_uring vortex_unix_7 axum_unix
+./compare.sh round 1 dust_tcp_uring lean_tcp_uring axum_tcp blood_tcp
 ./compare.sh checks dust_unix_uring
+PROGRAM=cost OUT=cost ./compare.sh build && URL="/db?id=4321" ./compare.sh round 1 dust_tcp_uring cost_tcp
 ./compare.sh down
 ```
 
 It needs Linux x86-64 with 6 cores, root and podman. On a kernel without that Ubuntu bug, also try
-vortex without our changes, over TCP (`vortex_7`): that number would be worth knowing. `URL="/queries?q=20"` changes the test. 
+vortex without our changes, over TCP (`vortex_7`): that number would be worth knowing. `URL="/queries?q=20"` changes the test.
 `one-sync-per-query.sh` says how to build the variant used against axum. `checks` compares 6,400 answers with the table.
+Save the lines of the rounds in a file: `python3 run/summary.py FILE` gives the medians and the ratios.

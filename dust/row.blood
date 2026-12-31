@@ -56,25 +56,25 @@ pub trait Row {
 
 impl Row for i64 {
     fn columns() -> str { "" }
-    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<i64>(a, row, at[0], "1")? }
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<i64>(a, row, at[0], a.name(0, at[0]))? }
 }
 
 impl Row for str {
     fn columns() -> str { "" }
-    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<str>(a, row, at[0], "1")? }
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<str>(a, row, at[0], a.name(0, at[0]))? }
 }
 
 impl Row for bool {
     fn columns() -> str { "" }
-    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<bool>(a, row, at[0], "1")? }
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<bool>(a, row, at[0], a.name(0, at[0]))? }
 }
 
 pub fn dust.internal.read_cell<T: Cell>(a: bloodust.Answers, row: u64, column: u64, name: str) -> T fails { Wrong } {
     match T.from_cell(a, row, column) {
         .Some(value) => value,
         .None => fail Wrong {
-            what: if a.cell(0, row, column) is .None { "column `$name` is NULL: its field must be an `Option`" }
-                else { "column `$name` does not hold what its field expects" }
+            what: if a.cell(0, row, column) is .None { "column `$name` is NULL: its field must be an `Option`, or use `coalesce` in the SQL" }
+                else { "column `$name` does not hold what its field expects: cast it in the SQL, as in `sum(cents)::bigint`, or read it as `str`" }
         },
     }
 }

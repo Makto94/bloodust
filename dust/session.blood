@@ -7,7 +7,8 @@ struct Word { name: str, value: str }
 @derive(std.Json)
 struct Saved { until: i64, words: Vec<Word> }
 
-struct Session { read: bool, changed: bool, words: Vec<Word> }
+/// `until` is when it ends, 0 for one that is not there yet.
+struct Session { read: bool, changed: bool, until: i64, words: Vec<Word> }
 
 fn cookie_name(safe: bool) -> str { if safe { "__Host-dust" } else { "dust" } }
 
@@ -17,7 +18,10 @@ fn Ctx.open_session(mut c: Ctx) {
     let .Some(signed) = c.cookie(cookie_name(c.safe_cookies)) else { return }
     let .Some(text) = http.Cookie.verify(std.bytes.of_str(c.secret), signed) else { return }
     let saved = std.json.decode<Saved>(text) ?? return
-    if saved.until > c.now { c.session.words = saved.words.clone() }
+    if saved.until > c.now {
+        c.session.words = saved.words.clone()
+        c.session.until = saved.until
+    }
 }
 
 /// A word of the session.
@@ -27,11 +31,17 @@ pub fn Ctx.recall(mut c: Ctx, name: str) -> Option<str> {
     .None
 }
 
-/// Keeps a word in the session, for [[Settings.session_days]] from now. A browser holds about 4,000 bytes, and this takes twice
+/// Keeps a word in the session, which from now lasts [[Settings.session_days]]. Nothing else makes it longer. A browser holds about 4,000 bytes, and this takes twice
 /// what you write. Whoever keeps an old cookie can send it again: put in it who somebody is, not what they have.
 pub fn Ctx.remember(mut c: Ctx, name: str, value: str) {
+    c.put_word(name, value)
+    c.session.until = c.now + c.keep_s
+}
+
+priv fn Ctx.put_word(mut c: Ctx, name: str, value: str) {
     c.forget(name)
     c.session.words.push(Word { name: name.clone(), value: value.clone() })
+    if c.session.until == 0 { c.session.until = c.now + c.keep_s }
 }
 
 /// Takes a word out of the session.
@@ -44,10 +54,10 @@ pub fn Ctx.forget(mut c: Ctx, name: str) {
 }
 
 /// Empties the session, as when somebody signs out.
-pub fn Ctx.forget_all(mut c: Ctx) { c.session = Session { read: true, changed: true, words: [] } }
+pub fn Ctx.forget_all(mut c: Ctx) { c.session = Session { read: true, changed: true, until: 0, words: [] } }
 
 /// Says `text` on the next page that calls [[Ctx.news]].
-pub fn Ctx.tell(mut c: Ctx, text: str) { c.remember("news", text) }
+pub fn Ctx.tell(mut c: Ctx, text: str) { c.put_word("news", text) }
 
 /// What [[Ctx.tell]] said, once.
 pub fn Ctx.news(mut c: Ctx) -> Option<str> {
@@ -61,10 +71,10 @@ fn Ctx.session_cookie(c: Ctx) -> Option<str> {
     if !c.session.changed { return .None }
     let gone = c.session.words.len() == 0
     let text = if gone { "" } else {
-        http.Cookie.sign(std.bytes.of_str(c.secret), std.json.encode(Saved { until: c.now + c.keep_s, words: c.session.words.clone() }))
+        http.Cookie.sign(std.bytes.of_str(c.secret), std.json.encode(Saved { until: c.session.until, words: c.session.words.clone() }))
     }
     http.Cookie.format(cookie_name(c.safe_cookies), text, http.CookieOptions {
-        secure: c.safe_cookies, max_age: .Some(if gone { 0 } else { c.keep_s.to_u64() }),
+        secure: c.safe_cookies, max_age: .Some(if gone { 0 } else { (c.session.until - c.now).to_u64() }),
     })
 }
 

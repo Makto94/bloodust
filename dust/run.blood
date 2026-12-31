@@ -42,6 +42,7 @@ priv fn obey(settings: Settings, word: str) needs { Site, System } fails { Wrong
         "migrate" => migrate_only(settings)?,
         "routes" => {
             for route in all_routes() { std.sys.Stdio.eprintln("${http.method_name(route.method)} ${route.pattern}") }
+            for name in all_jobs() { std.sys.Stdio.eprintln("job $name") }
         }
         _ => fail Wrong { what: "`$word` is not a command: serve, migrate, routes" },
     }

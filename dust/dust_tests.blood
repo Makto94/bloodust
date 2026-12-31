@@ -17,6 +17,9 @@ layer Garden: Site {
         r.post("/half") { c => try half(mut c) }
         r.post("/taken") { c => try taken(mut c) }
         r.post("/limited") { c => try limited(mut c) }
+        r.post("/form") { c => try form_of(mut c) }
+        r.get("/address") { c => .Ok(http.Response.text(200, c.address())) }
+        r.job("eat") { c => try eat_later(mut c) }
         r.get("/words/{size}") { c => try words_of(mut c) }
     }
     fn statements() -> Vec<str> { [FRUIT.clone(), EAT.clone()] }
@@ -63,6 +66,19 @@ fn taken(mut c: Ctx) -> http.Response fails { Stop } {
     c.later("mail", "a")
     if c.refusal(first)? is .Some(code) { return http.Response.text(200, "$code is known") }
     http.Response.text(200, "eaten")
+}
+
+@derive(http.Query)
+struct Ask { fruit: str, count: i64 }
+
+fn form_of(mut c: Ctx) -> http.Response fails { Stop } { http.Response.text(200, c.form<Ask>()?.fruit.clone()) }
+
+/// A job that repeats: once for each fruit, in its transaction.
+fn eat_later(mut c: Ctx) -> http.Response fails { Stop } {
+    c.hold()?
+    if c.run(EAT, [.Text(c.input.clone())])? == 0 { fail stop(404) }
+    c.later_in(60, "eat", c.input.clone())
+    done()
 }
 
 fn limited(mut c: Ctx) -> http.Response fails { Stop } {
@@ -174,5 +190,32 @@ test "what begins with a dot is not served, and neither is a large file" {
         assert files.len() == 1 && files[0].path == "a.css" && files[0].kind.starts_with("text/css")
         std.sys.Fs.write("pub/film", Vec.filled<u8>(2_097_153, 0))?
         assert (try load_files("pub")) is .Err(_)
+    }
+}
+
+test "a job has a handler, its input and its transaction, and can leave the next one" {
+    provide { Garden } {
+        let end = Trial.job("eat", "fig").changed(1).changed(1).run()
+        assert end.status == 204 && end.held && end.saved && end.asked[0].values == [bloodust.Value.Text("fig")]
+        assert end.asked[1].sql == ADD_JOB && end.asked[1].values[2] == bloodust.Value.Int(60)
+        assert !Trial.job("eat", "fig").changed(0).run().saved && Trial.job("nobody", "").run().why == "no handler"
+        // A page cannot call it.
+        assert Trial.post("/job", "").run().status == 404
+    }
+}
+
+test "a trial and the log say what is missing" {
+    provide { Garden } {
+        assert Trial.get("/fruit/fig").run().why == "the trial has no answer for: $FRUIT"
+        let end = Trial.post("/form", "fruit=fig").run()
+        assert end.status == 400 && end.why.contains("'count'")
+    }
+}
+
+test "the address is the one the nearest proxy wrote" {
+    provide { Garden } {
+        let from = "x-forwarded-for"
+        assert Trial.get("/address").run().body == "" && Trial.get("/address").header(from, "6.6.6.6, 1.2.3.4").run().body == "1.2.3.4"
+        assert Trial.get("/address").header(from, "6.6.6.6").header("X-Forwarded-For", "1.2.3.4").run().body == "1.2.3.4"
     }
 }

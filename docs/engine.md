@@ -88,7 +88,8 @@ Package {
 - When two transactions meet, PostgreSQL ends one (`40001`, `40P01`): the visitor gets 503 and nothing was written. The engine does not
   try again by itself, `dust` does. Under heavy contention that can be half of them: write `App.refused`, or lock with `FOR UPDATE`.
 - `App.refused` lets a handler answer a refusal by itself, or ask again: `q.keep` holds the request for it.
-- `q.work(name, input)` hands something slow to `App.work` on another thread (`Options.hands`, 1); `App.worked` gets the outcome.
+- `q.work(name, input)` hands something slow to `App.work` on another thread (`Options.hands`, 1); `App.worked` gets the outcome. `q.reckon`
+  is the same for what keeps a processor busy, on threads of its own (`Options.sum_hands`, 1): a slow service must not stop the passwords.
 - `App.beside` runs next to the reactors, for chores that repeat.
 - `App.trouble` gets a line for each request that failed because of a mistake, a missing table, a limit of time or a lost connection.
   Values that PostgreSQL refused (400, 409) are the visitor's business and are not told.

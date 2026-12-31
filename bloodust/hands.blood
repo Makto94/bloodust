@@ -4,45 +4,54 @@
 /// runs [[App.work]], and the request goes on in [[App.worked]].
 namespace bloodust
 
-struct Job { id: u64, name: str, input: str, due: u64 }
+struct Job { id: u64, name: str, input: str, due: u64, sum: bool }
 struct Done { id: u64, output: Option<str> }
 
 /// Where a reactor leaves work, and where it finds it done.
-struct Hands { wanted: std.sync.Channel<Job>, made: std.sync.Channel<Done> }
+struct Hands { wanted: std.sync.Channel<Job>, sums: std.sync.Channel<Job>, made: std.sync.Channel<Done> }
 
 /// A request that waits for work.
 struct Busy { id: u64, conn: http.ConnId, call: Call, kept: Option<Kept>, due: u64 }
 
-fn Hands.new(room: u64) -> Hands { Hands { wanted: std.sync.Channel.new<Job>(room), made: std.sync.Channel.new<Done>(room) } }
+fn Hands.new(room: u64) -> Hands { Hands { wanted: std.sync.Channel.new<Job>(room), sums: std.sync.Channel.new<Job>(room), made: std.sync.Channel.new<Done>(room) } }
 
 fn Hands.close(move h: Hands) {
-    let Hands { wanted, made } = move h
+    let Hands { wanted, sums, made } = move h
     wanted.release()
+    sums.release()
     made.release()
 }
 
 /// Runs [[App.work]] on what the reactor leaves, until it is cancelled.
-fn work_for(hands: Hands) needs { App, std.sys.Clock } {
+fn work_for(hands: Hands, sums: bool) needs { App, std.sys.Clock } {
     loop {
-        let job = hands.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let job = (if sums { next_of(hands.sums) } else { next_of(hands.wanted) }) ?? return
         if std.tasks.scope_cancelled() { return }
         if !job.is_wanted(std.sys.Clock.now()) { continue }
         if hands.made.send(Done { id: job.id, output: App.work(job.name, job.input) }) is .Err(_) { return }
     }
 }
 
+priv fn next_of(from: std.sync.Channel<Job>) -> Option<Job> { .Some(from.recv() catch { std.sync.ChannelClosed { .. } => return .None }) }
+
 /// Whether somebody still waits for it.
 fn Job.is_wanted(j: Job, now: u64) -> bool { now < j.due }
 
 /// Asks for `name` to be done with `input`, away from the reactor: [[App.worked]] gets the outcome. It is a round of its
 /// own: it replaces the questions asked in the same call. It needs [[Options.hands]].
-pub fn Questions.work(mut q: Questions, name: str, move input: str) { q.job = .Some(Job { id: 0, name: name.clone(), input, due: 0 }) }
+pub fn Questions.work(mut q: Questions, name: str, move input: str) { q.job = .Some(Job { id: 0, name: name.clone(), input, due: 0, sum: false }) }
+
+/// Like [[Questions.work]], for what keeps a processor busy and waits for nobody, such as checking a password. It has threads of its
+/// own, [[Options.sum_hands]]: a slow service must not keep people out.
+pub fn Questions.reckon(mut q: Questions, name: str, move input: str) { q.job = .Some(Job { id: 0, name: name.clone(), input, due: 0, sum: true }) }
 
 /// Writes down the work of a request. It leaves on the next turn.
 fn Shard.line_up_work(mut s: Shard, conn: http.ConnId, route: u32, move job: Job, pace: Pace, now: u64) {
     s.jobs_given += 1
     let id = s.jobs_given
-    s.errands.push_back(Job { id, name: move job.name, input: move job.input, due: now + pace.work_ms * 1_000_000 })
+    let sum = job.sum
+    let leaving = Job { id, name: move job.name, input: move job.input, due: now + pace.work_ms * 1_000_000, sum }
+    if sum { s.sums.push_back(move leaving) } else { s.errands.push_back(move leaving) }
     s.jobs.push(Busy {
         id, conn, due: now + pace.work_ms * 1_000_000, kept: s.questions.kept.take(),
         call: Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) },
@@ -69,17 +78,25 @@ fn Shard.turn_work(mut s: Shard, hands: Hands, pace: Pace, now: u64) -> bool nee
             moved = true
             let Busy { conn, call, .. } = s.jobs.swap_remove(at) ?? break
             s.waiting -= 1
-            s.fail_to(conn, call, .TimedOut, "", now)
+            s.fail_to(conn, call, .TimedOut, "its work waited behind other work, or took longer than `work_ms`: see `hands` and `sum_hands`", now)
         }
     }
-    while s.errands.pop_front() is .Some(job) {
-        // Nobody waits for it any more.
-        if s.place_of(job.id) is .None { continue }
-        match hands.wanted.try_send(move job) {
-            .Ok(_) => moved = true,
-            .Err(refused) => {
-                if move refused is .Full { item } { s.errands.push_front(move item) }
-                break
+    if hand_out(mut s.errands, hands.wanted, s.jobs) { moved = true }
+    if hand_out(mut s.sums, hands.sums, s.jobs) { moved = true }
+    moved
+}
+
+/// Passes on what fits, in order, and forgets what nobody waits for any more.
+priv fn hand_out(mut line: std.VecDeque<Job>, to: std.sync.Channel<Job>, jobs: Vec<Busy>) -> bool {
+    let moved = false
+    while line.pop_front() is .Some(job) {
+        if jobs.any({ busy => busy.id == job.id }) {
+            match to.try_send(move job) {
+                .Ok(_) => moved = true,
+                .Err(refused) => {
+                    if move refused is .Full { item } { line.push_front(move item) }
+                    break
+                }
             }
         }
     }

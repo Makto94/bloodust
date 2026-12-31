@@ -28,13 +28,15 @@ pub shareable service App {
     /// One line for the log: a connection that ended and why, a request that failed and was not refused for its own values, a worker
     /// that fell. The engine goes on by itself.
     fn trouble(what: str) -> ();
+    /// How the log calls a route.
+    fn route_name(route: u32) -> str { "route $route" }
     /// A route that needs no database.
     fn inline(req: http.Request) -> http.Response;
     /// PostgreSQL refused a question, and nothing of its round was written; a held request lost its whole transaction.
     /// Without this, [[App.failed]] answers. It may ask again: a held request then starts a new transaction.
     fn refused(call: Call, failure: Failure, mut _q: Questions) -> Next {
         if failure is .Refused { code, message } && plain_failure(failure).status != 400 && plain_failure(failure).status != 409 {
-            App.trouble("route ${call.route}: PostgreSQL refused: ${on_one_line(message)} ($code)")
+            App.trouble("${App.route_name(call.route)}: PostgreSQL refused: ${on_one_line(message)} ($code)")
         }
         .Reply(App.failed(call, failure))
     }
@@ -46,7 +48,7 @@ pub shareable service App {
     fn beside() {}
     /// The work is done: answer, or ask.
     fn worked(call: Call, _output: Option<str>, mut _q: Questions) -> Next {
-        App.trouble("route ${call.route}: the work is done, and `App.worked` is not written")
+        App.trouble("${App.route_name(call.route)}: the work is done, and `App.worked` is not written")
         .Reply(App.failed(call, .Misasked))
     }
 }
@@ -105,6 +107,8 @@ pub struct Options {
     pub held_links: u64 = 2,
     /// Threads per reactor for [[App.work]], and how long a request waits for one.
     pub hands: u64 = 1,
+    /// Threads of each reactor for [[Questions.reckon]].
+    pub sum_hands: u64 = 1,
     pub work_ms: u64 = 10_000,
     /// How long a connection may take to be ready.
     pub connect_ms: u64 = 2000,
@@ -131,7 +135,7 @@ pub struct Options {
 fn Options.problem(o: Options) -> Option<str> {
     if o.workers > 256 { return .Some("workers must be at most 256") }
     if o.reactors == 0 || o.links == 0 { return .Some("reactors and links must be at least 1") }
-    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 || o.held_links > 1024 || o.hands > 1024 { return .Some("reactors, links, slow_links, held_links and hands must be at most 1024") }
+    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 || o.held_links > 1024 || o.hands > 1024 || o.sum_hands > 1024 { return .Some("reactors, links, slow_links, held_links, hands and sum_hands must be at most 1024") }
     // PostgreSQL's own limit for `statement_timeout`, where 0 would mean no limit at all.
     for ms in [o.timeout_ms, o.slow_timeout_ms, o.connect_ms, o.work_ms] {
         if ms == 0 || ms > 2_147_483_647 { return .Some("timeout_ms, slow_timeout_ms, connect_ms and work_ms must be from 1 to 2147483647") }
@@ -250,20 +254,22 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     defer dialer.close()
     scope {
         let dialing = fork { dial_all(target, options.roots_pem, dialer, options.links + options.slow_links + options.held_links) }
-        let working = fork { work_all(dialer.hands, options.hands) }
+        let working = fork { work_all(dialer.hands, false, options.hands) }
+        let reckoning = fork { work_all(dialer.hands, true, options.sum_hands) }
         let outcome = try run_loop(move shard, target, options, dialer, stop, over)
         std.tasks.Task.cancel(move dialing)
         std.tasks.Task.cancel(move working)
+        std.tasks.Task.cancel(move reckoning)
         outcome?
     }
 }
 
-priv fn work_all(hands: Hands, more: u64) needs { App, std.sys.Clock, std.tasks.Tasks } {
+priv fn work_all(hands: Hands, sums: bool, more: u64) needs { App, std.sys.Clock, std.tasks.Tasks } {
     if more == 0 { return }
-    if more == 1 { return work_for(hands) }
+    if more == 1 { return work_for(hands, sums) }
     scope {
-        let other = fork { work_for(hands) }
-        work_all(hands, more - 1)
+        let other = fork { work_for(hands, sums) }
+        work_all(hands, sums, more - 1)
         other.join_ok()
     }
 }

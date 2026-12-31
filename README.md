@@ -49,13 +49,13 @@ a job, JSON.
 | **Rows** | `@derive(dust.Row)` fills a struct by the names of the columns. `c.one<Book>(SQL, [.Int(id)])?`, `c.maybe`, `c.all`, `c.run` |
 | **Fewer trips** | `c.ask` does not wait: what is asked in a row leaves together, in one trip |
 | **Transactions** | `c.hold()?` and `c.hold_serializable()?`. A return saves, `fail` undoes, and the visitor gets a yes only after PostgreSQL has confirmed. When two transactions meet, the one that loses starts again by itself |
-| **Migrations** | steps written in the program, run at the start or with `your-program migrate`; two servers take turns, and a step that changed after it ran stops the start |
+| **Migrations** | steps written in the program, run at the start or with `your-program migrate`; two servers take turns, and a step that changed after it ran stops the start. `-- alone` is for `CREATE INDEX CONCURRENTLY` |
 | **Sessions** | signed cookies: `c.remember("reader", id)`, `c.recall`, `c.tell` for a message on the next page |
 | **Passwords** | Argon2id away from the threads that serve; an unknown name takes as long as a wrong password |
 | **Forms** | `c.field("title")`, `c.form<T>()?`, `c.query<T>()?`, `c.json<T>()?`. What another site sends is refused |
 | **Pages** | Blood's `html"..."`, which escapes what people typed. A strict `Content-Security-Policy` from the start |
-| **Jobs** | `c.later(name, input)` is saved with the transaction: if that is undone the job never was. It is tried again when it fails |
-| **Work** | `c.work(name, input)?` runs something slow, such as a call to another service, on another thread |
+| **Jobs** | `c.later("remind", input)`, or `c.later_in(seconds, ..)`, is saved with the transaction: if that is undone the job never was. `r.job("remind")` gives it a handler like that of a page, with questions and transactions. It is tried again when it fails, up to 12 times in about six hours. One that leaves itself again repeats |
+| **Work** | `c.work(name, input)?` runs something slow, such as a call to another service, on another thread. Passwords have threads of their own |
 | **Limits** | `c.limit("enter $name", 10, 60)?` counts in PostgreSQL, so for all your servers together |
 | **Tests** | `dust.Trial` runs a handler without a server and without a database: you say what PostgreSQL answers |
 | **Running it** | worker processes that come back after a bug, a health page, a clean stop, logs of what was slow or failed, static files, TLS to PostgreSQL |
@@ -124,19 +124,22 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
   least 1. By default that is 5, and 10 with `WORKERS=2`. Connect directly: PgBouncer in its usual configuration refuses it.
 - A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
   first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop takes up to 6 seconds and answers whoever is waiting; a job that is running is cut 9 seconds
-  after the stop when there are workers, and done again later.
+  after the stop when there are workers, and done again later. Without workers the stop waits for the end of the job.
 - The version before can be started again after a migration, as long as its statements still work.
-- A password costs about 50 ms of a processor. One thread checks them, 20 a second: more are 504, for everybody. Limit attempts by address too, as
-  the example does, and raise `hands` if many people enter together.
+- A password costs about 50 ms of a processor. One thread checks them, about 20 a second (`sum_hands`): more are 504, for everybody. Limit who enters **and** who joins, by
+  address and in all, as the example does.
+- `c.work` has one thread too (`hands`): calls of 3 seconds pass one at a time. Work that has begun is finished also when its visitor has had a 504,
+  so let the other service refuse the same payment twice.
+- A job with a bug ends its process at each try, and the log says its number: `DELETE FROM dust_job WHERE id = ...`.
 - For a database on another machine use `sslmode=verify-full`. `prefer`, the default, accepts one without TLS.
 
 ## What to know before you choose it
 
 - **A handler starts again for every trip**, so one that asks in a loop does the work of the earlier rounds again. Ask together
   what can go together. After 100 trips it is stopped.
-- **A session cannot be taken back** before it expires: the cookie holds it. Whoever needs to sign people out keeps a number in the
+- **A session cannot be taken back** before it expires, `session_days` after the last `c.remember`: the cookie holds it. Whoever needs to sign people out keeps a number in the
   table and compares it. The visitor can read what is inside.
-- **A job may be done twice** if the server, or its connection to PostgreSQL, ends in the middle. Each process does one at a time.
+- **A job may be done twice** if the server, or its connection to PostgreSQL, ends in the middle; what it writes in PostgreSQL after `c.hold()?` is not. Each process does one at a time.
 - Files under `/static/` are at most 2 MiB each: they are kept in memory. Let the proxy serve larger ones.
 - A slow query holds back the ones behind it on the same connection: set `slow_links` and call
   `c.take_your_time()` first.

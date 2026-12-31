@@ -8,6 +8,7 @@ pub const OID_INT4: u32 = 23
 
 /// One parameter. Integers travel in binary when the statement expects an integer, everything else as text,
 /// so PostgreSQL parses dates, numerics and enums by its own rules.
+@derive(Eq)
 pub enum Value {
     Null,
     Int(i64),

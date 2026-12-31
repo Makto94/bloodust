@@ -108,6 +108,43 @@ pub fn Answers.made(columns: [str], rows: [Vec<Option<str>>]) -> Answers {
     made
 }
 
+/// What a connection of `pkg/pg` returned, as if one of ours had: for work beside the reactors.
+pub fn Answers.of(found: pg.QueryResult) -> Answers {
+    let made = Answers.nothing()
+    let known = Statement { params: Vec.new(), columns: Vec.new() }
+    for field in found.fields {
+        // Numbers come as text here.
+        known.columns.push(if kind_of(field.type_oid) == .Bytes { .Bytes } else { .Text })
+        known.names.push(field.name.clone())
+    }
+    let binary: Vec<bool> = []
+    for field in found.fields { binary.push(field.format == 0 && kind_of(field.type_oid) == .Bytes) }
+    made.known.push(move known)
+    made.parts.push(Part { statement: 0, first: 0, changed: std.num.max<i64>(found.rows_affected, found.rows.len().to_i64()).to_u64() })
+    for row in found.rows {
+        let at = made.data.len()
+        made.data.push_u16_be(row.len().to_u16())
+        for i in 0..row.len() {
+            let .Some(cell) = row[i] else {
+                made.data.push_u32_be(std.u32.MAX)
+                continue
+            }
+            // `bytea` as text is `\x` and hexadecimal digits.
+            let bytes = if binary[i] && cell.len() >= 2 { std.enc.hex_decode_vec(std.text.from_utf8_slice(cell[2..cell.len()]) ?? "") ?? [] } else { cell.clone() }
+            made.data.push_u32_be(bytes.len().to_u32())
+            made.data.push_bytes(bytes)
+        }
+        made.rows.push(Span { at, size: made.data.len() - at })
+    }
+    made
+}
+
+/// The name of a column.
+pub fn Answers.name(a: Answers, part: u64, column: u64) -> str {
+    if part >= a.parts.len() { return "" }
+    a.known[a.parts[part].statement.to_u64()].names.get_cloned(column) ?? ""
+}
+
 /// How many columns the rows of question `part` have, and where the one called `name` is.
 pub fn Answers.width(a: Answers, part: u64) -> u64 { if part < a.parts.len() { a.known[a.parts[part].statement.to_u64()].columns.len() } else { 0 } }
 

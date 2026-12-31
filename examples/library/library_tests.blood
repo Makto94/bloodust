@@ -21,7 +21,7 @@ test "the last copy is lent once" {
     provide { std.sys.Host, Library } {
         let shelf: [Vec<Option<str>>] = [[.Some("Emma"), .Some("1")]]
         let free = dust.Trial.post("/books/3/borrow", "").knows("reader", "7").told(["title", "copies"], shelf).told(["count"], [[.Some("0")]])
-            .changed(1).changed(1).run()
+            .changed(1).changed(1).changed(1).run()
         assert free.status == 303 && free.held && free.saved && free.asked[2].sql == LEND && free.knows("news") == .Some("“Emma” is yours.")
         let lent = dust.Trial.post("/books/3/borrow", "").knows("reader", "7").told(["title", "copies"], shelf).told(["count"], [[.Some("1")]]).run()
         assert lent.status == 303 && lent.asked.len() == 2 && lent.knows("news") == .Some("“Emma” is all lent.")
@@ -42,11 +42,21 @@ test "what does not exist, does not fit or comes from elsewhere is refused" {
 test "a taken name is told, and another refusal is not hidden" {
     provide { std.sys.Host, Library } {
         let form = "name=ada&password=long+enough+it+is"
-        let taken = dust.Trial.post("/join", form).did(.Some("hash")).refused("23505").run()
+        let one: [Vec<Option<str>>] = [[.Some("1")]]
+        let taken = dust.Trial.post("/join", form).told(["hits"], one).told(["hits"], one).did(.Some("hash")).refused("23505").run()
         assert taken.status == 303 && taken.knows("news") == .Some("Somebody has that name already.") && taken.knows("reader") is .None
-        assert dust.Trial.post("/join", form).did(.Some("hash")).refused("23514").run().status == 400
-        let wrong = dust.Trial.post("/enter", form).told(["hits"], [[.Some("1")]]).told(["id", "password"], []).did(.None).run()
+        assert dust.Trial.post("/join", form).told(["hits"], one).told(["hits"], one).did(.Some("hash")).refused("23514").run().status == 400
+        let wrong = dust.Trial.post("/enter", form).told(["hits"], one).told(["hits"], one).told(["hits"], one).told(["id", "password"], []).did(.None).run()
         assert wrong.status == 303 && wrong.knows("reader") is .None
         assert dust.Trial.post("/enter", form).told(["hits"], [[.Some("11")]]).run().status == 429
+    }
+}
+
+test "a reader is reminded of a book that is still out" {
+    provide { std.sys.Host, Library } {
+        let sent = dust.Trial.job("remind", "3 7").told(["title"], [[.Some("Emma")]]).did(.Some("")).run()
+        assert sent.status == 204 && sent.asked[1].sql == "mail"
+        assert dust.Trial.job("remind", "3 7").told(["title"], []).run().asked.len() == 1
+        assert !dust.Trial.job("remind", "3 7").told(["title"], [[.Some("Emma")]]).did(.None).run().saved
     }
 }

@@ -14,34 +14,34 @@ priv const TAKE: str = """
     UPDATE dust_job SET tries = tries + 1, due = now() + least(interval '10 seconds' * 2 ^ tries, interval '1 day')
     WHERE id = $$1::text::bigint AND due <= now() RETURNING name, input, tries
     """
-priv const DONE: str = "DELETE FROM dust_job WHERE id = $$1::text::bigint"
+const DONE: str = "DELETE FROM dust_job WHERE id = $$1::text::bigint"
 
 /// PostgreSQL that says nothing for this long is not there any more, whatever the network believes.
 priv const SILENCE_NS: u64 = 30_000_000_000
 
 /// What is known of the jobs from outside: since when PostgreSQL is being waited for, 0 while it is not, and the jobs that are done
 /// while it went away before it could be told.
-struct Seen { since: u64, done: Vec<str> }
+/// `told` is the last trouble that the log has, and `told_at` when it got it.
+struct Seen { since: u64, done: Vec<str>, told: str, told_at: u64 }
 
-fn do_jobs(database: pg.Config) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
-    let watch = std.sync.Shared.new_mutex<Seen>(Seen { since: 0, done: [] })
+fn do_jobs(database: pg.Config, rules: Rules) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
+    let watch = std.sync.Shared.new_mutex<Seen>(Seen { since: 0, done: [], told: "", told_at: 0 })
     defer watch.release_mutex()
     while !std.tasks.scope_cancelled() {
-        // PostgreSQL may be away: the reactors say so already.
-        watch_jobs(database, watch)
+        watch_jobs(database, rules, watch)
         if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(2)) }
     }
 }
 
 /// Works through one connection, and gives it up when it has been silent for too long.
-priv fn watch_jobs(database: pg.Config, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
+priv fn watch_jobs(database: pg.Config, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
     std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = 0 })
     let ended = std.sync.WaitFlag.new()
     defer ended.close()
     scope {
         let working = fork {
             defer ended.notify_all()
-            do_jobs_on(database, watch) ?? ()
+            if (try do_jobs_on(database, rules, watch)) is .Err(e) { complain(e, watch) }
         }
         loop {
             if ended.wait_timeout(1_000_000_000) { return working.join_ok() }
@@ -55,15 +55,35 @@ priv fn watch_jobs(database: pg.Config, watch: std.sync.Shared<std.sync.Mutex<Se
     }
 }
 
-priv fn do_jobs_on(database: pg.Config, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
+/// Once a minute while it stays the same.
+priv fn complain(e: pg.Error, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { std.sys.Stdio, std.sys.Clock } {
+    let what = bloodust.explain(e, "")
+    let now = std.sys.Clock.now()
+    let same = what.clone()
+    let new = std.sync.Shared.with_mutex<Seen, bool>(watch, |mut s: Seen| -> bool {
+        let new = s.told != same || now - s.told_at > 60_000_000_000
+        if new {
+            s.told = same
+            s.told_at = now
+        }
+        new
+    })
+    if new { std.sys.Stdio.eprintln("dust: no jobs are done now: PostgreSQL: $what") }
+}
+
+priv fn do_jobs_on(database: pg.Config, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = now })
     let conn = pg.connect(database)?
-    let ended = try work_through(mut conn, watch)
+    let ended = try work_through(mut conn, rules, watch)
     conn.close()
     ended?
 }
 
-priv fn work_through(mut conn: pg.Conn, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
+priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
     let swept: u64 = 0
+    let handled = all_jobs()
+    let _ = tell(mut conn, JOB_STATEMENT, [], watch)?
     let done = std.sync.Shared.with_mutex<Seen, Vec<str>>(watch, |mut s: Seen| -> Vec<str> { s.done.clone() })
     for id in done { delete(mut conn, id, watch)? }
     while !std.tasks.scope_cancelled() {
@@ -82,9 +102,15 @@ priv fn work_through(mut conn: pg.Conn, watch: std.sync.Shared<std.sync.Mutex<Se
             if taken.rows.len() > 0 {
                 did = true
                 let name = cell(taken, 0)
-                if Site.work(name, cell(taken, 1)) is .Some(_) {
-                    delete(mut conn, id, watch)?
-                } else { std.sys.Stdio.eprintln("dust: job $id `$name` gave up, try ${cell(taken, 2)} of $TRIES") }
+                let tries = cell(taken, 2)
+                // One that ends the process leaves no other trace.
+                if tries != "1" { std.sys.Stdio.eprintln("dust: job $id `$name`: try $tries of $TRIES") }
+                let gave_up: Option<str> = if handled.contains(name) { run_job(mut conn, id, name, cell(taken, 1), rules, watch)? }
+                    else if Site.work(name, cell(taken, 1)) is .Some(_) {
+                        delete(mut conn, id, watch)?
+                        .None
+                    } else { .Some("`work` returned nothing") }
+                if gave_up is .Some(why) { std.sys.Stdio.eprintln("dust: job $id `$name` gave up, try $tries of $TRIES: $why") }
             }
             let _ = say(mut conn, UNLOCK, id, 6, watch)?
         }
@@ -93,7 +119,7 @@ priv fn work_through(mut conn: pg.Conn, watch: std.sync.Shared<std.sync.Mutex<Se
 }
 
 /// The job is done: if PostgreSQL cannot be told now, the next connection tells it first.
-priv fn delete(mut conn: pg.Conn, id: str, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Dial } fails { pg.Error } {
+fn delete(mut conn: pg.Conn, id: str, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Dial } fails { pg.Error } {
     let doing = id.clone()
     std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.done = [doing] })
     let _ = say(mut conn, DONE, id, 1, watch)?
@@ -102,9 +128,18 @@ priv fn delete(mut conn: pg.Conn, id: str, watch: std.sync.Shared<std.sync.Mutex
 
 /// One statement with one value.
 priv fn say(mut conn: pg.Conn, sql: str, value: str, name: u64, watch: std.sync.Shared<std.sync.Mutex<Seen>>) -> pg.QueryResult needs { Dial } fails { pg.Error } {
+    ask_pg(mut conn, sql, [pg.Param.text(value)], name, watch)?
+}
+
+/// Any statement, of an application too.
+fn tell(mut conn: pg.Conn, sql: str, params: [pg.Param], watch: std.sync.Shared<std.sync.Mutex<Seen>>) -> pg.QueryResult needs { Dial } fails { pg.Error } {
+    ask_pg(mut conn, sql, params, 0, watch)?
+}
+
+priv fn ask_pg(mut conn: pg.Conn, sql: str, params: [pg.Param], name: u64, watch: std.sync.Shared<std.sync.Mutex<Seen>>) -> pg.QueryResult needs { Dial } fails { pg.Error } {
     let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = now })
-    let answer = try conn.query(sql, [pg.Param.text(value)], name, .Auto)
+    let answer = try conn.query(sql, params, name, .Auto)
     std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = 0 })
     (move answer)?
 }

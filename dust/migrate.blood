@@ -7,6 +7,11 @@ bundle Dial = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.R
 /// that may run twice if the server dies in the middle.
 priv const ALONE: str = "-- alone"
 
+priv const BROKEN: str = """
+    SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE NOT i.indisvalid AND position(lower(c.relname) IN lower($$1)) > 0
+    """
+
 priv const OWN: str = """
     CREATE TABLE IF NOT EXISTS dust_step (step int PRIMARY KEY, hash text NOT NULL, ran timestamptz NOT NULL DEFAULT now());
     CREATE UNLOGGED TABLE IF NOT EXISTS dust_hit (key text PRIMARY KEY, slot bigint NOT NULL, hits bigint NOT NULL, ends timestamptz NOT NULL);
@@ -29,9 +34,15 @@ fn migrate(database: pg.Config, steps: Vec<str>) needs { Dial, std.sys.Stdio } f
 }
 
 /// How many steps it ran, and how many the database had before.
-priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Wrong } {
+priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { Dial } fails { Wrong } {
     // The lock goes with the connection.
-    let _ = conn.simple_query("SET client_min_messages = warning; SELECT pg_advisory_lock(4918402)") catch { e => fail told(e) }
+    let _ = conn.simple_query("SET client_min_messages = warning") catch { e => fail told(e) }
+    // Asked again and again: one who waits inside a statement blocks `CREATE INDEX CONCURRENTLY`.
+    loop {
+        let got = conn.simple_query("SELECT pg_try_advisory_lock(4918402)") catch { e => fail told(e) }
+        if text_of(got[0].rows[0][0]) == "t" { break }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
     let _ = conn.simple_query("BEGIN; $OWN COMMIT") catch { e => fail told(e) }
     let known = conn.simple_query("SELECT step, hash FROM dust_step ORDER BY step") catch { e => fail told(e) }
     let rows = known[known.len() - 1].rows.len()
@@ -44,7 +55,9 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { std
         }
         let mark = "INSERT INTO dust_step (step, hash) VALUES (${i + 1}, '$hash')"
         if steps[i].trim().starts_with(ALONE) {
+            no_broken_index(mut conn, i, steps[i])?
             let _ = conn.simple_query(steps[i]) catch { e => fail Wrong { what: "step ${i + 1}: ${bloodust.explain(e, steps[i])}" } }
+            no_broken_index(mut conn, i, steps[i])?
             let _ = conn.simple_query(mark) catch { e => fail told(e) }
         } else {
             let _ = conn.simple_query("BEGIN; ${steps[i]}\n; $mark; COMMIT") catch {
@@ -54,6 +67,14 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { std
         ran += 1
     }
     (ran, rows)
+}
+
+/// `CREATE INDEX CONCURRENTLY` that fails leaves an index that holds nothing back, and `IF NOT EXISTS` then takes it for a good one.
+priv fn no_broken_index(mut conn: pg.Conn, i: u64, step: str) needs { Dial } fails { Wrong } {
+    let found = conn.query(BROKEN, [pg.Param.text(step)], 0, .Auto) catch { e => fail told(e) }
+    if found.rows.len() == 0 { return }
+    let name = text_of(found.rows[0][0])
+    fail Wrong { what: "step ${i + 1}: an earlier try left the index `$name` unfinished. Run `DROP INDEX CONCURRENTLY $name`, put right what stopped it, such as two equal rows, and start again" }
 }
 
 /// A cell of `pg`, empty when it is NULL.

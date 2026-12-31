@@ -13,9 +13,13 @@ const LOCK: str = "SELECT title, copies FROM book WHERE id = $$1 FOR UPDATE"
 const LENT: str = "SELECT count(*) FROM loan WHERE book = $$1"
 const LEND: str = "INSERT INTO loan (book, reader) VALUES ($$1, $$2)"
 const GIVE_BACK: str = "DELETE FROM loan WHERE book = $$1 AND reader = $$2"
+/// Not one that was brought back and lent again.
+const STILL_LENT: str = """
+    SELECT title FROM loan JOIN book ON book.id = loan.book WHERE book = $$1::text::bigint AND reader = $$2::text::bigint AND since < now() - interval '13 days'
+    """
 
 fn all_statements() -> Vec<str> {
-    [BOOKS.clone(), READER.clone(), BY_NAME.clone(), JOIN.clone(), ADD.clone(), LOCK.clone(), LENT.clone(), LEND.clone(), GIVE_BACK.clone()]
+    [BOOKS.clone(), READER.clone(), BY_NAME.clone(), JOIN.clone(), ADD.clone(), LOCK.clone(), LENT.clone(), LEND.clone(), GIVE_BACK.clone(), STILL_LENT.clone()]
 }
 
 fn all_steps() -> Vec<str> {

@@ -22,7 +22,7 @@ pub fn stop(status: u16) -> Stop { .No { status, why: "" } }
 pub fn answer(move response: http.Response) -> Stop { .Answer(move response) }
 
 /// What a handler wants done before it can go on.
-enum Want { Ask { sql: str, values: Vec<bloodust.Value> }, Work { name: str, input: str } }
+enum Want { Ask { sql: str, values: Vec<bloodust.Value> }, Work { name: str, input: str, sum: bool } }
 
 @derive(Copy, Eq)
 enum Hold { No, Plain, Serializable }
@@ -35,6 +35,8 @@ pub struct Ctx {
     pub req: http.Request,
     /// Seconds since 1970, the same in the whole request.
     pub now: i64,
+    /// In the handler of a job, what [[Ctx.later]] was given. Empty elsewhere.
+    pub input: str,
     said: Vec<bloodust.Said>,
     /// How many questions this run has asked: `said` answers the first ones, `wants` holds the others.
     at: u64,
@@ -83,7 +85,7 @@ fn piece_of(req: http.Request, at: u64) -> Option<str> {
 /// The query string as a struct with `@derive(http.Query)`. 400 when it does not fit.
 pub fn Ctx.query<T: http.Query>(c: Ctx) -> T fails { Stop } {
     let text = std.text.from_utf8_slice(c.req.query()) ?? fail stop(400)
-    T.from_query(text) catch { _ => fail stop(400) }
+    T.from_query(text) catch { e => fail .No { status: 400, why: "query: ${e.describe()}" } }
 }
 
 /// The fields of an HTML form, in order.
@@ -101,7 +103,7 @@ pub fn Ctx.field(c: Ctx, name: str) -> str {
 /// An HTML form as a struct with `@derive(http.Query)`. 400 when it does not fit.
 pub fn Ctx.form<T: http.Query>(c: Ctx) -> T fails { Stop } {
     let fields = c.fields()
-    T.from_query_pairs(fields) catch { _ => fail stop(400) }
+    T.from_query_pairs(fields) catch { e => fail .No { status: 400, why: "form: ${e.describe()}" } }
 }
 
 /// A JSON body. 422 when it does not fit.
@@ -125,8 +127,16 @@ pub fn to(path: str) -> http.Response {
 /// The address of the visitor, as the proxy in front wrote it: the last one of `X-Forwarded-For`. Empty without a proxy, and then
 /// anybody can write there what they like.
 pub fn Ctx.address(c: Ctx) -> str {
-    let all = c.req.header("x-forwarded-for") ?? return ""
-    let parts = all.split(",")
+    let head = c.req.head().headers
+    let bytes = c.req.rx.view_of()
+    let lines = std.text.from_utf8_slice(bytes[head.off.to_u64()..head.off.to_u64() + head.len.to_u64()]) ?? return ""
+    let last = ""
+    // A proxy may add a line of its own under the one that the visitor wrote.
+    for line in lines.split("\r\n") {
+        let at = line.find(":") ?? continue
+        if line[0..at].clone().eq_ignore_ascii_case("x-forwarded-for") { last = line[at + 1..line.len()].clone() }
+    }
+    let parts = last.split(",")
     parts[parts.len() - 1].trim().clone()
 }
 

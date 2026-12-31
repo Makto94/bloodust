@@ -9,13 +9,13 @@
 namespace dust
 
 /// A request to try, and the answers it will get, in order.
-pub struct Trial { method: str, path: str, headers: str, body: str, words: Vec<Word>, said: Vec<bloodust.Said>, now: i64 }
+pub struct Trial { method: str, path: str, headers: str, body: str, words: Vec<Word>, said: Vec<bloodust.Said>, now: i64, job: Option<(str, str)> }
 
 pub struct Asked { pub sql: str, pub values: Vec<bloodust.Value> }
 
 /// How it ended.
 pub struct End {
-    /// 0 when it was still waiting for an answer that the trial did not have.
+    /// 0 when it was still waiting for an answer that the trial did not have: `why` says which.
     pub status: u16,
     pub headers: str,
     pub body: str,
@@ -34,7 +34,7 @@ pub struct End {
 priv const SECRET: str = "a secret for tests, long as it must be"
 
 pub fn Trial.new(method: str, path: str) -> Trial {
-    Trial { method: method.clone(), path: path.clone(), headers: "", body: "", words: [], said: [], now: 1_800_000_000 }
+    Trial { method: method.clone(), path: path.clone(), headers: "", body: "", words: [], said: [], now: 1_800_000_000, job: .None }
 }
 
 pub fn Trial.get(path: str) -> Trial { Trial.new("GET", path) }
@@ -43,6 +43,13 @@ pub fn Trial.get(path: str) -> Trial { Trial.new("GET", path) }
 pub fn Trial.post(path: str, form: str) -> Trial {
     let t = Trial.new("POST", path).header("content-type", "application/x-www-form-urlencoded")
     t.body = form.clone()
+    t
+}
+
+/// The job `name` with its input: its handler, not [[Site.work]]. The status is 204 when it is done.
+pub fn Trial.job(name: str, input: str) -> Trial {
+    let t = Trial.new("POST", "/job")
+    t.job = .Some((name.clone(), input.clone()))
     t
 }
 
@@ -119,7 +126,8 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
     }
     raw.push("content-length: ${t.body.len()}\r\n\r\n${t.body}")
     let router = router_of() ?? return end.with("two routes want the same path")
-    match bloodust.request_of(router, raw) {
+    let sent: Result<http.Request, http.Response> = if t.job is .Some(_) { if job_request() is .Some(req) { .Ok(move req) } else { .Err(Site.oops(500)) } } else { bloodust.request_of(router, raw) }
+    match move sent {
         .Err(refused) => end.takes(refused),
         .Ok(req) => {
             if !is_ours(req, []) { return end.with("sent by another site").takes(Site.oops(403)) }
@@ -129,8 +137,13 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
             let said: Vec<bloodust.Said> = []
             let given: u64 = 0
             loop {
-                let r = Routes { want: .Some(req.route_id().to_u64()), at: 0, all: [], ended: .None,
-                    ctx: .Some(new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)) }
+                let ctx = new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)
+                let job: Option<str> = .None
+                if t.job is .Some((name, input)) {
+                    job = .Some(name.clone())
+                    ctx.input = input.clone()
+                }
+                let r = Routes { want: if job is .Some(_) { .None } else { .Some(req.route_id().to_u64()) }, job, at: 0, all: [], jobs: [], ended: .None, ctx: .Some(move ctx) }
                 Site.routes(mut r)
                 let Routes { ctx, ended, .. } = move r
                 let .Some(told) = move ended else { return end.with("no handler") }
@@ -158,7 +171,7 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
                                     if !known.contains(sql) { end.why = "not in `statements`: $sql" }
                                     end.asked.push(Asked { sql: sql.clone(), values: values.clone() })
                                 }
-                                .Work { name, input } => end.asked.push(Asked { sql: name.clone(), values: [.Text(input.clone())] }),
+                                .Work { name, input, .. } => end.asked.push(Asked { sql: name.clone(), values: [.Text(input.clone())] }),
                             }
                             if no is .None && given < t.said.len() {
                                 if t.said[given] is .Refused(why) { no = .Some(why.clone()) }
@@ -167,7 +180,10 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
                             }
                         }
                         if no is .Some(why) { for _ in 0..many { said.push(.Refused(why.clone())) } }
-                        else if trip.len() < many { return end } else { for each in trip { said.push(each.clone()) } }
+                        else if trip.len() < many {
+                            if end.why.len() == 0 { end.why = "the trial has no answer for: ${end.asked[end.asked.len() - many + trip.len()].sql}" }
+                            return end
+                        } else { for each in trip { said.push(each.clone()) } }
                         if end.why.len() > 0 { return end }
                     }
                 }

@@ -22,8 +22,10 @@ struct Shard {
     /// Work handed over, and what has not left yet: see `hands.blood`.
     jobs: Vec<Busy>,
     errands: std.VecDeque<Job>,
+    sums: std.VecDeque<Job>,
     jobs_given: u64,
     has_hands: bool,
+    has_sums: bool,
     /// Answers that needed no database, waiting for the end of the turn.
     ready: Vec<http.OffloadResult<http.Outcome>>,
     waiting: u64,
@@ -39,13 +41,13 @@ fn Shard.new(options: Options) -> Shard {
     for _ in 0..options.slow_links { all.push(Link.new(options.slow_timeout_ms, false)) }
     let held_from = all.len()
     for _ in 0..options.held_links { all.push(Link.new(options.timeout_ms, true)) }
-    Shard { links: all, held_from, line: std.VecDeque.new<Held>(), questions: Questions.new([]), jobs: Vec.new(), errands: std.VecDeque.new<Job>(), jobs_given: 0,
-        has_hands: options.hands > 0, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 }
+    Shard { links: all, held_from, line: std.VecDeque.new<Held>(), questions: Questions.new([]), jobs: Vec.new(), errands: std.VecDeque.new<Job>(), sums: std.VecDeque.new<Job>(), jobs_given: 0,
+        has_hands: options.hands > 0, has_sums: options.sum_hands > 0, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 }
 }
 
 /// A stand-in that owns nothing.
 fn Shard.empty() -> Shard { Shard { links: Vec.new(), held_from: 0, line: std.VecDeque.new<Held>(), questions: Questions.empty(), jobs: Vec.new(),
-        errands: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 } }
+        errands: std.VecDeque.new<Job>(), sums: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, has_sums: false, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 } }
 
 /// A connection that rested may be dead, or hold a reply nobody asked for: only reading tells.
 fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
@@ -76,7 +78,10 @@ fn Shard.shortest(s: Shard, quick: u64, slow: bool) -> u64 {
 
 /// Why nothing of what the application asked can be done; empty when it can.
 priv fn Shard.mistake(s: Shard) -> str {
-    if s.questions.job is .Some(_) { return if s.has_hands { "" } else { "`work` needs `Options.hands`" } }
+    if s.questions.job is .Some(job) {
+        if job.sum { return if s.has_sums { "" } else { "`reckon` needs `Options.sum_hands`" } }
+        return if s.has_hands { "" } else { "`work` needs `Options.hands`" }
+    }
     if s.questions.mistake() is .Some(wrong) { return wrong }
     if s.questions.count() == 0 { return NOTHING_ASKED.clone() }
     if s.questions.held != .No && s.held_from == s.links.len() { "`hold` needs `Options.held_links`" } else { "" }
@@ -86,15 +91,15 @@ const NOTHING_ASKED: str = "`.Wait` was returned and nothing was asked"
 
 /// Answers a request that PostgreSQL did not answer, and tells it. `why` is the mistake of [[Failure.Misasked]].
 fn Shard.fail_to(mut s: Shard, conn: http.ConnId, call: Call, failure: Failure, why: str, now: u64) needs { App } {
-    let route = call.route
+    let route = App.route_name(call.route)
     match failure {
-        .Misasked => App.trouble("route $route: $why"),
-        .TimedOut => App.trouble("route $route: no answer in time"),
-        .Lost => App.trouble("route $route: the connection to PostgreSQL ended before the answer"),
+        .Misasked => App.trouble("$route: $why"),
+        .TimedOut => App.trouble("$route: ${if why.len() > 0 { why } else { "no answer in time" }}"),
+        .Lost => App.trouble("$route: the connection to PostgreSQL ended before the answer"),
         .Busy => {
             if now >= s.crowded_at {
                 s.crowded_at = now + 1_000_000_000
-                App.trouble("route $route: too many requests are waiting, or PostgreSQL is away: 503")
+                App.trouble("$route: too many requests are waiting, or PostgreSQL is away: 503")
             }
         }
         .Refused { .. } => {}

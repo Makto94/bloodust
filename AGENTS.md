@@ -43,13 +43,15 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 | ask | `c.one<T>` (404 without a row), `c.maybe<T>`, `c.all<T>`, `c.run` (how many rows changed), each with `(SQL, [values])?` |
 | ask several at once | `let a = c.ask(SQL, [..])`, `let b = c.ask(..)`, then `c.rows<T>(a)?`, `c.changed(b)?` |
 | values | `.Int(i64)`, `.Text(str)`, `.Bool(bool)`, `.Bytes(Vec<u8>)`, `.Null`; dates, numerics and enums go as `.Text` |
-| rows | `@derive(dust.Row)`: fields named as the columns, of type `i64`, `str`, `bool`, `f64`, `Vec<u8>` or `Option` of these; a single `i64`, `str` or `bool` needs no struct |
+| rows | `@derive(dust.Row)`: fields named as the columns, of type `i64`, `str`, `bool`, `f64`, `Vec<u8>` or `Option` of these; a single `i64`, `str` or `bool` needs no struct. `sum` and `avg` are numerics: write `sum(cents)::bigint` |
 | stop | `fail dust.stop(404)`, `fail dust.answer(response)`: both undo the transaction. A plain `return` saves it |
 | answer | `http.Response.html(200, html"...")`, `.json(200, value)`, `.text(200, "...")`, `dust.to("/path")` after a form |
 | sessions | `c.remember("user", "7")`, `c.recall("user")`, `c.forget_all()`, `c.tell("Saved.")` and `c.news()` |
-| visitor's address | `c.address()`: what the proxy in front wrote; use it as a key of `c.limit` |
+| visitor's address | `c.address()`: what the proxy in front wrote; use it in the key of `c.limit`, with the name: a limit by name alone lets a stranger keep its owner out |
 | passwords | `c.hash_password(p)?`, `c.check_password(p, saved)?` with `None` when nobody has that name |
-| later | `c.later("mail", text)` arrives at `Site.work`; it may run twice, so make it harmless |
+| later | `c.later("remind", "7")` or `c.later_in(3600, "remind", "7")`, and in `routes` `r.job("remind") { c => try remind(mut c) }`: a handler like the others, where `c.input` is `"7"` and the end is `dust.done()`. `fail` has it tried again. Without a handler it goes to `Site.work` |
+| a job that repeats | the handler ends with `c.later_in(86400, "sweep", "")`; a migration step leaves the first: `INSERT INTO dust_job (name, input) VALUES ('sweep', '')` |
+| call another service | `c.work("pay", text)?`, done by `Site.work` away from the page: `None` when it gave up |
 
 ## Rules that keep data right
 
@@ -58,19 +60,22 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
    nothing.
 2. Ask `c.work`, `c.check_password` and `c.limit` **before** `c.hold`. End questions with `?`, not `?? value`: `c.one(..) ?? 0` means 0 for a
    missing row; a refusal ends the request all the same. Never write a loop that waits for an answer to change.
+   A job may run twice, so make it harmless: call `c.hold()?` first and what it writes counts once. `c.work` comes before `c.hold` there too.
 3. **Let a constraint refuse duplicates** (`UNIQUE`, `EXCLUDE`). It becomes 409, and an impossible value or a missing reference 400. To say
    something better: `let a = c.ask(..)`, then `if c.refusal(a)? is .Some(code) { .. }` with `code == "23505"`.
    After `c.hold` a refusal undoes the whole transaction, whatever you answer.
 4. Two transactions that lock the same rows must lock them in the same order (`ORDER BY id FOR UPDATE`). Otherwise PostgreSQL waits a second
    and ends one; it then starts again by itself.
 5. Every statement a handler uses must be in `statements()`. One that is missing is a 500, and the log names it: a `dust.Trial` finds it first.
-6. Never change a migration that ran: add another at the end.
+6. Never change a migration that ran: add another at the end. On a large table: `"-- alone\nCREATE INDEX CONCURRENTLY IF NOT EXISTS ..."`, alone in its step.
 7. After a 503 or a 504 a write **may** have happened.
 8. An index out of bounds or an overflow ends the process. Use `get_cloned`, `??` and `parse_*`, and set `WORKERS=2` or more.
 9. Build pages with `html"..."`, never with `"..."`: it escapes. Inline `<script>` and `<style>` are blocked by `Settings.policy`: put them in
    the folder of `Settings.files`, served under `/static/`.
 
 ## Check your work
+
+A `Trial` with status 0 has no answer for a question: `end.why` says which. `Trial.job("remind", "7")` tries a job.
 
 Write `dust.Trial` tests as in [`library_tests.blood`](examples/library/library_tests.blood), run `blood test`, `blood check` and `blood lint`. Then
 start it and try with `curl`: a good request, a malformed one, a missing row, and the same write many times at once.

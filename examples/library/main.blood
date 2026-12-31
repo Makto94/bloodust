@@ -15,6 +15,9 @@ struct Account { id: i64, password: str }
 @derive(dust.Row)
 struct Shelf { title: str, copies: i64 }
 
+/// How long a reader keeps a book.
+const KEEP_S: i64 = 1_209_600
+
 layer Library: dust.Site needs { std.sys.Stdio } {
     fn routes(mut r: dust.Routes) {
         r.get("/") { c => try home(mut c) }
@@ -26,6 +29,7 @@ layer Library: dust.Site needs { std.sys.Stdio } {
         r.post("/books/{id}/borrow") { c => try borrow(mut c) }
         r.post("/books/{id}/return") { c => try give_back(mut c) }
         r.get("/api/books") { c => try api_books(mut c) }
+        r.job("remind") { c => try remind(mut c) }
         r.health("/up")
     }
     fn statements() -> Vec<str> { all_statements() }
@@ -85,9 +89,10 @@ fn door(mut c: dust.Ctx) -> http.Response {
 
 fn enter(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let name = c.field("name")
-    c.limit("enter $name", 10, 60)?
-    // Without a proxy in front there is no address, and nobody should pay for the others.
-    if c.address().len() > 0 { c.limit("from ${c.address()}", 60, 60)? }
+    // By name and address, or whoever knows a name could keep its owner out; and by address, for one who tries many names.
+    c.limit("enter ${c.address()} $name", 10, 60)?
+    c.limit("from ${c.address()}", 60, 60)?
+    c.limit("enter $name", 100, 60)?
     let found = c.maybe<Account>(BY_NAME, [.Text(name.clone())])?
     let saved: Option<str> = if found is .Some(a) { .Some(a.password.clone()) } else { .None }
     if !c.check_password(c.field("password"), saved)? {
@@ -104,8 +109,13 @@ fn join(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
         c.tell("A password needs from 10 to 200 characters.")
         return dust.to("/enter")
     }
+    let name = c.field("name")
+    if name.len() == 0 || name.len() > 200 { fail dust.stop(400) }
+    // A password costs 50 ms of a processor, and anybody may ask for one.
+    c.limit("join ${c.address()}", 10, 60)?
+    c.limit("join", 300, 60)?
     let saved = c.hash_password(password)?
-    let asked = c.ask(JOIN, [.Text(c.field("name")), .Text(saved)])
+    let asked = c.ask(JOIN, [.Text(name), .Text(saved)])
     if c.refusal(asked)? is .Some(code) {
         if code != "23505" { fail dust.stop(400) }
         c.tell("Somebody has that name already.")
@@ -123,8 +133,11 @@ fn leave(mut c: dust.Ctx) -> http.Response {
 fn add(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let _ = reader(mut c)?
     let copies = std.num.parse_i64(c.field("copies")) ?? fail dust.stop(400)
+    let title = c.field("title")
     let author = c.field("author")
-    let _ = c.run(ADD, [.Text(c.field("title")), if author.len() > 0 { .Text(author) } else { .Null }, .Int(copies)])?
+    // The page says so too, but a page can be rewritten. A title travels in the session when a book is lent.
+    if title.len() == 0 || title.len() > 800 || author.len() > 800 { fail dust.stop(400) }
+    let _ = c.run(ADD, [.Text(title), if author.len() > 0 { .Text(author) } else { .Null }, .Int(copies)])?
     dust.to("/")
 }
 
@@ -139,9 +152,18 @@ fn borrow(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     else {
         let _ = c.run(LEND, [.Int(id), .Int(me)])?
         c.later("mail", "reader $me has borrowed ${shelf.title}")
+        c.later_in(KEEP_S, "remind", "$id $me")
         c.tell("“${shelf.title}” is yours.")
     }
     dust.to("/")
+}
+
+/// Two weeks later, away from any page. Whoever brought the book back hears nothing.
+fn remind(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let ids = c.input.split(" ")
+    let late = c.maybe<str>(STILL_LENT, [.Text(ids[0].clone()), .Text(ids[1].clone())])?
+    if late is .Some(title) && c.work("mail", "reader ${ids[1]} still has $title")? is .None { fail dust.stop(502) }
+    dust.done()
 }
 
 fn give_back(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {

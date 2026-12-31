@@ -1,0 +1,126 @@
+/// The handler of a job: the same straight code as a page, on a connection of its own.
+namespace dust
+
+/// How long a statement of a job may take, under the silence after which the connection is given up.
+const JOB_STATEMENT: str = "SET statement_timeout = '25s'"
+
+/// Runs the handler that [[Routes.job]] gave to `name` until it ends, and takes the job out of the table, in its transaction if it holds
+/// one. Returns why it gave up.
+fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>)
+    -> Option<str> needs { Site, Dial } fails { pg.Error } {
+    let .Some(marks) = new_marks() else { return .Some("no randomness") }
+    let .Some(req) = job_request() else { return .Some("no request") }
+    let known = own_statements()
+    for text in Site.statements() { known.push(text.clone()) }
+    let said: Vec<bloodust.Said> = []
+    let open = false
+    let lost = false
+    for _ in 0..MAX_TRIPS {
+        let ctx = new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)
+        ctx.input = input.clone()
+        let r = Routes { want: .None, job: .Some(name.clone()), at: 0, all: [], jobs: [], ctx: .Some(move ctx), ended: .None }
+        Site.routes(mut r)
+        let Routes { ctx: after, ended, .. } = move r
+        let .Some(told) = move ended else { return .Some("no handler") }
+        let .Some(back) = move after else { return .Some("no handler") }
+        let c = move back
+        let outcome = c.settle(move told)
+        match move outcome {
+            .Answer(_) => {
+                if !open {
+                    delete(mut conn, id, watch)?
+                    return .None
+                }
+                let _ = tell(mut conn, DONE, [pg.Param.text(id)], watch)?
+                // It can still be refused, as for a constraint that waits until the end.
+                return refusal_of(try tell(mut conn, "COMMIT", [], watch))?
+            }
+            .Undo(response) => {
+                if open { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
+                return .Some("it failed with an answer, ${response.status}")
+            }
+            .Oops { status, why } => {
+                if open { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
+                return .Some(if why.len() > 0 { why } else { "it failed with $status" })
+            }
+            .Ask { wants, hold } => {
+                if lost { return .Some("it asks again in a transaction that PostgreSQL has undone") }
+                let first = said.len()
+                let alone = wants.len() < 2
+                if wants.len() > 0 && wants[0] is .Work { name: what, input: with, .. } {
+                    said.push(.Done(if own_work(what, with) is .Some(done) { done.clone() } else { Site.work(what, with) }))
+                    continue
+                }
+                if hold != .No && !open {
+                    let _ = tell(mut conn, if hold == .Serializable { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" }, [], watch)?
+                    open = true
+                }
+                if !open && !alone { let _ = tell(mut conn, "BEGIN", [], watch)? }
+                let no: Option<pg.ServerError> = .None
+                for want in wants {
+                    let .Ask { sql, values } = want else { continue }
+                    if !known.contains(sql) {
+                        if open || !alone { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
+                        return .Some("not in `statements`: $sql")
+                    }
+                    let params: Vec<pg.Param> = []
+                    for value in values { params.push(param_of(value)) }
+                    match try tell(mut conn, sql, params, watch) {
+                        .Ok(found) => said.push(.Rows(bloodust.Answers.of(found))),
+                        .Err(.Server(e)) => {
+                            no = .Some(e.clone())
+                            break
+                        }
+                        .Err(e) => fail e.clone(),
+                    }
+                }
+                if !open && !alone && no is .None {
+                    match try tell(mut conn, "COMMIT", [], watch) {
+                        .Ok(_) => {}
+                        .Err(.Server(e)) => no = .Some(e.clone()),
+                        .Err(e) => fail e.clone(),
+                    }
+                } else if no is .Some(_) && (open || !alone) { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
+                if no is .Some(e) {
+                    // The questions of a trip are refused together.
+                    if open && (e.code == "40001" || e.code == "40P01") { return .Some("it met another transaction (${e.code})") }
+                    lost = open
+                    open = false
+                    while said.len() > first { let _ = said.pop() ?? break }
+                    for _ in 0..wants.len() { said.push(.Refused(.Refused { code: e.code.clone(), message: e.message.clone() })) }
+                }
+            }
+        }
+    }
+    if open { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
+    .Some("more than $MAX_TRIPS trips to PostgreSQL")
+}
+
+priv fn refusal_of(move ended: Result<pg.QueryResult, pg.Error>) -> Option<str> fails { pg.Error } {
+    match ended {
+        .Ok(_) => .None,
+        .Err(.Server(e)) => .Some("${bloodust.on_one_line(e.message)} (${e.code})"),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// As text: PostgreSQL finds the type by itself, as in the statements it prepares for the pages.
+priv fn param_of(value: bloodust.Value) -> pg.Param {
+    match value {
+        .Null => pg.Param.ext(0, false, .None),
+        .Int(n) => plain("$n"),
+        .Bool(yes) => plain(if yes { "t" } else { "f" }),
+        .Text(text) => plain(text),
+        .Bytes(bytes) => plain("\\x${std.enc.hex_str(bytes)}"),
+    }
+}
+
+priv fn plain(text: str) -> pg.Param { pg.Param.ext(0, false, .Some(std.bytes.of_str(text))) }
+
+/// Nobody sent it: a job has no form, no session and no path.
+fn job_request() -> Option<http.Request> {
+    let b = http.RouterBuilder.new()
+    bloodust.on(mut b, .Post, "/job", 0) ?? return .None
+    let router = b.compile() ?? return .None
+    (bloodust.request_of(router, "POST /job HTTP/1.1\r\nhost: job\r\ncontent-length: 0\r\n\r\n")).ok()
+}

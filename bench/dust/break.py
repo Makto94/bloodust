@@ -37,7 +37,7 @@ while time.time() < end - 1: sql("select count(pg_terminate_backend(pid)) from p
 for _ in range(120):
     if sql("select count(*) from dust_job") == "0": break
     time.sleep(.5)
-must("every job of a saved request is done", sql("select count(*) from dust_job") == "0")
+must("every job of a saved request is done", sql("select count(*) from dust_job") == "0"); must("and once, whatever connection died", {int(x) for x in sql("select id from done").split()} == moved and sql("select max(times) from done") == "1")
 got = collections.Counter(); [t.join() for t in crowd(60, lambda i: got.update([Client().ask(f"/sit/{i}", "POST")[0]]))]
 must("twenty seats, twenty people", sql("select count(*) from seat") == "20" and got[201] == 20 and set(got) <= {201, 409, 503}, str(dict(got)))
 must("an answer that is not here cannot be made up", [one.ask(f"/swallow/{i}", "POST")[0] for i in range(8)] == [201] * 5 + [409] * 3 and sql("select count(*) from seat") == "25")
@@ -48,12 +48,18 @@ _, first, h = one.ask("/session/one"); cookie = re.match("[^;]*", h["set-cookie"
 n = len(cookie) - 3; forged = cookie[:n] + ("0" if cookie[n] != "0" else "1") + cookie[n + 1:]; must("a changed cookie is worth nothing", one.ask("/session/x", cookie=forged)[1] == "nothing")
 must("a stranger's form is refused", one.ask("/token", "POST", origin="https://evil.example")[0] == 403 and one.ask("/token", "POST", **{"sec-fetch-site": "cross-site"})[0] == 403 and one.ask("/token", "POST", origin="http://127.0.0.1:8080")[0] == 200)
 began = time.time(); crowd(2, lambda i: Client().ask("/work/700")); time.sleep(.1); s = one.ask("/up")[0]; must("work does not hold up the others", s == 200 and time.time() - began < .4)
+ts = crowd(6, lambda i: Client().ask("/work/2500")); time.sleep(.2); began = time.time(); s, text, _ = one.ask("/password", "POST"); must("slow work keeps nobody from signing in", (s, text) == (200, "true false") and time.time() - began < 1.2, f"{time.time() - began:.2f} s"); [t.join() for t in ts]
 must("a handler that never ends is stopped", one.ask("/endless")[0] == 500); must("a statement out of the list is told", one.ask("/unlisted")[0] == 500 and "not in `statements`: SELECT 2" in open("dust.err").read())
 must("paths", [one.ask(x, m)[0] for x, m in [("/sleep/x", "GET"), ("/nothing", "GET"), ("/token", "GET"), ("/sleep/%31", "GET"), ("/sleep/99999999999999999999", "GET")]] == [404, 404, 405, 200, 404])
 t = crowd(1, lambda i: got.update({"last": Client().ask("/sleep/600")[0]})); time.sleep(.2); began = time.time(); p.send_signal(signal.SIGTERM); code = p.wait(20); t[0].join()
 must("a stop lets the last answer out and ends", got["last"] == 200 and code == 0 and time.time() - began < 2, f"exit {code} in {time.time() - began:.2f} s")
 p = subprocess.Popen([PROGRAM], stderr=log, env={**os.environ, "WORKERS": "2"}); time.sleep(1); one = Client(); must("it starts again on the same database", one.ask("/up")[0] == 200)
-one.ask("/job/sleep/13000", "POST"); one.ask("/job/never/1", "POST"); time.sleep(15); said = open("dust.err").read()
-must("a long job is done once", said.count("begin sleep 13000") == 1 and sql("select count(*) from dust_job where name = 'sleep'") == "0"); must("a job that gives up is kept and tried again", said.count("begin never") == 2 and sql("select tries from dust_job where name = 'never'") == "2")
-p.terminate(); must("and stops", p.wait(20) == 0); old = sql("update dust_step set hash = 'x' where step = 1 returning step"); q = subprocess.run([PROGRAM, "migrate"], capture_output=True, text=True); must("a step that changed stops the start", q.returncode == 1 and "step 1 changed after it ran" in q.stderr, q.stderr.strip())
+one.ask("/job/odd/1", "POST"); one.ask("/job/commit/1", "POST"); one.ask("/job/sleep/13000", "POST"); one.ask("/job/never/1", "POST"); time.sleep(16); said = open("dust.err").read()
+must("a long job is done once", said.count("begin sleep 13000") == 1 and sql("select count(*) from dust_job where name = 'sleep'") == "0"); must("a job reads every type, and knows a refusal", "begin told true 23505" in said and sql("select count(*) from moved where id = 1000000") == "0"); must("a job refused at its COMMIT is kept", "(23505)" in said and sql("select tries > 0 from dust_job where name = 'commit'") == "t")
+must("a job that gives up is kept and tried again", said.count("begin never") == 2 and sql("select tries from dust_job where name = 'never'") == "2")
+p.terminate(); must("and stops", p.wait(20) == 0)
+sql("create table twin (a int); insert into twin values (1), (1)"); more = {**os.environ, "MORE": "-- alone\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS twin_once ON twin (a)"}; go = lambda: subprocess.run([PROGRAM, "migrate"], capture_output=True, text=True, env=more)
+q = [go() for _ in range(3)]; must("an index that failed is never taken for a good one", [x.returncode for x in q] == [1, 1, 1] and "DROP INDEX CONCURRENTLY twin_once" in q[2].stderr and sql("select count(*) from dust_step") == "1", q[2].stderr.strip())
+sql("drop index twin_once"); sql("truncate twin"); sql("insert into twin select generate_series(1, 400000)"); q = [subprocess.Popen([PROGRAM, "migrate"], env=more, stderr=subprocess.PIPE, text=True) for _ in range(4)]; must("four servers that start together make it once", [x.wait(60) for x in q] == [0] * 4 and sql("select indisvalid from pg_index where indexrelid = 'twin_once'::regclass") == "t", str([x.stderr.read().strip()[-60:] for x in q]))
+old = sql("update dust_step set hash = 'x' where step = 1 returning step"); q = subprocess.run([PROGRAM, "migrate"], capture_output=True, text=True); must("a step that changed stops the start", q.returncode == 1 and "step 1 changed after it ran" in q.stderr, q.stderr.strip())
 print("\n".join(l for l, _ in collections.Counter(re.sub(r"\d+", "N", x) for x in open("dust.err").read().splitlines()).most_common(12))); os.remove("dust.err"); sys.exit(bool(bad))

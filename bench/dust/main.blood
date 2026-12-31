@@ -11,12 +11,23 @@ const SLEEP: str = "SELECT 1::bigint FROM pg_sleep($$1::float8 / 1000)"
 const DONE: str = "INSERT INTO done (id) VALUES ($$1) ON CONFLICT (id) DO UPDATE SET times = done.times + 1"
 const LATE: str = "INSERT INTO late (n) VALUES ($$1)"
 
-layer Lab: dust.Site needs { std.sys.Clock, std.sys.Stdio } {
+/// Bytes go and come back, and dates and numbers are read as they are printed.
+const ODD: str = "SELECT $$1::bytea AS bytes, 1.50::numeric AS price, $$2::int8 AS n, $$3::bool AS yes, NULL::text AS none"
+
+@derive(dust.Row)
+struct Odd { price: f64, bytes: Vec<u8>, n: i64, yes: bool, none: Option<str> }
+
+/// `more` is a step more, for the trials of a release.
+layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
     fn routes(mut r: dust.Routes) {
         r.post("/move/{id}/{from}/{to}/{sum}") { c => try move_money(mut c) }
         r.post("/lock/{id}/{from}/{to}/{sum}") { c => try move_with_locks(mut c) }
         r.post("/sit/{who}") { c => try sit(mut c) }
         r.post("/job/{name}/{input}") { c => try leave_job(mut c) }
+        r.job("job") { c => try once(mut c) }
+        r.job("odd") { c => try odd(mut c) }
+        r.job("commit") { c => try refused_at_the_end(mut c) }
+        r.post("/password") { c => try password(mut c) }
         r.post("/swallow/{who}") { c => try swallow(mut c) }
         r.post("/late/{n}") { c => try late(mut c) }
         r.get("/sleep/{ms}") { c => try sleep(mut c) }
@@ -29,10 +40,10 @@ layer Lab: dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.health("/up")
     }
     fn statements() -> Vec<str> {
-        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone()]
+        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone(), ODD.clone()]
     }
     fn migrations() -> Vec<str> {
-        ["""
+        let all: Vec<str> = ["""
         CREATE TABLE purse (id bigint PRIMARY KEY, money bigint NOT NULL CHECK (money >= 0));
         INSERT INTO purse SELECT i, 1000 FROM generate_series(1, 8) i;
         CREATE TABLE moved (id bigint PRIMARY KEY, note text NOT NULL);
@@ -40,6 +51,8 @@ layer Lab: dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         CREATE TABLE done (id bigint PRIMARY KEY, times bigint NOT NULL DEFAULT 1);
         CREATE TABLE late (n bigint NOT NULL, UNIQUE (n) DEFERRABLE INITIALLY DEFERRED)
         """]
+        if more.len() > 0 { all.push(more.clone()) }
+        all
     }
     fn work(name: str, input: str) -> Option<str> {
         if name != "job" { std.sys.Stdio.eprintln("begin $name $input") }
@@ -84,6 +97,42 @@ fn sit(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
 fn leave_job(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     c.later(c.path<str>("name")?, c.path<str>("input")?)
     http.Response.text(201, "later\n")
+}
+
+/// Reads, decides and writes with its job in one transaction: however often PostgreSQL goes away, it counts once.
+fn once(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold()?
+    let id = std.num.parse_i64(c.input) ?? fail dust.stop(400)
+    if c.one<i64>(MONEY, [.Int(1)])? < 0 { fail dust.stop(500) }
+    let _ = c.run(DONE, [.Int(id)])?
+    dust.done()
+}
+
+/// Two questions in one trip, of every type, then one that is refused, then work.
+fn odd(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let first = c.ask(ODD, [.Bytes([0, 255, 92]), .Int(-7), .Bool(true)])
+    let second = c.ask(SEATS, [])
+    let rows = c.rows<Odd>(first)?
+    let seats = c.rows<i64>(second)?
+    let again = c.ask(NOTE, [.Int(1_000_000), .Text("odd")])
+    let twice = c.ask(NOTE, [.Int(1_000_000), .Text("odd")])
+    let code = c.refusal(twice)? ?? "none"
+    let _ = again
+    let fine = rows[0].bytes == [0, 255, 92] && rows[0].price == 1.5 && rows[0].n == -7 && rows[0].yes && rows[0].none is .None && seats.len() == 1
+    let _ = c.work("told", "$fine $code")?
+    dust.done()
+}
+
+/// Its constraint speaks only at the `COMMIT`.
+fn refused_at_the_end(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold()?
+    let _ = c.run(LATE, [.Int(1)])?
+    dust.done()
+}
+
+fn password(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let saved = c.hash_password("long enough")?
+    http.Response.text(200, "${c.check_password("long enough", .Some(saved.clone()))?} ${c.check_password("another", .Some(saved))?}")
 }
 
 /// Written badly: goes on with 0 when the answer is not here yet.
@@ -135,9 +184,10 @@ fn hidden(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
 }
 
 fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Lab } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+        let more = std.sys.Env.var("MORE") ?? ""
         let held = std.num.parse_u64(std.sys.Env.var("HELD") ?? "4") ?? 4
         let front: bloodust.Front.Kind = if std.sys.Env.var("LEAN") == .Some("1") { .Lean } else { .Standard }
-        dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors: 2 } })
+        provide { Lab(more) } { dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors: 2 } }) }
     }
 }

@@ -24,10 +24,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
         all
     }
     fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
-        let began = std.sys.Clock.now()
-        let marks: [u64; 8] = [began, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), 0, 0, 0, 0, 0, 0]
-        let seed = std.sys.Random.bytes(32) ?? return .Reply(dress(Site.oops(503), rules))
-        for i in 0..32 { marks[SEED + i / 8] = (marks[SEED + i / 8] << 8) | seed[i].to_u64() }
+        let marks = new_marks() ?? return .Reply(dress(Site.oops(503), rules))
         let route = req.route_id()
         if !is_ours(req, rules.friends) {
             let kept = bloodust.Kept { req: req.clone(), said: [], marks }
@@ -59,18 +56,27 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
     fn trouble(what: str) { std.sys.Stdio.eprintln("dust: $what") }
     fn inline(req: http.Request) -> http.Response { dress(send_file(files, req), rules) }
     fn work(name: str, input: str) -> Option<str> {
-        if name == HASH {
-            let salt = std.sys.Random.bytes(16) ?? return .None
-            return hash_password(input, salt)
-        }
-        if name == CHECK { check_password(input) } else { Site.work(name, input) }
+        if own_work(name, input) is .Some(done) { return done.clone() }
+        Site.work(name, input)
     }
     fn worked(call: bloodust.Call, output: Option<str>, mut q: bloodust.Questions) -> bloodust.Next {
         let .Some(kept) = q.take_kept() else { return .Reply(Site.oops(500)) }
         kept.said.push(.Done(output.clone()))
         play(move kept, call.route, rules, mut q)
     }
-    fn beside() { do_jobs(database) }
+    fn route_name(route: u32) -> str {
+        let all = all_routes()
+        if route.to_u64() < all.len() { "${http.method_name(all[route.to_u64()].method)} ${all[route.to_u64()].pattern}" } else { "/static/" }
+    }
+    fn beside() { do_jobs(database, rules) }
+}
+
+/// The time and the seed of a request.
+fn new_marks() -> Option<[u64; 8]> needs { std.sys.Clock, std.sys.Random } {
+    let marks: [u64; 8] = [std.sys.Clock.now(), (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), 0, 0, 0, 0, 0, 0]
+    let seed = std.sys.Random.bytes(32) ?? return .None
+    for i in 0..32 { marks[SEED + i / 8] = (marks[SEED + i / 8] << 8) | seed[i].to_u64() }
+    .Some(marks)
 }
 
 fn failed_page(call: bloodust.Call, failure: bloodust.Failure, rules: Rules) -> http.Response needs { Site } {
@@ -81,7 +87,7 @@ fn failed_page(call: bloodust.Call, failure: bloodust.Failure, rules: Rules) -> 
 /// Runs the handler, and turns what it wants into questions.
 fn play(move kept: bloodust.Kept, route: u32, rules: Rules, mut q: bloodust.Questions) -> bloodust.Next needs { Site, std.sys.Clock, std.sys.Stdio } {
     let marks = kept.marks
-    let r = Routes { want: .Some(route.to_u64()), at: 0, all: [], ctx: .Some(new_ctx(move kept, rules)), ended: .None }
+    let r = Routes { want: .Some(route.to_u64()), job: .None, at: 0, all: [], jobs: [], ctx: .Some(new_ctx(move kept, rules)), ended: .None }
     Site.routes(mut r)
     let Routes { ctx, ended, .. } = move r
     let .Some(told) = move ended else { return .Undo(Site.oops(404)) }
@@ -129,7 +135,7 @@ fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules
                         q.ask(index, values)
                         asked += 1
                     }
-                    .Work { name, input } => q.work(name, input.clone()),
+                    .Work { name, input, sum } => if sum { q.reckon(name, input.clone()) } else { q.work(name, input.clone()) },
                 }
             }
             q.remember(asked, "")
@@ -154,7 +160,7 @@ fn kept_of(move c: Ctx, marks: [u64; 8]) -> bloodust.Kept {
 /// A line of the log.
 fn note(c: Ctx, marks: [u64; 8], status: u16, why: str, rules: Rules) needs { std.sys.Clock, std.sys.Stdio } {
     let took = std.sys.Clock.now() - marks[BEGAN]
-    if rules.log == .Nothing || (rules.log == .Trouble && status < 500 && took < SLOW_NS) { return }
+    if rules.log == .Nothing || (rules.log == .Trouble && status < 500 && took < SLOW_NS && why.len() == 0) { return }
     // The path only: a query string may hold what a log must not.
     let path = std.text.from_utf8_slice(c.req.path()) ?? "?"
     std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": $why" } else { "" }}")

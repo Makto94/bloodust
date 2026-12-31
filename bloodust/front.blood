@@ -168,6 +168,8 @@ struct Front {
     accepts: u32,
     /// The kernel is watching the clock's bell.
     watched: bool,
+    /// The kernel is timing a nap.
+    napping: bool,
     /// When serving ends whoever is left, once told to stop.
     until: Option<u64>,
     now: http.Now,
@@ -178,30 +180,35 @@ fn Front.new(move shard: Shard, move router: http.Router, listener: i32, now: ht
     Front {
         seats: Vec.new(), free: Vec.new(), open: 0, shard, router, spans: [http.ParamSpan { off: 0, len: 0 }; 16],
         catch_one: Catch { req: .None, close: false }, again: Vec.new(), cancels: Vec.new(), rooms: Vec.new(), spare: Vec.new(), listener, accepts: 0,
-        watched: false, until: .None, now, trouble: "",
+        watched: false, napping: false, until: .None, now, trouble: "",
     }
 }
 
 priv const ACCEPT_UD: u64 = 1
+/// Beside the bell's word, which has 0 here.
+priv const NAP_UD: u64 = 1
 
 fn Front.word(f: Front, tag: u64, at: u64) -> u64 { http.uring.user_data(tag, f.seats[at].gen.to_u64(), at) }
 
 /// Serves until `stop`, or until another reactor ends. `.Some` is why it could not go on.
 fn Front.serve(mut f: Front, mut ring: std.sys.Uring, rules: Rules, dialer: Dialer, bell: std.sys.UringWake, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
-    -> Option<str> needs { App, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    -> Option<str> needs { App, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
     let dates = http.DateCache.new()
     let tick_at: u64 = 0
+    let rest = false
     loop {
         let busy = f.again.len() > 0 || f.shard.ready.len() > 0 || f.shard.has_work()
         if !f.watched { f.watched = ring.push_poll_wake(bell, http.uring.user_data(http.uring.TAG_STOP, 0, 0)) }
         // Without the bell nobody would wake it for a deadline.
-        let entered = ring.submit_and_wait(if busy || !f.watched { 0 } else { 1 })
+        let entered = ring.submit_and_wait(if rest || (!busy && f.watched) { 1 } else { 0 })
+        rest = false
         if entered < 0 && !is_passing(entered) { return .Some("io_uring: error ${-entered}") }
         f.now = dates.now()
         loop {
             let e = ring.pop_cqe()
             if !e.ok { break }
-            if http.uring.tag(e.user_data) == http.uring.TAG_STOP {
+            if e.user_data == http.uring.user_data(http.uring.TAG_STOP, 0, NAP_UD) { f.napping = false }
+            else if http.uring.tag(e.user_data) == http.uring.TAG_STOP {
                 bell.drain()
                 f.watched = false
             } else { f.event(mut ring, rules, e) }
@@ -221,7 +228,7 @@ fn Front.serve(mut f: Front, mut ring: std.sys.Uring, rules: Rules, dialer: Dial
         let moved = true
         if f.shard.has_work() {
             moved = f.shard.turn(rules.target, dialer, rules.pace, std.sys.Clock.now())
-            if moved { f.shard.idle = 0 } else { f.shard.idle += 1 }
+            if moved { f.shard.idle = 0 } else if !f.napping { f.shard.idle += 1 }
         }
         while f.shard.ready.try_pop() is .Some(done) { f.deliver(mut ring, rules, move done) }
         if f.until is .Some(limit) {
@@ -231,7 +238,11 @@ fn Front.serve(mut f: Front, mut ring: std.sys.Uring, rules: Rules, dialer: Dial
             }
             if (f.open == 0 && f.accepts == 0) || f.now.ms >= limit { return .None }
         }
-        if !moved && f.again.len() == 0 { std.sys.Clock.sleep(std.time.nanos(f.shard.nap(rules.pace))) }
+        if !moved && f.again.len() == 0 {
+            // The nap is the kernel's: what was just written leaves first, and a client that speaks ends it.
+            if !f.napping { f.napping = ring.push_timeout(f.shard.nap(rules.pace), http.uring.user_data(http.uring.TAG_STOP, 0, NAP_UD)) }
+            rest = f.napping
+        }
     }
 }
 
@@ -434,7 +445,12 @@ priv fn Front.write(mut f: Front, rules: Rules, at: u64, owed: Owed, move respon
     if f.seats[at].conn.tx.cap() == 0 { f.seats[at].conn.tx = f.spare.try_pop() ?? std.bytes.Bytes.new() }
     http.write_response(mut f.seats[at].conn.tx, move answer, f.now.date, close, if owed.head_only { .HeadOnly } else { .Full })
     f.seats[at].conn.set_phase(.Writing { keep: !close, until_ms: f.now.ms + rules.config.write_ms })
-    if close { f.seats[at].conn.rx = std.bytes.Bytes.new() }
+    if close {
+        // `at` counts from the start of the buffer: it goes with it, or `pkg/http` subtracts past zero.
+        f.seats[at].conn.rx = std.bytes.Bytes.new()
+        f.seats[at].conn.at = 0
+        f.seats[at].conn.scan = 0
+    }
     !close
 }
 
@@ -566,7 +582,7 @@ priv fn Front.stop_accepting(mut f: Front, mut ring: std.sys.Uring, rules: Rules
 /// Runs the lean front on a listener of its own. `.None` when this machine has no io_uring to give: nothing was
 /// served, and the shard comes back.
 fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options, pace: Pace, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
-    -> Option<Option<str>> needs { App, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    -> Option<Option<str>> needs { App, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, crypto.Crypto } {
     let b = http.RouterBuilder.new()
     if (try App.routes(mut b)) is .Err(_) { return .Some(.Some("two routes answer the same request")) }
     let router = (move b).compile() catch { e => return .Some(.Some("two routes answer the same request: ${std.text.show(e)}")) }

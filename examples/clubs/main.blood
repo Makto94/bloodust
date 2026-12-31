@@ -33,7 +33,7 @@ layer Clubs: bloodust.App needs { std.sys.Stdio } {
         .Reply(http.Response.json(200, club))
     }
     fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
-    fn trouble(what: str) { std.sys.Stdio.eprintln("clubs: PostgreSQL: $what") }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("clubs: $what") }
     fn inline(_req: http.Request) -> http.Response { http.Response.text(200, "GET /club/1") }
 }
 

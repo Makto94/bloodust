@@ -72,7 +72,7 @@ layer Booking: bloodust.App needs { std.sys.Stdio } {
     }
     /// 409 when the seat is taken, 400 when the seat, the day or the name cannot be: PostgreSQL decides.
     fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
-    fn trouble(what: str) { std.sys.Stdio.eprintln("booking: PostgreSQL: $what") }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("booking: $what") }
     fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
 }
 

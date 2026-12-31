@@ -56,7 +56,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
         play(move kept, call.route, rules, mut q)
     }
     fn failed(call: bloodust.Call, failure: bloodust.Failure) -> http.Response { failed_page(call, failure, rules) }
-    fn trouble(what: str) { std.sys.Stdio.eprintln("dust: PostgreSQL: $what") }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("dust: $what") }
     fn inline(req: http.Request) -> http.Response { dress(send_file(files, req), rules) }
     fn work(name: str, input: str) -> Option<str> {
         if name == HASH {

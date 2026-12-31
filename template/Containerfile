@@ -1,0 +1,9 @@
+# The program built with `blood build --release -o out/notes`, alone in a small image. Any glibc from 2.34 will do.
+FROM docker.io/library/debian:13-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY out/notes /usr/local/bin/notes
+USER nobody
+ENV HOST=0.0.0.0 WORKERS=2
+EXPOSE 8080
+# DATABASE_URL and SECRET come from outside. It may be process 1: it looks after its own children.
+CMD ["/usr/local/bin/notes"]

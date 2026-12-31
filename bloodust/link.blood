@@ -153,7 +153,7 @@ struct Trouble { text: str }
 
 fn of_io(e: std.sys.IoError) -> Trouble { Trouble { text: std.text.show(e) } }
 
-priv fn of_pg(e: pg.Error) -> Trouble { Trouble { text: std.text.show(e) } }
+priv fn of_pg(e: pg.Error, asked: str) -> Trouble { Trouble { text: explain(e, asked) } }
 
 /// A connected socket for link `at`, from [[dial_for]] or [[tunnel_for]], or why there is none.
 struct Dialed { at: u64, fd: i32, trouble: str }
@@ -251,7 +251,7 @@ fn Link.greet(mut l: Link, target: Target) fails { Trouble } {
     pg.encode_startup(pg.StartupParams {
         user: target.config.user.clone(), database: target.config.database.clone(),
         application_name: target.config.application_name.clone(), options,
-    }, mut out) catch { e => fail of_pg(e) }
+    }, mut out) catch { e => fail of_pg(e, "") }
     l.hello.push_bytes(out)
     l.phase = .Greeting
 }
@@ -347,7 +347,10 @@ fn Link.exchange(mut l: Link, fd: std.os.Fd, target: Target, mut questions: Ques
     }
     if got == 0 { fail Trouble { text: "PostgreSQL closed the connection" } }
     if l.answers.held() > target.max_answer { fail Trouble { text: "an answer is larger than Options.max_answer" } }
-    if l.phase != .Ready { l.shake_hands(target, mut questions) catch { e => fail of_pg(e) } }
+    if l.phase != .Ready { l.shake_hands(target, mut questions) catch {
+        // While it learns, the statement without a description is the one that was refused.
+        e => fail of_pg(e, if l.phase == .Learning { target.statements.get_cloned(l.answers.known.len()) ?? "" } else { "" })
+    } }
     true
 }
 

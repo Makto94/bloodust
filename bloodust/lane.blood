@@ -166,7 +166,7 @@ fn Shard.tell(mut s: Shard, at: u64) needs { App } {
         s.links[at].told = ""
     } else if s.links[at].trouble != s.links[at].told {
         s.links[at].told = s.links[at].trouble.clone()
-        App.trouble(s.links[at].trouble)
+        App.trouble("PostgreSQL: ${s.links[at].trouble}")
     }
 }
 

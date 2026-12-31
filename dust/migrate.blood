@@ -11,7 +11,7 @@ priv const OWN: str = """
     CREATE INDEX IF NOT EXISTS dust_job_due ON dust_job (due);
     """
 
-fn told(e: pg.Error) -> Wrong { Wrong { what: std.text.show(e) } }
+fn told(e: pg.Error) -> Wrong { Wrong { what: bloodust.explain(e, "") } }
 
 /// Runs the steps that have not run yet, each in a transaction with its own mark. Two servers that start together take turns.
 fn migrate(database: pg.Config, steps: Vec<str>) -> u64 needs { Dial } fails { Wrong } {
@@ -36,7 +36,7 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> u64 needs { std.sys.Ne
             continue
         }
         let _ = conn.simple_query("BEGIN; ${steps[i]}\n; INSERT INTO dust_step (step, hash) VALUES (${i + 1}, '$hash'); COMMIT") catch {
-            e => fail Wrong { what: "step ${i + 1}: ${told(e).what}" }
+            e => fail Wrong { what: "step ${i + 1}: ${bloodust.explain(e, "BEGIN; ${steps[i]}")}" }
         }
         ran += 1
     }

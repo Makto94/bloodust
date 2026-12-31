@@ -1,0 +1,46 @@
+/// Errors of PostgreSQL in one line that a person can act on.
+namespace bloodust
+
+const AROUND: u64 = 60
+
+/// `e` in words. With the text that was `asked`, it also shows the place PostgreSQL points at.
+pub fn explain(e: pg.Error, asked: str) -> str {
+    match e {
+        .Config(what) | .Io(what) | .Auth(what) | .Codec(what) | .Unsupported(what) => what.clone(),
+        .Protocol(what) => "PostgreSQL said something unexpected: $what",
+        .Tls(what) => "TLS: $what",
+        .Closed => "the connection is closed",
+        .Server(said) => {
+            let text = "${said.message} (${said.code})"
+            if said.detail.len() > 0 { text.push(". ${said.detail}") }
+            if said.hint.len() > 0 { text.push(". ${said.hint}") }
+            if asked.len() > 0 { text.push(", in: ${place(asked, said.position.to_u64())}") }
+            text
+        }
+    }
+}
+
+/// The part of `asked` around its character `position`, which counts from 1, on one line. From the start when there is none.
+fn place(asked: str, position: u64) -> str {
+    let from: u64 = if position > 20 { position - 20 } else { 0 }
+    let out = if from > 0 { "..." } else { "" }
+    let at: u64 = 0
+    let blank = true
+    for c in asked.chars() {
+        at += 1
+        if at <= from { continue }
+        if at > from + AROUND { return "$out..." }
+        let space = c == 32 || c == 10 || c == 13 || c == 9
+        if !(space && blank) { if space { out.push(" ") } else { std.text.push_char(mut out, c) } }
+        blank = space
+    }
+    out
+}
+
+test "an error says what, where and what to do" {
+    let said = pg.ServerError { code: "42703", message: "column \"nmae\" does not exist", hint: "Perhaps you meant name.", position: 8 }
+    assert explain(.Server(said.clone()), "SELECT nmae\n   FROM club") == "column \"nmae\" does not exist (42703). Perhaps you meant name., in: SELECT nmae FROM club"
+    assert explain(.Server(said), "") == "column \"nmae\" does not exist (42703). Perhaps you meant name."
+    assert place("0123456789012345678901234567890123456789", 30) == "...012345678901234567890123456789"
+    assert explain(.Io("127.0.0.1:1: Connection refused"), "x") == "127.0.0.1:1: Connection refused"
+}

@@ -157,7 +157,7 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
         }
     }
     fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
-    fn trouble(what: str) { std.sys.Stdio.eprintln("bench: PostgreSQL: $what") }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("bench: $what") }
     fn inline(req: http.Request) -> http.Response {
         if req.route_id() == R_JSON { return json_page(std.json.encode(Message { message: "Hello, World!" })) }
         page("text/plain", "Hello, World!")

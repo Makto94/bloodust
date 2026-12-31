@@ -52,6 +52,33 @@ layer Clubs: bloodust.App needs { std.sys.Stdio } {
 - **Statements are prepared at start.** A wrong one stops the start with PostgreSQL's reason, not the first visitor.
 
 
+## Its `package.blood`
+
+Then run `blood pkg lock`.
+
+```blood
+Package {
+    name: "clubs"
+    entry: "clubs.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bloodust"
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.0", path: "bloodust" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+```
+
 ## Rounds and transactions
 
 - Each round is its own transaction, unless the request calls `q.hold()` or `q.hold_serializable()`: then every round from there on

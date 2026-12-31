@@ -1,0 +1,41 @@
+/// A page of notes: a table, a form, a health page.
+namespace notes
+
+const NOTES: str = "SELECT id, body FROM note ORDER BY id DESC LIMIT 100"
+const ADD: str = "INSERT INTO note (body) VALUES ($$1)"
+
+@derive(dust.Row)
+struct Note { id: i64, body: str }
+
+layer Notes: dust.Site {
+    fn routes(mut r: dust.Routes) {
+        r.get("/") { c => try home(mut c) }
+        r.post("/notes") { c => try add(mut c) }
+        r.health("/up")
+    }
+    fn statements() -> Vec<str> { [NOTES.clone(), ADD.clone()] }
+    fn migrations() -> Vec<str> {
+        ["CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text NOT NULL CHECK (length(body) BETWEEN 1 AND 500))"]
+    }
+}
+
+fn home(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let news = c.news() ?? ""
+    let notes = c.all<Note>(NOTES, [])?
+    http.Response.html(200, html"""
+        <!doctype html><html lang="en"><meta charset="utf-8"><title>Notes</title>
+        <p>$news</p>
+        <form method="post" action="/notes"><input name="body" maxlength="500" required> <button>Add</button></form>
+        <ul>${[html"<li>${n.body}</li>" for n in notes]}</ul></html>
+        """)
+}
+
+fn add(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = c.run(ADD, [.Text(c.field("body").trim())])?
+    c.tell("Saved.")
+    dust.to("/")
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Notes } { dust.run(dust.Settings {}) }
+}

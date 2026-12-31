@@ -62,14 +62,35 @@ a job, JSON.
 
 ## Your own project
 
-Copy [`examples/library`](examples/library), or put this in `package.blood` with your own name. Blood wants every permission of a
-dependency written down. Then run `blood pkg lock`.
+Copy the folder [`template`](template): a page, a form, a table and a test. Then run `blood pkg lock && blood run`. Its `package.blood`
+is this, because Blood wants every permission of a dependency written down:
 
 ```blood
-PACKAGE
+Package {
+    name: "notes"
+    entry: "notes.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "dust"
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.0", path: "dust" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["dust", "bloodust"], source: .Git { url: "https://github.com/Makto94/bloodust.git", path: "bloodust" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["dust", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
 ```
 
-A whole program is a layer and a `main`:
+To name something of the engine too, such as `bloodust.Options`, move it from `grants` to `deps`. A whole program is a layer and a `main`:
 
 ```blood
 layer Notes: dust.Site {

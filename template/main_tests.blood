@@ -1,0 +1,15 @@
+namespace notes
+
+test "what people typed is shown, not run" {
+    provide { Notes } {
+        let end = dust.Trial.get("/").told(["id", "body"], [[.Some("1"), .Some("<b>milk</b>")]]).run()
+        assert end.status == 200 && end.body.contains("&lt;b&gt;milk")
+    }
+}
+
+test "an empty note is refused by the table" {
+    provide { Notes } {
+        assert dust.Trial.post("/notes", "body=+milk").changed(1).run().status == 303
+        assert dust.Trial.post("/notes", "body=").refused("23514").run().status == 400
+    }
+}

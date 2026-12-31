@@ -26,10 +26,10 @@ def frame(f):
     def text(x, y, s, size, c=INK, a=1., w="Bold", anchor="ls"):
         if a > .01: d.text((x, y), s, font=font(size, w), fill=blend(c, a), anchor=anchor)
     if f < INTRO:
-        a = ease((f - 4) / 18); out = 1 - smooth((f - INTRO + 9) / 9); half = d.textlength("BlooDust", font=font(210)) / 2
+        a = 1.; out = 1 - smooth((f - INTRO + 9) / 9); half = d.textlength("BlooDust", font=font(210)) / 2
         x = W / 2 - half; text(x, 560 + 50 * (1 - a), "Bloo", 210, INK, a * out); text(x + d.textlength("Bloo", font=font(210)), 560 + 50 * (1 - a), "Dust", 210, RED, a * out)
-        text(W / 2, 660, "A web server engine and framework for Blood, built around PostgreSQL", 44, SOFT, ease((f - 20) / 16) * out, "Semibold", "ms")
-        text(W / 2, 740, "v0.2.2", 44, INK, ease((f - 30) / 16) * out, "Bold", "ms"); return im
+        text(W / 2, 660, "A web server engine and framework for Blood, built around PostgreSQL", 44, SOFT, out, "Semibold", "ms")
+        text(W / 2, 740, "v0.2.2", 44, INK, out, "Bold", "ms"); return im
     k = (f - INTRO) // LEN
     if k < len(SCENES):
         u = f - INTRO - k * LEN; title, unit, rows, verdict = SCENES[k]; out = 1 - smooth((u - LEN + 9) / 9); a = ease(u / 14) * out

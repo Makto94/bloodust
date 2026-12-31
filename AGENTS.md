@@ -49,7 +49,7 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 | sessions | `c.remember("user", "7")`, `c.recall("user")`, `c.forget_all()`, `c.tell("Saved.")` and `c.news()` |
 | visitor's address | `c.address()`: what the proxy in front wrote; use it in the key of `c.limit`, with the name: a limit by name alone lets a stranger keep its owner out |
 | passwords | `c.hash_password(p)?`, `c.check_password(p, saved)?` with `None` when nobody has that name |
-| later | `c.later("remind", "7")` or `c.later_in(3600, "remind", "7")`, and in `routes` `r.job("remind") { c => try remind(mut c) }`: a handler like the others, where `c.input` is `"7"` and the end is `dust.done()`. `fail` has it tried again. Without a handler it goes to `Site.work` |
+| later | `c.later("remind", "7")` or `c.later_in(3600, "remind", "7")`, and in `routes` `r.job("remind") { c => try remind(mut c) }`: a handler like the others, where `c.input` is `"7"` and the end is `dust.done()`. `fail` has it tried again. Each statement has 25 seconds: split long chores. Without a handler it goes to `Site.work`, which must return `None` for names it does not know |
 | a job that repeats | the last thing the handler asks is `c.later_in(86400, "sweep", "")`, or it begins with `c.hold()?`: then it never becomes two; a migration step leaves the first: `INSERT INTO dust_job (name, input) VALUES ('sweep', '')` |
 | call another service | `c.work("pay", text)?`, done by `Site.work` away from the page: `None` when it gave up |
 
@@ -58,7 +58,8 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 1. **Outside `c.hold()?` each trip is its own transaction**, already saved when the next one leaves. If a handler reads, decides and writes, or
    writes in two trips, call `c.hold()?` first and lock what you decide on with `SELECT ... FOR UPDATE`; or call `c.hold_serializable()?` and lock
    nothing.
-2. Ask `c.work`, `c.check_password` and `c.limit` **before** `c.hold`. End questions with `?`, not `?? value`: `c.one(..) ?? 0` means 0 for a
+2. Ask `c.work`, `c.check_password` and `c.limit` **before** `c.hold`. `c.later` comes **after** `c.hold`, or it is saved even if the
+   transaction is undone. End questions with `?`, not `?? value`: `c.one(..) ?? 0` means 0 for a
    missing row; a refusal ends the request all the same. Never write a loop that waits for an answer to change.
    A job may run twice, so make it harmless: call `c.hold()?` first and what it writes counts once. `c.work` comes before `c.hold` there too.
 3. **Let a constraint refuse duplicates** (`UNIQUE`, `EXCLUDE`). It becomes 409, and an impossible value or a missing reference 400. To say

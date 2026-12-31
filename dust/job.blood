@@ -16,7 +16,12 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
     let said: Vec<bloodust.Said> = []
     let open = false
     let lost = false
-    for _ in 0..MAX_TRIPS {
+    // How much was known when the transaction began, and how often it had to begin again.
+    let begun: u64 = 0
+    let met: u64 = 0
+    let trips: u64 = 0
+    while trips < MAX_TRIPS {
+        trips += 1
         let ctx = new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)
         ctx.input = input.clone()
         let r = Routes { want: .None, job: .Some(name.clone()), at: 0, all: [], jobs: [], ctx: .Some(move ctx), ended: .None }
@@ -34,9 +39,16 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
                     delete(mut conn, id, watch)?
                     return .None
                 }
-                let _ = tell(mut conn, DONE, [pg.Param.text(id)], watch)?
                 // It can still be refused, as for a constraint that waits until the end.
-                return refusal_of(try tell(mut conn, "COMMIT", [], watch))?
+                let refused = refusal_of(try tell(mut conn, DONE, [pg.Param.text(id)], watch))?
+                if refused is .Some(_) { let _ = tell(mut conn, "ROLLBACK", [], watch)? } else { refused = refusal_of(try tell(mut conn, "COMMIT", [], watch))? }
+                let .Some(no) = refused else { return .None }
+                if !(has_met(no) && met < MEETINGS) { return .Some(refusal_words(no.code, no.message)) }
+                met += 1
+                trips = 0
+                open = false
+                while said.len() > begun { let _ = said.pop() ?? break }
+                rest(met)
             }
             .Undo(response) => {
                 if open { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
@@ -57,6 +69,7 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
                 if (hold != .No || last) && !open {
                     let _ = tell(mut conn, if hold == .Serializable { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" }, [], watch)?
                     open = true
+                    begun = first
                 }
                 if !open && !alone { let _ = tell(mut conn, "BEGIN", [], watch)? }
                 let no: Option<pg.ServerError> = .None
@@ -93,7 +106,14 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
                 } else if no is .Some(_) && (open || !alone) { let _ = tell(mut conn, "ROLLBACK", [], watch)? }
                 if no is .Some(e) {
                     // The questions of a trip are refused together.
-                    if open && (e.code == "40001" || e.code == "40P01") { return .Some("it met another transaction (${e.code})") }
+                    if open && has_met(e) && met < MEETINGS {
+                        met += 1
+                        trips = 0
+                        open = false
+                        while said.len() > begun { let _ = said.pop() ?? break }
+                        rest(met)
+                        continue
+                    }
                     lost = open
                     open = false
                     while said.len() > first { let _ = said.pop() ?? break }
@@ -106,10 +126,18 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
     .Some("more than $MAX_TRIPS trips to PostgreSQL")
 }
 
-priv fn refusal_of(move ended: Result<pg.QueryResult, pg.Error>) -> Option<str> fails { pg.Error } {
+/// How often a transaction that met another begins again, before the try counts as failed.
+priv const MEETINGS: u64 = 40
+
+priv fn has_met(e: pg.ServerError) -> bool { e.code == "40001" || e.code == "40P01" }
+
+/// A little longer each time, up to half a second.
+priv fn rest(met: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(met * 10, 500).to_i64())) }
+
+priv fn refusal_of(move ended: Result<pg.QueryResult, pg.Error>) -> Option<pg.ServerError> fails { pg.Error } {
     match ended {
         .Ok(_) => .None,
-        .Err(.Server(e)) => .Some(refusal_words(e.code, e.message)),
+        .Err(.Server(e)) => .Some(e.clone()),
         .Err(e) => fail e.clone(),
     }
 }

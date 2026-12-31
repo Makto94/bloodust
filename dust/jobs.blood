@@ -1,8 +1,10 @@
 /// The jobs that [[Ctx.later]] left, done one at a time beside each process.
 namespace dust
 
-/// A job that gives up is tried again after 10 seconds, then 20, 40 and so on, up to a day, this many times. Then it stays in the table.
-priv const TRIES: u64 = 12
+/// A job that gives up is tried again after 10 seconds, then 20, 40 and so on, up to a day, this many times: about 17 days. Then it
+/// stays in the table, and each start says so.
+priv const TRIES: u64 = 30
+priv const STUCK: str = "SELECT count(*) FROM dust_job WHERE tries >= $$1"
 
 /// Several, because others may be busy with the first ones.
 priv const DUE: str = "SELECT id FROM dust_job WHERE due <= now() AND tries < $$1 ORDER BY due LIMIT 100"
@@ -84,6 +86,8 @@ priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std
     let swept: u64 = 0
     let handled = all_jobs()
     let _ = tell(mut conn, JOB_LIMITS, [], watch)?
+    let stuck = cell(say(mut conn, STUCK, "$TRIES", 7, watch)?, 0)
+    if stuck != "0" { std.sys.Stdio.eprintln("dust: $stuck jobs have failed $TRIES times and are not tried any more: UPDATE dust_job SET tries = 0, due = now() WHERE tries >= $TRIES") }
     let done = std.sync.Shared.with_mutex<Seen, Vec<str>>(watch, |mut s: Seen| -> Vec<str> { s.done.clone() })
     for id in done { delete(mut conn, id, watch)? }
     while !std.tasks.scope_cancelled() {
@@ -110,7 +114,7 @@ priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std
                     else if Site.work(name, cell(taken, 1)) is .Some(_) {
                         delete(mut conn, id, watch)?
                         .None
-                    } else { .Some("`work` returned nothing") }
+                    } else { .Some("no `r.job` has this name, and `work` returned nothing") }
                 if gave_up is .Some(why) { std.sys.Stdio.eprintln("dust: job $id `$shown` gave up, try $tries of $TRIES: $why") }
             }
             let _ = say(mut conn, UNLOCK, id, 6, watch)?

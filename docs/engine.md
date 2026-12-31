@@ -83,7 +83,7 @@ Package {
 
 - Each round is its own transaction, unless the request calls `q.hold()` or `q.hold_serializable()`: then every round from there on
   is one transaction on a connection of its own, and the response leaves only after PostgreSQL has confirmed the `COMMIT`. Return
-  `.Undo(response)` to roll back. `Options.held_links` (2) says how many transactions one reactor has open at once; the others wait. PostgreSQL ends one
+  `.Undo(response)` to roll back. `Options.held_links` (4) says how many transactions one reactor has open at once; the others wait. PostgreSQL ends one
   that hears nothing for a minute, so a network that dies does not leave rows locked.
   `pay` in [`bench/twins/main.blood`](../bench/twins/main.blood) reads two accounts, decides, and moves money between them.
 - When two transactions meet, PostgreSQL ends one (`40001`, `40P01`): the visitor gets 503 and nothing was written. The engine does not

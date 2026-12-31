@@ -104,7 +104,7 @@ pub struct Options {
     pub slow_timeout_ms: u64 = 30_000,
     /// Extra connections per reactor for the requests that call [[Questions.hold]]: how many transactions one reactor
     /// may have open at once. The others wait in line, as long as `timeout_ms`.
-    pub held_links: u64 = 2,
+    pub held_links: u64 = 4,
     /// Threads per reactor for [[App.work]], and how long a request waits for one.
     pub hands: u64 = 1,
     /// Threads of each reactor for [[Questions.reckon]].

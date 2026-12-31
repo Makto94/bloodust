@@ -29,6 +29,10 @@ priv const OWN: str = """
     CREATE INDEX IF NOT EXISTS dust_job_due ON dust_job (due);
     """
 
+priv const OWN_THERE: str = """
+    SELECT count(to_regclass(name)) = 5 FROM unnest(ARRAY['dust_step', 'dust_alone', 'dust_hit', 'dust_job', 'dust_job_due']) AS name
+    """
+
 fn told(e: pg.Error) -> Wrong { Wrong { what: bloodust.explain(e, "") } }
 
 /// Runs the steps that have not run yet, each in a transaction with its own mark, and tells it. Two servers that start together take turns.
@@ -52,7 +56,9 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { Dia
         if text_of(got[0].rows[0][0]) == "t" { break }
         std.sys.Clock.sleep(std.time.millis(200))
     }
-    let _ = conn.simple_query("BEGIN; $OWN COMMIT") catch { e => fail told(e) }
+    // Not when all is there: who serves may be a user of PostgreSQL that owns nothing.
+    let there = conn.simple_query(OWN_THERE) catch { e => fail told(e) }
+    if text_of(there[0].rows[0][0]) != "t" { let _ = conn.simple_query("BEGIN; $OWN COMMIT") catch { e => fail told(e) } }
     let known = conn.simple_query("SELECT step, hash FROM dust_step ORDER BY step") catch { e => fail told(e) }
     let rows = known[known.len() - 1].rows.len()
     let ran: u64 = 0

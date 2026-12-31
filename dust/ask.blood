@@ -173,18 +173,20 @@ pub fn Ctx.limit(mut c: Ctx, key: str, most: i64, seconds: i64) fails { Stop } {
     if c.hold != .No { fail c.breaks(.No { status: 500, why: "a limit inside a transaction would be undone with it: call it before" }) }
     let slot = c.now / seconds
     // An index of PostgreSQL refuses a long key, and visitors write part of it.
-    let short = if key.len() > 200 { std.enc.hex_32(std.hash.blake3(std.bytes.of_str(key))) } else { key.clone() }
+    let short = "$seconds $key"
+    if short.len() > 200 { short = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(short))) }
     let hits = c.one<i64>(COUNT_HIT, [.Text(short), .Int(slot), .Int((slot + 1) * seconds)])?
     if hits > most { fail .Answer(http.Response.status(429).with_added_header("retry-after", "${(slot + 1) * seconds - c.now}")) }
 }
 
-/// Leaves the job `name` for after this request, saved with its transaction: if that is undone, the job never was. The handler that
-/// [[Routes.job]] gave to `name` does it, or [[Site.work]] when there is none. One that gives up is tried again, up to 12 times in
-/// about six hours. It may be done twice if the server, or its connection to PostgreSQL, ends in the middle: a handler that calls
+/// Leaves the job `name` for after this request, saved with its transaction: if that is undone, the job never was. So call it after
+/// [[Ctx.hold]], if there is one. The handler that
+/// [[Routes.job]] gave to `name` does it, or [[Site.work]] when there is none. One that gives up is tried again, up to 30 times in
+/// about 17 days. It may be done twice if the server, or its connection to PostgreSQL, ends in the middle: a handler that calls
 /// [[Ctx.hold]] first is not, for what it writes in PostgreSQL.
 pub fn Ctx.later(mut c: Ctx, name: str, input: str) { c.later_in(0, name, input) }
 
-/// Like [[Ctx.later]], not before `seconds` from now. A job that calls it for itself at its end repeats for ever.
+/// Like [[Ctx.later]], not before `seconds` from now. A job that calls it for itself at its end repeats.
 pub fn Ctx.later_in(mut c: Ctx, seconds: i64, name: str, input: str) {
     let _ = c.ask(ADD_JOB, [.Text(name.clone()), .Text(input.clone()), .Int(seconds)])
 }

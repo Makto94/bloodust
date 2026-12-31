@@ -124,8 +124,9 @@ fn dress(move response: http.Response, rules: Rules) -> http.Response {
     dressed
 }
 
-/// What the log says of a refusal. In class 22 the message quotes the value, and a visitor may have written it: it stays out.
+/// What the log says of a refusal. In class 22, and where a value has a grammar of its own as in a search, the message quotes the value, and a visitor may have written it: it stays out.
 fn refusal_words(code: str, message: str) -> str {
+    if code == "42601" { return "a value is not written as it should ($code)" }
     if !code.starts_with("22") { return "${bloodust.on_one_line(message)} ($code)" }
     match code {
         "22P02" | "22007" => "a value is not written as its type wants ($code)",

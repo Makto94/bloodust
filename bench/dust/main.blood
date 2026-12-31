@@ -25,6 +25,7 @@ layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.post("/sit/{who}") { c => try sit(mut c) }
         r.post("/job/{name}/{input}") { c => try leave_job(mut c) }
         r.job("job") { c => try once(mut c) }
+        r.job("touch") { c => try touch(mut c) }
         r.job("tick") { c => .Ok(tick(mut c)) }
         r.job("odd") { c => try odd(mut c) }
         r.job("commit") { c => try refused_at_the_end(mut c) }
@@ -106,6 +107,17 @@ fn once(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let id = std.num.parse_i64(c.input) ?? fail dust.stop(400)
     if c.one<i64>(MONEY, [.Int(1)])? < 0 { fail dust.stop(500) }
     let _ = c.run(DONE, [.Int(id)])?
+    dust.done()
+}
+
+/// Meets those who move money, and changes nothing.
+fn touch(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold_serializable()?
+    let has = c.one<i64>(MONEY, [.Int(1)])?
+    if has > 0 {
+        let _ = c.run(TAKE, [.Int(1), .Int(1)])?
+        let _ = c.run(GIVE, [.Int(1), .Int(1)])?
+    }
     dust.done()
 }
 

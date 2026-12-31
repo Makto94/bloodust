@@ -54,7 +54,7 @@ a job, JSON.
 | **Passwords** | Argon2id away from the threads that serve; an unknown name takes as long as a wrong password |
 | **Forms** | `c.field("title")`, `c.form<T>()?`, `c.query<T>()?`, `c.json<T>()?`. What another site sends is refused |
 | **Pages** | Blood's `html"..."`, which escapes what people typed. A strict `Content-Security-Policy` from the start |
-| **Jobs** | `c.later("remind", input)`, or `c.later_in(seconds, ..)`, is saved with the transaction: if that is undone the job never was. `r.job("remind")` gives it a handler like that of a page, with questions and transactions. It is tried again when it fails, up to 12 times in about six hours. One that leaves itself again repeats |
+| **Jobs** | `c.later("remind", input)`, or `c.later_in(seconds, ..)`, is saved with the transaction: if that is undone the job never was. `r.job("remind")` gives it a handler like that of a page, with questions and transactions. It is tried again when it fails, up to 30 times in about 17 days; then it stays in `dust_job`, and each start says so. One that leaves itself again repeats. Each of its statements has 25 seconds |
 | **Work** | `c.work(name, input)?` runs something slow, such as a call to another service, on another thread. Passwords have threads of their own |
 | **Limits** | `c.limit("enter $name", 10, 60)?` counts in PostgreSQL, so for all your servers together |
 | **Tests** | `dust.Trial` runs a handler without a server and without a database: you say what PostgreSQL answers |
@@ -116,12 +116,18 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 
 **In production**
 
-- Put a proxy with HTTPS in front, and let it pass the `Host` header: forms are checked against it.
+- Put a proxy with HTTPS in front, and let it pass the `Host` header, against which forms are checked, and add the address of the visitor. In nginx:
+  `proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. Whoever reaches the program without the proxy
+  can write any address, and pass the limits that count by address.
 - Set `WORKERS=2` or more. In Blood a bug such as an index out of bounds ends its process: the others then go on while a new one
   starts. The requests it was serving are cut. Keep a supervisor too, such as systemd with `Restart=always`: when PostgreSQL is away at
   the start, the program ends.
 - Leave room in `max_connections`: it keeps `workers × (reactors × (links + slow_links + held_links) + 1)` connections, with `workers` at
-  least 1. By default that is 5, and 10 with `WORKERS=2`. Connect directly: PgBouncer in its usual configuration refuses it.
+  least 1. By default that is 7, and 14 with `WORKERS=2`.
+- A process holds 4 transactions at once (`held_links`); the others wait, also those that touch other rows, and get 503 when it takes too long.
+  Raise it if yours wait for each other often.
+- The user of PostgreSQL that serves need not own the tables: let the owner run `your-program migrate`, and give the other
+  `SELECT` on `dust_step`, and `SELECT, INSERT, UPDATE, DELETE` on `dust_hit`, `dust_job` and your own. Connect directly: PgBouncer in its usual configuration refuses it.
 - A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
   first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop takes up to 6 seconds and answers whoever is waiting; a job that is running is cut 9 seconds
   after the stop when there are workers, and done again later. Without workers the stop waits for the end of the job.

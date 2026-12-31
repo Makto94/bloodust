@@ -117,8 +117,9 @@ pub struct Options {
     pub max_conns: u64 = 20_000,
     /// The bytes one connection may hold of what PostgreSQL answered. A larger answer ends the connection.
     pub max_answer: u64 = 67_108_864,
-    /// How long a stop waits for the requests that are being answered. Shorter than `timeout_ms`, it cuts some whose write is saved.
-    pub drain_ms: u64 = 6000,
+    /// How long a stop waits, at most, for the requests that are being answered: it ends as soon as nobody waits. Shorter than
+    /// `work_ms` and `timeout_ms` together, it can cut a request whose work is done and not yet written down.
+    pub drain_ms: u64 = 16_000,
     /// Lets another copy of the program listen on the same port, so that a new version starts before the old one is told to
     /// stop. Otherwise a second copy does not start.
     pub share_port: bool = false,
@@ -311,6 +312,8 @@ priv fn run_loop(move shard: Shard, target: Target, options: Options, dialer: Di
     let ended: Option<str> = provide { http.SseHub.None, Lane(target.clone(), dialer, pace, cell, wake), http.Ticker.None, http.PipeLane.None, Gate } {
         serve_http(move settings, stop, over)
     }
+    let cut = std.sync.Shared.with_mutex<Shard, Vec<(u32, u64)>>(cell, |mut s: Shard| -> Vec<(u32, u64)> { s.unfinished() })
+    tell_cut(cut)
     if ended is .Some(reason) { fail Stopped { reason } }
 }
 
@@ -369,6 +372,11 @@ fn Link.open_first(mut l: Link, target: Target, dialer: Dialer, mut questions: Q
         if l.phase == .Down || (l.phase == .Dialing && l.trouble.len() > 0) { fail Stopped { reason: "PostgreSQL at ${target.place()}: ${l.trouble}" } }
         if !l.turn(0, target, dialer, mut questions, std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.nanos(500_000)) }
     }
+}
+
+/// Whoever is on duty must know which requests had begun something and did not get to its end.
+fn tell_cut(cut: Vec<(u32, u64)>) needs { App } {
+    for (route, times) in cut { App.trouble("${App.route_name(route)}: the stop cut $times before the end, after `drain_ms` or because the visitor had left: what they had begun may be done") }
 }
 
 /// The answer to a request that matches no route.

@@ -26,24 +26,24 @@ priv const SILENCE_NS: u64 = 30_000_000_000
 /// `told` is the last trouble that the log has, and `told_at` when it got it.
 struct Seen { since: u64, done: Vec<str>, told: str, told_at: u64 }
 
-fn do_jobs(database: pg.Config, rules: Rules) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
+fn do_jobs(database: pg.Config, roots_pem: str, rules: Rules) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
     let watch = std.sync.Shared.new_mutex<Seen>(Seen { since: 0, done: [], told: "", told_at: 0 })
     defer watch.release_mutex()
     while !std.tasks.scope_cancelled() {
-        watch_jobs(database, rules, watch)
+        watch_jobs(database, roots_pem, rules, watch)
         if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(2)) }
     }
 }
 
 /// Works through one connection, and gives it up when it has been silent for too long.
-priv fn watch_jobs(database: pg.Config, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
+priv fn watch_jobs(database: pg.Config, roots_pem: str, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
     std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = 0 })
     let ended = std.sync.WaitFlag.new()
     defer ended.close()
     scope {
         let working = fork {
             defer ended.notify_all()
-            if (try do_jobs_on(database, rules, watch)) is .Err(e) { complain(e, watch) }
+            if (try do_jobs_on(database, roots_pem, rules, watch)) is .Err(e) { complain(e, watch) }
         }
         loop {
             if ended.wait_timeout(1_000_000_000) { return working.join_ok() }
@@ -73,10 +73,10 @@ priv fn complain(e: pg.Error, watch: std.sync.Shared<std.sync.Mutex<Seen>>) need
     if new { std.sys.Stdio.eprintln("dust: no jobs are done now: PostgreSQL: $what") }
 }
 
-priv fn do_jobs_on(database: pg.Config, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
+priv fn do_jobs_on(database: pg.Config, roots_pem: str, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
     let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = now })
-    let conn = pg.connect(database)?
+    let conn = bloodust.connect(database, roots_pem)?
     let ended = try work_through(mut conn, rules, watch)
     conn.close()
     ended?

@@ -74,7 +74,8 @@ neighbours are busy. Raw: [`cpu-0.2.0.txt`](../bench/results/cpu-0.2.0.txt).
 | `/json`, two cores | 23.4 µs | **23.0 µs** | 26.8 µs |
 | One row, two cores | 28.0 µs | 30.4 µs | **26.0 µs** |
 
-TLS, held transactions and workers cost the standard loop little: up to about a tenth when a page reads. `.Lean` gives that back and more when a page
+None of these runs used TLS, held transactions or workers: having them in the engine costs the standard loop up to about a tenth when a page reads. Using
+TLS costs more: in a smaller trial of ours, about twice the processor time of the server for each request. `.Lean` gives that back and more when a page
 reads from PostgreSQL. On `/json` with two cores it did not help. It is newer and has served less: try it with your own load.
 
 ## On a real site
@@ -98,7 +99,7 @@ The site is private, so its raw data is not here: take this section as our word,
 ## What `dust` costs
 
 One row by key over TCP, the same question to the engine alone and through [a handler of the framework](../bench/cost/main.blood). It runs the handler
-twice, keeps the request, and adds the session, the security headers and a random seed: about **9 µs** of its own time for each request. With two cores that was
+twice, keeps the request, and adds the session, the security headers and a random seed: between **7 and 16 µs** of processor time for each request, by loop and number of cores. With two cores that was
 41,968 requests per second against 49,412, a sixth less. With one core and the lean loop, where the engine costs least, 20,798 against 31,429, a third less.
 Raw: [`framework-cost.txt`](../bench/results/framework-cost.txt), [`cpu-0.2.0.txt`](../bench/results/cpu-0.2.0.txt).
 

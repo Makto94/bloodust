@@ -73,7 +73,7 @@ Package {
     deps: [
         Dep {
             name: "dust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.0", path: "dust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.1", path: "dust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "crypto", source: .Blood }
@@ -90,7 +90,13 @@ Package {
 }
 ```
 
-To name something of the engine too, such as `bloodust.Options`, move it from `grants` to `deps`. A whole program is a layer and a `main`:
+To name something of the engine too, such as `bloodust.Options`, replace the first line of `grants` with this one in `deps`:
+
+```blood
+Dep { name: "bloodust", source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.1", path: "bloodust" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
+
+A whole program is a layer and a `main`:
 
 ```blood
 layer Notes: dust.Site {
@@ -129,7 +135,7 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 - The user of PostgreSQL that serves need not own the tables: let the owner run `your-program migrate`, and give the other
   `SELECT` on `dust_step`, and `SELECT, INSERT, UPDATE, DELETE` on `dust_hit`, `dust_job` and your own. Connect directly: PgBouncer in its usual configuration refuses it.
 - A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
-  first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop takes up to 6 seconds and answers whoever is waiting; a job that is running is cut 9 seconds
+  first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop answers whoever is waiting, for up to 16 seconds (`drain_ms`), and the log says what it had to cut. Docker kills after 10 seconds: give it `--stop-timeout 20`. A job that is running is cut 19 seconds
   after the stop when there are workers, and done again later. Without workers the stop waits for the end of the job.
 - The version before can be started again after a migration, as long as its statements still work.
 - A password costs about 50 ms of a processor. One thread checks them, about 20 a second (`sum_hands`): more are 504, for everybody. Limit who enters **and** who joins, by
@@ -137,7 +143,9 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 - `c.work` has one thread too (`hands`): calls of 3 seconds pass one at a time. Work that has begun is finished also when its visitor has had a 504,
   so let the other service refuse the same payment twice.
 - A job with a bug ends its process at each try, and the log says its number: `DELETE FROM dust_job WHERE id = ...`.
-- For a database on another machine use `sslmode=verify-full`. `prefer`, the default, accepts one without TLS.
+- For a database on another machine use `sslmode=verify-full`. `prefer`, the default, accepts one without TLS; on this machine it does without.
+  Whenever there is TLS the certificate is checked, also with `require`: it must be known to the system or be in `roots_pem` of
+  `bloodust.Options`, and the address must hold the name written in it.
 
 ## What to know before you choose it
 
@@ -164,7 +172,7 @@ loses and how to repeat them are in [`docs/numbers.md`](docs/numbers.md).
 | A page: read, sort, HTML | 28,281 | 21,018 | **1.28x** | 9,897 | **2.8x** |
 
 The machine is shared and was noisy, so each ratio is the median of the rounds, not the first number divided by the second. On a page that asks PostgreSQL
-nothing, [vortex](https://github.com/yp3y5akh0v/vortex) is faster. `dust` takes about 9 µs more for each request: between a sixth and a third fewer requests
+nothing, [vortex](https://github.com/yp3y5akh0v/vortex) is faster. `dust` takes 7 to 16 µs more of a processor for each request: between a sixth and a third fewer requests
 on the smallest page there is. The [engine](docs/engine.md) can be used by itself.
 
 ## License

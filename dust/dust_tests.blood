@@ -187,7 +187,7 @@ test "a cookie is kept from scripts and from plain HTTP, and one too large is no
 }
 
 test "only paths of this site" {
-    for (path, there) in [("/a?b=1", "/a?b=1"), ("//evil.example", "/"), ("https://evil.example", "/"), ("/\\evil.example", "/"), ("", "/")] {
+    for (path, there) in [("/a?b=1", "/a?b=1"), ("//evil.example", "/"), ("https://evil.example", "/"), ("/\\evil.example", "/"), ("", "/"), ("/a\r\nset-cookie: b", "/"), ("/a\0", "/"), ("/a\u{7f}", "/"), ("/perché", "/perché")] {
         assert to(path).header("location") == .Some(there.clone())
     }
 }
@@ -246,6 +246,17 @@ test "a long key is shortened, and what a visitor wrote stays out of the log" {
         let bad = Trial.post("/form", "fruit=fig&count=4111%0Adust: false").run()
         assert bad.status == 400 && bad.why == "the field 'count' does not fit its type"
     }
+}
+
+test "a wrong address of the database says why, without the password" {
+    assert wrong_url("postgres://me@h/db?channel_binding=require", "unknown PostgreSQL URL parameter 'channel_binding'").contains("channel_binding")
+    assert wrong_url("postgres://me@h/db?sslrootcert=/ca.pem", "unsupported TLS URL parameter 'sslrootcert'").contains("roots_pem")
+    let broken = wrong_url("postgres://me:one?two=3@h/db", "unknown PostgreSQL URL parameter 'two'")
+    assert !broken.contains("two") && broken.contains("%3F")
+}
+
+test "a transaction that meets another has all its trips again, and not forever" {
+    assert after_meeting(55) == MET && after_meeting(MET + 100) == 2 * MET
 }
 
 test "a refusal is told without the value that somebody wrote" {

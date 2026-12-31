@@ -37,8 +37,8 @@ fn told(e: pg.Error) -> Wrong { Wrong { what: bloodust.explain(e, "") } }
 
 /// Runs the steps that have not run yet, each in a transaction with its own mark, and tells it. Two servers that start together take turns.
 /// A program older than the database goes on, so that a release can be taken back: its statements are checked at the start anyway.
-fn migrate(database: pg.Config, steps: Vec<str>) needs { Dial, std.sys.Stdio } fails { Wrong } {
-    let conn = pg.connect(database) catch { e => fail told(e) }
+fn migrate(database: pg.Config, roots_pem: str, steps: Vec<str>) needs { Dial, std.sys.Stdio } fails { Wrong } {
+    let conn = bloodust.connect(database, roots_pem) catch { e => fail told(e) }
     let ran = try migrate_on(mut conn, steps)
     conn.close()
     let (new, there) = ran?

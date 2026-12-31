@@ -623,6 +623,7 @@ fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options
     bell.close()
     for at in 0..f.seats.len() { if f.seats[at].fd >= 0 { close_raw(f.seats[at].fd) } }
     if f.listener >= 0 { close_raw(f.listener) }
+    tell_cut(f.shard.unfinished())
     for at in 0..f.shard.links.len() { f.shard.links[at].hang_up(0) }
     .Some(reason)
 }

@@ -29,6 +29,16 @@ fn secure_for(config: pg.Config) -> Secure {
     }
 }
 
+/// A connection of `pkg/pg`, encrypted when those of the reactors are, and trusting the same certificates: for migrations and jobs.
+pub fn connect(database: pg.Config, roots_pem: str) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { pg.Error } {
+    let config = database.clone()
+    if secure_for(database) == .Never { config.sslmode = .Disable }
+    if roots_pem.len() == 0 || config.sslmode == .Disable { return pg.connect(config)? }
+    let roots = tls.TrustStore.from_pem(roots_pem) catch { e => fail pg.Error.Tls("cannot read the certificates to trust: ${std.text.show(e)}") }
+    pg.connect_with_roots(config, move roots)?
+}
+
 /// The name PostgreSQL must prove to have, and who may vouch for it.
 fn trust_for(host: str, roots_pem: str) -> tls.Client needs { std.sys.TlsRoots } fails { Stopped } {
     let server_name = tls.ServerName.parse(host) catch { _ => fail Stopped { reason: "$host cannot be checked by TLS" } }
@@ -179,7 +189,7 @@ priv fn shake(client: tls.Client, move fd: std.os.Fd, limit: u64)
     }
 }
 
-priv fn of_tls(e: tls.Error) -> Trouble { Trouble { text: "TLS: ${std.text.show(e)}" } }
+priv fn of_tls(e: tls.Error) -> Trouble { Trouble { text: with_advice("TLS: ${std.text.show(e)}") } }
 
 /// What one turn of a tunnel found.
 @derive(Copy)

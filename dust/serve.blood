@@ -7,7 +7,7 @@ const FILES: u32 = 1_000_000
 /// A file kept in memory from the start.
 struct File { path: str, kind: str, tag: str, body: Vec<u8> }
 
-layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App needs {
+layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str): bloodust.App needs {
     Site, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -41,7 +41,12 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
         let .Some(kept) = q.take_kept() else { return .Reply(failed_page(call, failure, rules)) }
         if may_retry(failure) {
             // Back to where the transaction began, and once more.
-            kept.marks[TRIPS] += MET
+            kept.marks[TRIPS] = after_meeting(kept.marks[TRIPS])
+            let met = kept.marks[TRIPS] / MET
+            if met > MEETINGS {
+                let marks = kept.marks
+                return finish(new_ctx(move kept, rules), marks, call.route, .Oops { status: 503, why: "it met other transactions $met times" }, rules, mut q)
+            }
             if kept.marks[HELD] > 0 { while kept.said.len() > kept.marks[HELD] - 1 { let _ = kept.said.pop() ?? break } }
         } else {
             // The end of a transaction was refused: there is no question to pin it on.
@@ -69,7 +74,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
         let all = all_routes()
         if route.to_u64() < all.len() { "${http.method_name(all[route.to_u64()].method)} ${all[route.to_u64()].pattern}" } else { "/static/" }
     }
-    fn beside() { do_jobs(database, rules) }
+    fn beside() { do_jobs(database, roots_pem, rules) }
 }
 
 /// The time and the seed of a request.
@@ -124,9 +129,6 @@ fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules
             let next = marks
             next[TRIPS] += 1
             if next[TRIPS] % MET > MAX_TRIPS {
-                if next[TRIPS] > MET {
-                    return finish(move c, marks, route, .Oops { status: 503, why: "it met other transactions ${next[TRIPS] / MET} times" }, rules, mut q)
-                }
                 return finish(move c, marks, route, .Oops { status: 500, why: "more than $MAX_TRIPS trips to PostgreSQL: ask together what can go together" }, rules, mut q)
             }
             let asked: u32 = 0

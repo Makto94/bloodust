@@ -128,9 +128,9 @@ pub fn Ctx.cookie(c: Ctx, name: str) -> Option<str> {
 }
 
 /// Sends the browser to another page of this site with a GET, as after a form. What is not a path of this site, such as `//other.example`
-/// that came in a link, leads to `/`.
+/// that came in a link, or a path with a line break in it, leads to `/`.
 pub fn to(path: str) -> http.Response {
-    let ours = path.starts_with("/") && !path.starts_with("//") && !path.contains("\\") && !path.contains("\t")
+    let ours = path.starts_with("/") && !path.starts_with("//") && !path.contains("\\") && bloodust.on_one_line(path) == path
     http.Response.empty(303).with_added_header("location", if ours { path.clone() } else { "/" })
 }
 

@@ -51,11 +51,24 @@ priv fn obey(settings: Settings, word: str) needs { Site, System } fails { Wrong
 priv fn database_of(settings: Settings) -> pg.Config needs { std.sys.Env } fails { Wrong } {
     let url = if settings.database.len() > 0 { settings.database.clone() } else { std.sys.Env.var("DATABASE_URL") ?? "" }
     if url.len() == 0 { fail Wrong { what: "DATABASE_URL is not set, such as postgres://me@127.0.0.1/me" } }
-    pg.Config.from_url(url) catch { _ => fail Wrong { what: "DATABASE_URL is not valid" } }
+    pg.Config.from_url(url) catch { e => fail Wrong { what: wrong_url(url, bloodust.explain(e, "")) } }
+}
+
+/// Why the address was refused. A password with a `?` or a `#` in it breaks the address there, and a piece of it would end in the log.
+fn wrong_url(url: str, why: str) -> str {
+    let broken = false
+    let ended = false
+    for c in url.chars() {
+        if c == '?' || c == '#' { ended = true }
+        if c == '@' && ended { broken = true }
+    }
+    if broken { return "DATABASE_URL is not valid: write the signs ? # / @ of a password as %3F %23 %2F %40" }
+    if why.contains("sslrootcert") { return "DATABASE_URL is not valid: instead of sslrootcert, give the certificate to `roots_pem` in bloodust.Options or to the system" }
+    "DATABASE_URL is not valid: $why"
 }
 
 priv fn migrate_only(settings: Settings) needs { Site, System } fails { Wrong } {
-    migrate(database_of(settings)?, Site.migrations())?
+    migrate(database_of(settings)?, settings.engine.roots_pem, Site.migrations())?
     std.sys.Stdio.eprintln("dust: the database is ready")
 }
 
@@ -107,10 +120,10 @@ pub fn serve(settings: Settings) needs { Site, System } fails { Wrong } {
     }
     let files = if settings.files.len() > 0 { load_files(settings.files)? } else { [] }
     if !bloodust.is_worker() {
-        migrate(database, Site.migrations())?
+        migrate(database, options.roots_pem, Site.migrations())?
         std.sys.Stdio.eprintln("dust: http://localhost:${options.port}")
     }
-    provide { Bridge(rules_of(settings, secret), files, database.clone()) } {
+    provide { Bridge(rules_of(settings, secret), files, database.clone(), options.roots_pem.clone()) } {
         bloodust.serve(move database, options) catch { bloodust.Stopped { reason } => fail Wrong { what: reason } }
     }
 }

@@ -147,6 +147,7 @@ test "work goes out, comes back, and is not waited for forever" {
             s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1)
         }
         assert s.waiting == 2 && s.turn_work(hands, PACE, 1) && s.errands.len() == 0
+        assert s.unfinished()[0] == (1, 2)
         let first = hands.wanted.try_recv()?
         assert first.name == "add" && first.input == "1" && first.is_wanted(1) && !first.is_wanted(1 + PACE.work_ms * 1_000_000)
         s.questions.reckon("sum", "1")
@@ -160,6 +161,21 @@ test "work goes out, comes back, and is not waited for forever" {
         // Too late for the second.
         assert hands.made.try_send(Done { id: 2, output: .None }) is .Ok(_)
         assert s.turn_work(hands, PACE, 3) && s.ready.len() == 2
+    }
+}
+
+test "a stop knows which requests did not get to their end" {
+    provide { std.sys.Host, Quick } {
+        let s = holding(7)
+        for route in [3u32, 7] {
+            s.questions.ask(0, [.Int(2)])
+            s.questions.hold()
+            s.follow(http.RequestMeta {}.conn_id, route, .None, .Wait, PACE, 1)
+        }
+        // Two wait in line, and one is in its transaction.
+        let cut = s.unfinished()
+        assert cut.len() == 2 && cut[0] == (3, 1) && cut[1] == (7, 2)
+        assert Shard.new(Options { links: 1 }).unfinished().len() == 0
     }
 }
 

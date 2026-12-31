@@ -127,7 +127,7 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
 }
 
 /// How often a transaction that met another begins again, before the try counts as failed.
-priv const MEETINGS: u64 = 40
+const MEETINGS: u64 = 40
 
 priv fn has_met(e: pg.ServerError) -> bool { e.code == "40001" || e.code == "40P01" }
 

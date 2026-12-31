@@ -64,7 +64,7 @@ Package {
     deps: [
         Dep {
             name: "bloodust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.0", path: "bloodust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.1", path: "bloodust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "crypto", source: .Blood }
@@ -118,8 +118,9 @@ several requests at once, TLS servers that lie or stop talking. No request got s
 - The host name of PostgreSQL is resolved once, at start.
 - **Connect to PostgreSQL directly, not through PgBouncer.** Its usual configuration refuses the `statement_timeout` that is sent at the
   start, and one told to ignore it leaves slow queries running after their 504.
-- A stop waits `drain_ms` (6 seconds) for the requests being answered. Keep it above `timeout_ms`, and above `slow_timeout_ms` if you
-  use slow links, or a stop cuts requests whose write is saved. Work in progress is waited for too.
+- A stop waits for the requests being answered, `drain_ms` (16 seconds) at most. Keep it above `work_ms` and `timeout_ms` together, and
+  above `slow_timeout_ms` if you use slow links, or a stop cuts requests whose work or write is done. The log names the routes it cut.
+  With workers the last one is ended 3 seconds later. Whoever stops the program must wait longer than that: Docker waits 10 seconds.
 - A second copy of the program on the same port does not start. For a release set `Options.share_port`, start the new one and then stop
   the old one: about one request in a thousand was cut in our trial, those that reached the old one as it closed.
 - With [`front: .Lean`](../bloodust/front.blood) the HTTP loop is ours and not `pkg/http`'s. It needs Linux with io_uring; where the

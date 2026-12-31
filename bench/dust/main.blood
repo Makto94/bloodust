@@ -30,6 +30,8 @@ layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.job("job") { c => try once(mut c) }
         r.job("tally") { c => try tally(mut c) }
         r.post("/tally") { c => try tally(mut c) }
+        r.post("/tally/{steps}") { c => try slow_tally(mut c) }
+        r.post("/pay/{id}/{ms}") { c => try pay(mut c) }
         r.job("tick") { c => .Ok(tick(mut c)) }
         r.job("odd") { c => try odd(mut c) }
         r.job("commit") { c => try refused_at_the_end(mut c) }
@@ -123,6 +125,22 @@ fn tally(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     dust.done()
 }
 
+/// The same with many trips in between, so that it meets the others with most of its trips spent.
+fn slow_tally(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold_serializable()?
+    let n = c.one<i64>(TALLY, [])?
+    for _ in 0..c.path<i64>("steps")? { let _ = c.one<i64>(SEATS, [])? }
+    let _ = c.run(SET_TALLY, [.Int(n + 1)])?
+    dust.done()
+}
+
+/// Another service is told, and then it is written down.
+fn pay(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = c.work("sleep", "${c.path<i64>("ms")?}")?
+    let _ = c.run(NOTE, [.Int(c.path<i64>("id")?), .Text("paid")])?
+    dust.done()
+}
+
 /// Repeats, and forgets the transaction.
 fn tick(mut c: dust.Ctx) -> http.Response {
     c.later_in(0, "tick", c.input.clone())
@@ -208,7 +226,8 @@ fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
         let more = std.sys.Env.var("MORE") ?? ""
         let held = std.num.parse_u64(std.sys.Env.var("HELD") ?? "4") ?? 4
+        let drain = std.num.parse_u64(std.sys.Env.var("DRAIN") ?? "") ?? (bloodust.Options {}).drain_ms
         let front: bloodust.Front.Kind = if std.sys.Env.var("LEAN") == .Some("1") { .Lean } else { .Standard }
-        provide { Lab(more) } { dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors: 2 } }) }
+        provide { Lab(more) } { dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors: 2, drain_ms: drain, roots_pem: std.sys.Env.var("ROOTS_PEM") ?? "" } }) }
     }
 }

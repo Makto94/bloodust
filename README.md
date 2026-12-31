@@ -121,7 +121,13 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
   starts. The requests it was serving are cut. Keep a supervisor too, such as systemd with `Restart=always`: when PostgreSQL is away at
   the start, the program ends.
 - Leave room in `max_connections`: it keeps `workers × (reactors × (links + slow_links + held_links) + 1)` connections, with `workers` at
-  least 1. By default that is 5.
+  least 1. By default that is 5, and 10 with `WORKERS=2`. Connect directly: PgBouncer in its usual configuration refuses it.
+- A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
+  first, and there is no gap. A stop takes up to 6 seconds and answers whoever is waiting; a job that is running is cut 9 seconds
+  after the stop when there are workers, and done again later.
+- The version before can be started again after a migration, as long as its statements still work.
+- A password costs about 50 ms of a processor. One thread checks them, 20 a second: more are 504, for everybody. Limit attempts by address too, as
+  the example does, and raise `hands` if many people enter together.
 - For a database on another machine use `sslmode=verify-full`. `prefer`, the default, accepts one without TLS.
 
 ## What to know before you choose it
@@ -130,7 +136,8 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
   what can go together. After 100 trips it is stopped.
 - **A session cannot be taken back** before it expires: the cookie holds it. Whoever needs to sign people out keeps a number in the
   table and compares it. The visitor can read what is inside.
-- **A job may be done twice** if the server dies in the middle, and a job runs one at a time in each process.
+- **A job may be done twice** if the server, or its connection to PostgreSQL, ends in the middle. Each process does one at a time.
+- Files under `/static/` are at most 2 MiB each: they are kept in memory. Let the proxy serve larger ones.
 - A slow query holds back the ones behind it on the same connection: set `slow_links` and call
   `c.take_your_time()` first.
 - After changing the type of a column that you compare or write, restart the application.
@@ -150,7 +157,9 @@ loses and how to repeat them are in [`docs/numbers.md`](docs/numbers.md).
 
 `dust` costs about a third of that on the smallest page there is. The [engine](docs/engine.md) can be used by itself.
 
-![Requests per second for one row by key: BlooDust, and two Rust servers, axum and vortex](video/still.jpg)
+The same test over a Unix socket, where [vortex](https://github.com/yp3y5akh0v/vortex) can run too. It wins `/json`, which asks PostgreSQL nothing:
+
+![Requests per second for one row by key over a Unix socket: BlooDust 70,396, axum 58,887, vortex 29,011](video/still.jpg)
 
 ## License
 

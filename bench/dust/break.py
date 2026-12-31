@@ -40,6 +40,7 @@ for _ in range(120):
 must("every job of a saved request is done", sql("select count(*) from dust_job") == "0")
 got = collections.Counter(); [t.join() for t in crowd(60, lambda i: got.update([Client().ask(f"/sit/{i}", "POST")[0]]))]
 must("twenty seats, twenty people", sql("select count(*) from seat") == "20" and got[201] == 20 and set(got) <= {201, 409, 503}, str(dict(got)))
+must("an answer that is not here cannot be made up", [one.ask(f"/swallow/{i}", "POST")[0] for i in range(8)] == [201] * 5 + [409] * 3 and sql("select count(*) from seat") == "25")
 one.ask("/late/1", "POST"); must("a refusal at the very end is not a yes", one.ask("/late/1", "POST")[0] == 409 and sql("select count(*) from late") == "1")
 done = next(iter(moved)); must("a refusal nobody read is not a yes", one.ask(f"/hidden/{done}", "POST")[0] == 409); must("an unread question is carried out", one.ask("/hidden/999999999", "POST")[0] == 201 and sql("select note from moved where id = 999999999") == "hidden")
 s, text, _ = one.ask("/token", "POST"); a, b = text.split(); must("tokens are different, 32 digits", a != b and len(a) == 32); must("and never the same twice", len({one.ask("/token", "POST")[1] for _ in range(300)}) == 300)
@@ -51,5 +52,8 @@ must("a handler that never ends is stopped", one.ask("/endless")[0] == 500); mus
 must("paths", [one.ask(x, m)[0] for x, m in [("/sleep/x", "GET"), ("/nothing", "GET"), ("/token", "GET"), ("/sleep/%31", "GET"), ("/sleep/99999999999999999999", "GET")]] == [404, 404, 405, 200, 404])
 t = crowd(1, lambda i: got.update({"last": Client().ask("/sleep/600")[0]})); time.sleep(.2); began = time.time(); p.send_signal(signal.SIGTERM); code = p.wait(20); t[0].join()
 must("a stop lets the last answer out and ends", got["last"] == 200 and code == 0 and time.time() - began < 2, f"exit {code} in {time.time() - began:.2f} s")
-p = subprocess.Popen([PROGRAM], stderr=log); time.sleep(1); again = Client().ask("/up")[0]; p.terminate(); must("it starts again on the same database", again == 200 and p.wait(20) == 0)
+p = subprocess.Popen([PROGRAM], stderr=log, env={**os.environ, "WORKERS": "2"}); time.sleep(1); one = Client(); must("it starts again on the same database", one.ask("/up")[0] == 200)
+one.ask("/job/sleep/13000", "POST"); one.ask("/job/never/1", "POST"); time.sleep(15); said = open("dust.err").read()
+must("a long job is done once", said.count("begin sleep 13000") == 1 and sql("select count(*) from dust_job where name = 'sleep'") == "0"); must("a job that gives up is kept and tried again", said.count("begin never") == 2 and sql("select tries from dust_job where name = 'never'") == "2")
+p.terminate(); must("and stops", p.wait(20) == 0); old = sql("update dust_step set hash = 'x' where step = 1 returning step"); q = subprocess.run([PROGRAM, "migrate"], capture_output=True, text=True); must("a step that changed stops the start", q.returncode == 1 and "step 1 changed after it ran" in q.stderr, q.stderr.strip())
 print("\n".join(l for l, _ in collections.Counter(re.sub(r"\d+", "N", x) for x in open("dust.err").read().splitlines()).most_common(12))); os.remove("dust.err"); sys.exit(bool(bad))

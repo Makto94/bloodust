@@ -86,6 +86,8 @@ fn door(mut c: dust.Ctx) -> http.Response {
 fn enter(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let name = c.field("name")
     c.limit("enter $name", 10, 60)?
+    // Without a proxy in front there is no address, and nobody should pay for the others.
+    if c.address().len() > 0 { c.limit("from ${c.address()}", 60, 60)? }
     let found = c.maybe<Account>(BY_NAME, [.Text(name.clone())])?
     let saved: Option<str> = if found is .Some(a) { .Some(a.password.clone()) } else { .None }
     if !c.check_password(c.field("password"), saved)? {

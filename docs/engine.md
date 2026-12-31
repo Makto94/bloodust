@@ -82,11 +82,22 @@ Package {
 ## Rounds and transactions
 
 - Each round is its own transaction, unless the request calls `q.hold()` or `q.hold_serializable()`: then every round from there on
-  is one transaction on a connection of its own (`Options.held_links`), and the response leaves only after PostgreSQL has confirmed
-  the `COMMIT`. Return `.Undo(response)` to roll back.
+  is one transaction on a connection of its own, and the response leaves only after PostgreSQL has confirmed the `COMMIT`. Return
+  `.Undo(response)` to roll back. `Options.held_links` (2) says how many transactions one reactor has open at once; the others wait.
+  `pay` in [`bench/twins/main.blood`](../bench/twins/main.blood) reads two accounts, decides, and moves money between them.
+- When two transactions meet, PostgreSQL ends one (`40001`, `40P01`): the visitor gets 503 and nothing was written. The engine does not
+  try again by itself, `dust` does. Under heavy contention that can be half of them: write `App.refused`, or lock with `FOR UPDATE`.
 - `App.refused` lets a handler answer a refusal by itself, or ask again: `q.keep` holds the request for it.
-- `q.work(name, input)` hands something slow to `App.work` on another thread (`Options.hands`); `App.worked` gets the outcome.
+- `q.work(name, input)` hands something slow to `App.work` on another thread (`Options.hands`, 1); `App.worked` gets the outcome.
 - `App.beside` runs next to the reactors, for chores that repeat.
+- `App.trouble` gets a line for each request that failed because of a mistake, a missing table, a limit of time or a lost connection.
+  Values that PostgreSQL refused (400, 409) are the visitor's business and are not told.
+
+## Trying it without a server
+
+`bloodust.request_of(router, "GET /club/1 HTTP/1.1\r\nhost: x\r\n\r\n")` makes a request, `Questions.new(..)` takes what PostgreSQL would say of
+your statements, and after `App.ask` `q.mistake()` tells what is wrong with a question: an index that does not exist, a wrong number of
+values. Whether the SQL is right only PostgreSQL knows, and it says so at the start.
 
 ## What happens when something breaks
 
@@ -95,13 +106,19 @@ PostgreSQL restarted, frozen for 4 seconds, a column that changes type under a p
 several requests at once, TLS servers that lie or stop talking. No request got somebody else's answer. The programs are in
 [`bench/twins`](../bench/twins).
 
-- While PostgreSQL is away requests get 503, and after `timeout_ms` 504. After a 503 or a 504 a write **may** have happened, except in
+- While PostgreSQL is away requests get 503. After `timeout_ms` a request gets 504; those behind it on the same connection go on. After a 503 or a 504 a write **may** have happened, except in
   a held transaction that never came to its `COMMIT`.
-- **After changing the type of a column, restart the application.** A column you *read* is noticed and prepared again at once. One
-  you *compare or write* is not: the route may answer errors (`42883`, `42804`), refuse values that only fit the new type, or pass
+- **After changing the type of a column, restart the application.** A column you *read* is noticed: the
+  first request on each connection gets 500, and the next ones work. One you *compare or write* is not: the route may answer errors (`42883`, `42804`), refuse values that only fit the new type, or pass
   them through the old one, until the application restarts.
 - If a statement can no longer be prepared after a reconnection, every route answers 503 until it can.
 - The host name of PostgreSQL is resolved once, at start.
+- **Connect to PostgreSQL directly, not through PgBouncer.** Its usual configuration refuses the `statement_timeout` that is sent at the
+  start, and one told to ignore it leaves slow queries running after their 504.
+- A stop waits `drain_ms` (6 seconds) for the requests being answered. Keep it above `timeout_ms`, and above `slow_timeout_ms` if you
+  use slow links, or a stop cuts requests whose write is saved. Work in progress is waited for too.
+- A second copy of the program on the same port does not start. For a release without a gap set `Options.share_port`: start the new one,
+  then stop the old one.
 - With [`front: .Lean`](../bloodust/front.blood) the HTTP loop is ours and not `pkg/http`'s. It needs Linux with io_uring; where the
   kernel has none the other one runs, and where a container forbids it the server says so and stops.
 

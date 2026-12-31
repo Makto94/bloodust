@@ -36,7 +36,7 @@ address. There is no login: whoever reaches the port can call every route.
 
 ## Rules that keep data right
 
-1. **Each round is its own transaction**, unless you call `q.hold()`. Questions asked together in `ask` succeed or fail together. What
+1. **Each round is its own transaction**, unless you call `q.hold()`: then all of them are one, `.Reply` commits and `.Undo` rolls back. Questions asked together in `ask` succeed or fail together. What
    `answer` asks is a new transaction: the first round is already saved. Two writes that belong together go in the same round, or in one
    statement: `WITH c AS (INSERT INTO club ... RETURNING id) INSERT INTO player SELECT id, $$2 FROM c`.
 2. **Let a constraint refuse duplicates** (`UNIQUE`, `EXCLUDE`), never a read followed by a write. `plain_failure` turns it into
@@ -55,6 +55,6 @@ address. There is no login: whoever reaches the port can call every route.
 7. `req.param` gives the raw bytes of the path: `a%20b` stays `a%20b`. Escape text that goes into a page with
    `html.escape_text` (`Dep { name: "html", source: .Blood }`).
 8. Ask **or** reply: a question asked before returning `.Reply` is thrown away and never reaches PostgreSQL.
-9. After a column changes type, the first request on each connection that touches it gets a 500 (`Refused`, code `0A000`) and
-   changed nothing. The next ones work.
+9. After a column changes type, restart the application. For a column you only read, the first request on each connection gets a 500
+   (`0A000`) and the next ones work; for one you compare or write, the route stays broken until the restart.
 10. A page may be up to 16 MiB: a larger one becomes a 500. `Options.max_answer` limits what PostgreSQL may send.

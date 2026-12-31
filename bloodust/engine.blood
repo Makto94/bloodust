@@ -225,16 +225,25 @@ pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.Wa
     let leaving = std.sync.WaitFlag.new()
     defer leaving.close()
     scope {
-        let beside = fork { App.beside() }
         let telling = fork {
             while !stop.wait_timeout(200_000_000) && !over.is_set() {}
             leaving.notify_all()
         }
         let chores = fork { App.chores(leaving) }
-        let ended = try run_shards(target, options, stop, over, options.reactors - 1)
-        std.tasks.Task.cancel(move beside)
+        let ended = try run_beside(target, options, stop, over)
         telling.join_ok()
         chores.join_ok()
+        ended?
+    }
+}
+
+/// A scope of its own: `Task.cancel` cancels all that its scope holds, and [[App.chores]] must not be cut.
+priv fn run_beside(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
+    needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
+    scope {
+        let beside = fork { App.beside() }
+        let ended = try run_shards(target, options, stop, over, options.reactors - 1)
+        std.tasks.Task.cancel(move beside)
         ended?
     }
 }

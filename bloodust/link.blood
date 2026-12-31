@@ -34,10 +34,14 @@ struct Target {
     /// Set for a Unix socket.
     path: str,
     ip: u32,
+    secure: Secure,
     statements: Vec<str>,
     connect_ms: u64,
     max_answer: u64,
 }
+
+/// Whether another task opens the connection: the kernel or a handshake may take their time.
+fn Target.is_dialed(t: Target) -> bool { t.path.len() > 0 || t.secure != .Never }
 
 struct Link {
     /// How long a request may wait on this link.
@@ -141,14 +145,14 @@ fn Link.hang_up(mut l: Link, now: u64) needs { std.sys.Net } {
 /// Why a connection was dropped, in words.
 struct Trouble { text: str }
 
-priv fn of_io(e: std.sys.IoError) -> Trouble { Trouble { text: std.text.show(e) } }
+fn of_io(e: std.sys.IoError) -> Trouble { Trouble { text: std.text.show(e) } }
 
 priv fn of_pg(e: pg.Error) -> Trouble { Trouble { text: std.text.show(e) } }
 
-/// A Unix socket made by [[dial_for]] for link `at`, or why there is none.
+/// A connected socket for link `at`, from [[dial_for]] or [[tunnel_for]], or why there is none.
 struct Dialed { at: u64, fd: i32, trouble: str }
 
-/// Where a reactor asks for Unix sockets, and where they come back.
+/// Where a reactor asks for sockets, and where they come back.
 struct Dialer { wanted: std.sync.Channel<u64>, made: std.sync.Channel<Dialed> }
 
 fn Dialer.new(links: u64) -> Dialer {
@@ -170,9 +174,16 @@ fn dial_for(path: str, dialer: Dialer) needs { std.sys.Unix, std.sys.Net } {
             let fd = std.sys.Unix.connect(path)?
             Dialed { at, fd: std.os.into_raw(move fd), trouble: "" }
         } catch { e => Dialed { at, fd: -1, trouble: std.text.show(e) } }
-        let fd = dialed.fd
-        if dialer.made.send(move dialed) is .Err(_) && fd >= 0 { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+        if !dialer.hand_over(move dialed) { return }
     }
+}
+
+/// Gives a socket to the reactor. `false` when it is not there any more; the socket is closed.
+fn Dialer.hand_over(d: Dialer, move dialed: Dialed) -> bool needs { std.sys.Net } {
+    let fd = dialed.fd
+    if d.made.send(move dialed) is .Ok(_) { return true }
+    if fd >= 0 { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+    false
 }
 
 /// Goes on with the socket the dialer made.
@@ -199,8 +210,8 @@ fn Link.keep(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble 
     l.greet(target)?
 }
 
-/// Starts a connection. The answer comes on a later turn.
-fn Link.dial(mut l: Link, target: Target, now: u64) needs { std.sys.Net, std.sys.Unix } {
+/// Starts a connection over TCP. The answer comes on a later turn.
+fn Link.dial(mut l: Link, target: Target, now: u64) needs { std.sys.Net } {
     l.give_up_at = now + target.connect_ms * 1_000_000
     l.open(target) catch {
         e => {
@@ -210,12 +221,7 @@ fn Link.dial(mut l: Link, target: Target, now: u64) needs { std.sys.Net, std.sys
     }
 }
 
-fn Link.open(mut l: Link, target: Target) needs { std.sys.Net, std.sys.Unix } fails { Trouble } {
-    if target.path.len() > 0 {
-        let fd = std.sys.Unix.connect(target.path) catch { e => fail of_io(e) }
-        l.fd = std.os.into_raw(move fd)
-        return l.keep(target)?
-    }
+fn Link.open(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble } {
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(target.ip), target.config.port)
     let started = std.sys.Net.connect_start(address) catch { e => fail of_io(e) }
     match move started {
@@ -245,13 +251,13 @@ fn Link.greet(mut l: Link, target: Target) fails { Trouble } {
 
 /// Sends, reads, never waits. Returns whether anything moved.
 fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions: Questions, now: u64)
-    -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    -> bool needs { std.sys.Net, std.sys.Random, crypto.Crypto } {
     if l.phase == .Down {
         if now < l.retry_at {
             l.lose_all()
             return false
         }
-        if target.path.len() == 0 { l.dial(target, now) } else {
+        if !target.is_dialed() { l.dial(target, now) } else {
             l.phase = .Dialing
             let _ = dialer.wanted.try_send(at)
         }
@@ -308,9 +314,9 @@ fn Link.oldest_is_late(l: Link, now: u64) -> bool {
     oldest.due <= now
 }
 
-priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
+fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
 
-priv fn send_some(fd: std.os.Fd, mut from: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Trouble } {
+fn send_some(fd: std.os.Fd, mut from: std.bytes.Bytes, mut at: u64) -> bool needs { std.sys.Net } fails { Trouble } {
     if from.len() == at { return false }
     let sent = std.sys.Net.send_from(fd, from, at) catch { e => { if would_block(e) { 0 } else { fail of_io(e) } } }
     at += sent
@@ -344,6 +350,7 @@ fn Link.look_alive(mut l: Link, now: u64) needs { std.sys.Net } {
     let fd: std.os.Fd = std.os.from_raw(l.fd)
     let closed = try { std.sys.Net.recv_upto(fd, mut l.answers.data, READ_MAX)? == 0 } catch { e => !would_block(e) }
     let _ = std.os.into_raw(move fd)
+    l.answers.skip_notices()
     if closed || l.has_stray_reply() {
         l.trouble = "PostgreSQL closed the connection"
         l.hang_up(now)

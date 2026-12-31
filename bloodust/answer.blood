@@ -204,6 +204,18 @@ fn Answers.compact(mut a: Answers) {
 /// How many bytes are held for replies not delivered yet.
 fn Answers.held(a: Answers) -> u64 { a.data.len() - a.from }
 
+/// Drops the whole notices and settings a resting connection received, or a chatty server would fill the buffer.
+fn Answers.skip_notices(mut a: Answers) {
+    while a.data.len() >= a.next + 5 {
+        let data = a.data.view_of()
+        if data[a.next] != 'N' && data[a.next] != 'S' && data[a.next] != 'A' { return }
+        let size = u32_at(data, a.next + 1)
+        if size < 4 || a.data.len() < a.next + 1 + size { return }
+        a.next += 1 + size
+        a.forget()
+    }
+}
+
 fn Answers.wipe(mut a: Answers) {
     a.forget()
     a.empty()

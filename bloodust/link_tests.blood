@@ -8,7 +8,7 @@ fn asking(id: i64) -> Questions {
 }
 
 fn here() -> Target {
-    Target { config: pg.Config { host: "/nowhere", user: "u", database: "d" }, path: "/nowhere/x", ip: 0, statements: [], connect_ms: 1000, max_answer: 1000 }
+    Target { config: pg.Config { host: "/nowhere", user: "u", database: "d" }, path: "/nowhere/x", ip: 0, secure: .Never, statements: [], connect_ms: 1000, max_answer: 1000 }
 }
 
 test "requests given up while PostgreSQL is away take their questions with them" {
@@ -127,7 +127,7 @@ fn shut(raw: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw)
 
 fn over_tcp(port: u16) -> Target {
     Target {
-        config: pg.Config { host: "127.0.0.1", port, user: "u", database: "d" }, path: "", ip: 0x7f00_0001,
+        config: pg.Config { host: "127.0.0.1", port, user: "u", database: "d" }, path: "", ip: 0x7f00_0001, secure: .Never,
         statements: ["select"], connect_ms: 60_000, max_answer: 100_000,
     }
 }
@@ -151,7 +151,7 @@ const PACE: Pace = Pace { quick: 2, max_waiting: 100, nap_step_ns: 1, nap_max_ns
 
 /// Turns until every link is ready, or gives up.
 fn Shard.settle_down(mut s: Shard, target: Target, dialer: Dialer, now: u64)
-    needs { App, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, crypto.Crypto } {
+    needs { App, std.sys.Net, std.sys.Random, std.sys.Clock, crypto.Crypto } {
     for _ in 0..2_000 {
         let _ = s.turn(target, dialer, PACE, now)
         let ready: u64 = 0

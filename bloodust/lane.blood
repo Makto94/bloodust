@@ -148,7 +148,7 @@ fn Shard.tell(mut s: Shard, at: u64) needs { App } {
 
 /// One turn for every link: send, read, settle, and send again what the answers asked.
 fn Shard.turn(mut s: Shard, target: Target, dialer: Dialer, pace: Pace, now: u64)
-    -> bool needs { App, std.sys.Net, std.sys.Unix, std.sys.Random, crypto.Crypto } {
+    -> bool needs { App, std.sys.Net, std.sys.Random, crypto.Crypto } {
     let moved = false
     while dialer.made.try_recv() is .Ok(dialed) {
         s.links[dialed.at].adopt(target, dialed, now)
@@ -185,7 +185,7 @@ fn Shard.nap(s: Shard, pace: Pace) -> u64 {
 }
 
 layer Lane(target: Target, dialer: Dialer, pace: Pace, shard: std.sync.Shared<std.sync.Mutex<Shard>>, wake: std.sync.Channel<http.OffloadWake>):
-    http.WorkerLane needs { App, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    http.WorkerLane needs { App, std.sys.Net, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { false }
     fn max_response_bytes() -> u64 { MAX_PAGE }

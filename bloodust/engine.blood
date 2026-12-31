@@ -81,6 +81,8 @@ pub struct Options {
     /// The bytes one connection may hold of what PostgreSQL answered. A larger answer ends the connection.
     pub max_answer: u64 = 67_108_864,
     pub drain_ms: u64 = 2000,
+    /// Certificates (PEM) to trust for TLS to PostgreSQL, such as the one your provider gives. Empty: the system's.
+    pub roots_pem: str = "",
     pub http: http.Config = http.Config {},
     /// Which HTTP loop runs under the application.
     pub front: Front.Kind = .Standard,
@@ -104,11 +106,11 @@ fn Options.problem(o: Options) -> Option<str> {
 /// The server could not start, or a reactor stopped.
 pub struct Stopped { pub reason: str }
 
-pub bundle System = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix }
+pub bundle System = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix }
 
 /// Serves until the process is told to stop (SIGTERM, as a deploy or `docker stop` sends, or Ctrl-C), then ends like
 /// [[serve_until]]. Call it before anything that starts threads: they would take the signal first.
-pub fn serve(move database: pg.Config, options: Options) needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+pub fn serve(move database: pg.Config, options: Options) needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
     let watcher = std.sys.Signals.open([.Term, .Int]) catch { e => fail Stopped { reason: "cannot watch signals: ${std.text.show(e.kind)}" } }
     let stop = std.sync.WaitFlag.new()
     defer stop.close()
@@ -133,18 +135,16 @@ pub fn serve(move database: pg.Config, options: Options) needs { App, System, st
 /// A reactor that fails stops the others too, so the caller sees it. `database.host` is an IPv4 address, a name, or the directory of a Unix socket.
 ///
 /// The first connection is made before the port opens, so a wrong password or a statement PostgreSQL does not
-/// accept stops the start with its reason. There is no TLS to PostgreSQL: keep it on the same machine or network.
+/// accept stops the start with its reason. `sslmode=require` and `verify-full` ask for TLS and check the certificate;
+/// `prefer`, the default, uses it with another machine that offers it.
 pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.WaitFlag)
-    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
-    if database.sslmode is .Require || database.sslmode is .VerifyFull { fail Stopped { reason: "TLS to PostgreSQL is not supported" } }
+    needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
     if options.problem() is .Some(reason) { fail Stopped { reason } }
-    if database.sslmode != .Disable && !is_local(database.host) {
-        App.trouble("the connection to ${database.host} is not encrypted: add sslmode=disable to say you know")
-    }
+    let secure = secure_for(database)
     let path = if database.host.starts_with("/") { "${database.host}/.s.PGSQL.${database.port}" } else { "" }
     let ip = if path.len() > 0 { 0 } else { address_of(database.host)? }
     let target = Target {
-        config: move database, path, ip, statements: App.statements(), connect_ms: options.connect_ms, max_answer: options.max_answer,
+        config: move database, path, ip, secure, statements: App.statements(), connect_ms: options.connect_ms, max_answer: options.max_answer,
     }
     let over = std.sync.WaitFlag.new()
     defer over.close()
@@ -162,7 +162,7 @@ priv fn address_of(host: str) -> u32 needs { std.sys.Dns } fails { Stopped } {
 }
 
 priv fn run_shards(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag, more: u64)
-    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
     if more == 0 {
         defer over.notify_all()
         return run_shard(target, options, stop, over)?
@@ -176,10 +176,32 @@ priv fn run_shards(target: Target, options: Options, stop: std.sync.WaitFlag, ov
 }
 
 priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
-    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
+    needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
     let shard = Shard.new(options)
     let dialer = Dialer.new(shard.links.len())
     defer dialer.close()
+    scope {
+        let dialing = fork { dial_all(target, options.roots_pem, dialer, options.links + options.slow_links) }
+        let outcome = try run_loop(move shard, target, options, dialer, stop, over)
+        std.tasks.Task.cancel(move dialing)
+        outcome?
+    }
+}
+
+/// Opens connections for one reactor until it is cancelled. Each encrypted one keeps a task of its own.
+priv fn dial_all(target: Target, roots_pem: str, dialer: Dialer, links: u64)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    if target.secure == .Never { return dial_for(target.path, dialer) }
+    if links <= 1 { return tunnel_for(target, roots_pem, dialer) }
+    scope {
+        let other = fork { tunnel_for(target, roots_pem, dialer) }
+        dial_all(target, roots_pem, dialer, links - 1)
+        other.join_ok()
+    }
+}
+
+priv fn run_loop(move shard: Shard, target: Target, options: Options, dialer: Dialer, stop: std.sync.WaitFlag, over: std.sync.WaitFlag)
+    needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
     shard.links[0].open_first(target, dialer, mut shard.questions)?
     let settings = http.ServerConfig {
         addr: options.addr, port: options.port, reuseport: options.reactors > 1, max_conns: options.max_conns, config: options.http,
@@ -189,12 +211,7 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
         quick: options.links, max_waiting: options.max_waiting, nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns,
     }
     if options.front == .Lean {
-        let served = scope {
-            let dialing = fork { dial_for(target.path, dialer) }
-            let served = serve_lean(mut shard, target, dialer, options, pace, stop, over)
-            std.tasks.Task.cancel(move dialing)
-            served
-        }
+        let served = serve_lean(mut shard, target, dialer, options, pace, stop, over)
         if served is .Some(ended) {
             if ended is .Some(reason) { fail Stopped { reason } }
             return
@@ -206,12 +223,7 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     let wake: std.sync.Channel<http.OffloadWake> = std.sync.Channel.new(1)
     defer wake.close_drain(|move w| w.release())
     let ended: Option<str> = provide { http.SseHub.None, Lane(target.clone(), dialer, pace, cell, wake), http.Ticker.None, http.PipeLane.None, Gate } {
-        scope {
-            let dialing = fork { dial_for(target.path, dialer) }
-            let reason = serve_http(move settings, stop, over)
-            std.tasks.Task.cancel(move dialing)
-            reason
-        }
+        serve_http(move settings, stop, over)
     }
     if ended is .Some(reason) { fail Stopped { reason } }
 }
@@ -261,12 +273,14 @@ fn Target.place(t: Target) -> str { if t.path.len() > 0 { t.path.clone() } else 
 
 /// Connects before serving, and waits for it.
 fn Link.open_first(mut l: Link, target: Target, dialer: Dialer, mut questions: Questions)
-    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Stopped } {
-    let start = std.sys.Clock.now()
-    l.dial(target, start)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Stopped } {
+    let _ = l.turn(0, target, dialer, mut questions, std.sys.Clock.now())
+    // A socket that never opens has no `give_up_at` of its own.
+    let limit = std.sys.Clock.now() + target.connect_ms * 2_000_000
     while l.phase != .Ready {
-        if l.phase == .Down { fail Stopped { reason: "PostgreSQL at ${target.place()}: ${l.trouble}" } }
-        // The socket is open already: nothing here asks the dialer.
+        if dialer.made.try_recv() is .Ok(dialed) { l.adopt(target, dialed, std.sys.Clock.now()) }
+        if l.phase == .Dialing && std.sys.Clock.now() > limit { l.trouble = "it did not accept a connection in time" }
+        if l.phase == .Down || (l.phase == .Dialing && l.trouble.len() > 0) { fail Stopped { reason: "PostgreSQL at ${target.place()}: ${l.trouble}" } }
         if !l.turn(0, target, dialer, mut questions, std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.nanos(500_000)) }
     }
 }

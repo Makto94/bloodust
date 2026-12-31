@@ -90,12 +90,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
         password: std.sys.Env.var("PGPASSWORD") ?? "", database: std.sys.Env.var("PGDATABASE") ?? "hello_world",
         sslmode: .Disable, application_name: "twins",
     }
+    // `tls.sh` says everything in one address, `sslmode` too.
+    if std.sys.Env.var("TWINS_URL") is .Some(url) {
+        database = pg.Config.from_url(url) catch {
+            _ => {
+                std.sys.Stdio.eprintln("twins: TWINS_URL is not valid")
+                return 1
+            }
+        }
+        database.application_name = "twins"
+    }
     let options = bloodust.Options {
+        roots_pem: std.sys.Env.var("ROOTS_PEM") ?? "", links: env_u64("LINKS", 2),
         port: 8080, reactors: env_u64("REACTORS", 1), timeout_ms: 3000, max_conns: env_u64("MAX_CONNS", 20_000), drain_ms: 3000,
         front: if env_u64("LEAN", 0) == 1 { .Lean } else { .Standard },
         http: http.Config { idle_ms: env_u64("IDLE_MS", 60_000), write_ms: env_u64("WRITE_MS", 30_000), max_body: 200_000 },
     }
-    let ended: Result<(), bloodust.Stopped> = provide { std.tasks.PoolTasks, crypto.Unaudited, Twin } { try bloodust.serve(move database, options) }
+    let ended: Result<(), bloodust.Stopped> = provide { std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Twin } { try bloodust.serve(move database, options) }
     if ended is .Err(e) {
         std.sys.Stdio.eprintln("twins: ${e.reason}")
         return 1

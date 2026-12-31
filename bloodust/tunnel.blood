@@ -1,0 +1,299 @@
+/// The tunnel: TLS between this process and PostgreSQL, beside the reactor and never inside it.
+///
+/// A reactor asks its [[Dialer]] for a connection and gets one end of a socket pair, as it would get a Unix socket. A
+/// task of its own holds the other end and the encrypted connection, and carries bytes between the two. The reactor
+/// does not know, spends no time on ciphers, and pays nothing when TLS is off.
+///
+/// Blood's TLS (`pkg/tls`) speaks TLS 1.3 only and always checks the certificate and the name.
+namespace bloodust
+
+/// When the connection to PostgreSQL is encrypted.
+@derive(Copy, Eq, Show)
+enum Secure { Never, IfOffered, Always }
+
+/// Bytes read from the reactor and not yet encrypted, or decrypted and not yet read by it: past this, the other side waits.
+priv const TUNNEL_MAX: u64 = 1_048_576
+priv const CARRY: u64 = 65_536
+/// `SSLRequest`.
+priv const ASK_FOR_TLS: [u8; 8] = [0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f]
+priv const NEAR: u64 = 1
+priv const FAR: u64 = 2
+
+/// Local connections are not worth a cipher; `sslmode` decides for the others, as in `pkg/pg`.
+fn secure_for(config: pg.Config) -> Secure {
+    if config.host.starts_with("/") { return .Never }
+    match config.sslmode {
+        .Disable => .Never,
+        .Prefer => if is_local(config.host) { .Never } else { .IfOffered },
+        .Require | .VerifyFull => .Always,
+    }
+}
+
+/// The name PostgreSQL must prove to have, and who may vouch for it.
+fn trust_for(host: str, roots_pem: str) -> tls.Client needs { std.sys.TlsRoots } fails { Stopped } {
+    let server_name = tls.ServerName.parse(host) catch { _ => fail Stopped { reason: "$host cannot be checked by TLS" } }
+    let loaded: Result<tls.TrustStore, tls.Error> = if roots_pem.len() > 0 { try tls.TrustStore.from_pem(roots_pem) } else { try tls.TrustStore.system() }
+    let roots = match move loaded {
+        .Ok(store) => store,
+        .Err(e) => fail Stopped { reason: "cannot read the certificates to trust: ${std.text.show(e)}" },
+    }
+    if roots.len() == 0 { fail Stopped { reason: "there is no certificate to trust: install ca-certificates or set Options.roots_pem" } }
+    tls.Client.from_config(tls.ClientConfig { server_name, roots })
+}
+
+/// Opens encrypted connections for one reactor, one at a time, and serves each until an end closes.
+fn tunnel_for(target: Target, roots_pem: str, dialer: Dialer)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let trusted: Result<tls.Client, Stopped> = try trust_for(target.config.host, roots_pem)
+    match move trusted {
+        .Ok(client) => {
+            open_all(target, client, dialer)
+            client.close()
+        }
+        .Err(e) => loop {
+            let at = dialer.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+            if !dialer.hand_over(Dialed { at, fd: -1, trouble: e.reason.clone() }) { return }
+        },
+    }
+}
+
+priv fn open_all(target: Target, client: tls.Client, dialer: Dialer)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    loop {
+        let at = dialer.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let limit = std.sys.Clock.now() + target.connect_ms * 1_000_000
+        let opened: Result<FarEnd, Trouble> = try open_far(target, client, limit)
+        match move opened {
+            .Err(e) => { if !dialer.hand_over(Dialed { at, fd: -1, trouble: e.text.clone() }) { return } }
+            .Ok(far) => {
+                let ends = try std.sys.Unix.pair_nonblocking()
+                match move ends {
+                    .Err(e) => {
+                        far.close()
+                        if !dialer.hand_over(Dialed { at, fd: -1, trouble: std.text.show(e) }) { return }
+                    }
+                    .Ok((near, given)) => {
+                        let taken = dialer.hand_over(Dialed { at, fd: std.os.into_raw(move given), trouble: "" })
+                        carry(move near, move far)
+                        if !taken { return }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The far end: encrypted, or in clear when the server has no TLS and `sslmode` allows it.
+enum FarEnd { Clear { fd: std.os.Fd }, Sealed { stream: tls.io.Stream } }
+
+fn FarEnd.close(move f: FarEnd) needs { std.sys.Net, tls.Tls } {
+    match move f {
+        .Clear { fd } => std.sys.Net.close(move fd) ?? (),
+        .Sealed { stream } => {
+            // Best effort: whoever left has already read what it wanted.
+            match stream.shutdown_write() {
+                .Pending { closing } => closing.close(),
+                .Done | .Failed { .. } => {}
+            }
+        }
+    }
+}
+
+priv fn open_far(target: Target, client: tls.Client, limit: u64)
+    -> FarEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(target.ip), target.config.port)
+    let wait = std.os.Timespec { sec: (target.connect_ms / 1000).to_i64(), nsec: ((target.connect_ms % 1000) * 1_000_000).to_i64() }
+    let fd = std.sys.Net.connect(address, .Some(wait)) catch { e => fail of_io(e) }
+    let offered: Result<bool, Trouble> = try ask_for_tls(fd, limit)
+    match offered {
+        .Ok(true) => .Sealed { stream: shake(client, move fd, limit)? },
+        .Ok(false) if target.secure != .Always => .Clear { fd },
+        .Ok(_) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail Trouble { text: "the server does not offer TLS, and sslmode asks for it" }
+        }
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail Trouble { text: e.text.clone() }
+        }
+    }
+}
+
+/// PostgreSQL's own question before TLS: one letter comes back. Only one is read, so nothing sent early in clear can
+/// pass for something encrypted.
+priv fn ask_for_tls(fd: std.os.Fd, limit: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail of_io(e) }
+    std.sys.Net.send(fd, ASK_FOR_TLS) catch { e => fail of_io(e) }
+    let letter = std.bytes.Bytes.with_capacity(1)
+    loop {
+        wait_for(fd.borrow(), .Readable, limit)?
+        let got = std.sys.Net.recv_upto(fd, mut letter, 1) catch { e => { if would_block(e) { continue } else { fail of_io(e) } } }
+        if got == 0 { fail Trouble { text: "PostgreSQL closed the connection when asked for TLS" } }
+        return match letter.view_of()[0] {
+            'S' => true,
+            'N' => false,
+            _ => fail Trouble { text: "PostgreSQL answered something else when asked for TLS" },
+        }
+    }
+}
+
+/// Waits until `fd` is ready, or fails at `limit`.
+priv fn wait_for(fd: std.os.BorrowedFd, what: std.sys.InterestFlag, limit: u64) needs { std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let poll = std.sys.Poll.open() catch { e => fail of_io(e) }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: FAR }, std.sys.Interest.of(what)) catch { e => fail of_io(e) }
+    let events: Vec<std.sys.PollEvent> = []
+    while events.len() == 0 {
+        let now = std.sys.Clock.now()
+        if now >= limit { fail Trouble { text: "PostgreSQL did not finish the TLS handshake in time" } }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(limit - now)) catch { e => fail of_io(e) }
+    }
+}
+
+priv fn shake(client: tls.Client, move fd: std.os.Fd, limit: u64)
+    -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(32)
+    match drawn {
+        .Ok(bytes) if bytes.len() == 32 => { for i in 0..32 { seed[i] = bytes[i] } }
+        _ => {
+            std.sys.Net.close(move fd) ?? ()
+            fail Trouble { text: "the system gave no random bytes" }
+        }
+    }
+    let first = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall()) catch { e => fail of_tls(e) }
+    loop (shaking: tls.io.Handshake = first) {
+        match shaking.advance() catch { e => fail of_tls(e) } {
+            .Open { stream } => return move stream,
+            .Waiting { hs } => {
+                let what: std.sys.InterestFlag = if hs.wants_write() { .Writable } else { .Readable }
+                let waited: Result<(), Trouble> = try wait_for(hs.borrow_fd(), what, limit)
+                if waited is .Err(e) {
+                    hs.close()
+                    fail Trouble { text: e.text.clone() }
+                }
+                continue(hs)
+            }
+        }
+    }
+}
+
+priv fn of_tls(e: tls.Error) -> Trouble { Trouble { text: "TLS: ${std.text.show(e)}" } }
+
+/// What one turn of a tunnel found.
+@derive(Copy)
+struct Carried { moved: bool, over: bool }
+
+/// Carries bytes both ways until one end closes, then closes both.
+priv fn carry(move near: std.os.Fd, move far: FarEnd) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let up = std.bytes.Bytes.with_capacity(CARRY)
+    let down = std.bytes.Bytes.with_capacity(CARRY)
+    let (up_at, down_at): (u64, u64) = (0, 0)
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    if move opened is .Ok(poll) {
+        let watched = try watch(mut poll, near, far)
+        let events: Vec<std.sys.PollEvent> = []
+        loop (end: FarEnd = far) {
+            let (next, a) = send_up(near, move end, mut up, mut up_at)
+            let (last, b) = send_down(near, move next, mut down, mut down_at)
+            if a.over || b.over || watched is .Err(_) {
+                last.close()
+                break
+            }
+            if !a.moved && !b.moved && (try std.sys.Poll.wait(mut poll, mut events, .None)) is .Err(_) {
+                last.close()
+                break
+            }
+            continue(last)
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+    } else { far.close() }
+    up.zeroize()
+    down.zeroize()
+    std.sys.Net.close(move near) ?? ()
+}
+
+/// Both sockets speak once for each change: a turn goes on until neither side can move.
+priv fn watch(mut poll: std.sys.Poller, near: std.os.Fd, far: FarEnd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let any = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    std.sys.Poll.register_fd(mut poll, near.borrow(), std.sys.Token { raw: NEAR }, any)?
+    match far {
+        .Clear { fd } => std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: FAR }, any)?,
+        .Sealed { stream } => std.sys.Poll.register_fd(mut poll, stream.borrow_fd(), std.sys.Token { raw: FAR }, any)?,
+    }
+}
+
+/// From the reactor to PostgreSQL.
+priv fn send_up(near: std.os.Fd, move far: FarEnd, mut held: std.bytes.Bytes, mut at: u64) -> (FarEnd, Carried) needs { std.sys.Net, tls.Tls } {
+    let moved = false
+    if held.len() < TUNNEL_MAX {
+        match read_some(near, mut held) {
+            .Some(true) => moved = true,
+            .Some(false) => {}
+            // The reactor hung up: nobody waits for what is still here.
+            .None => return (far, Carried { moved: true, over: true }),
+        }
+    }
+    match move far {
+        .Clear { fd } => {
+            let sent: Result<bool, Trouble> = try send_some(fd, mut held, mut at)
+            (.Clear { fd }, Carried { moved: moved || sent is .Ok(true), over: sent is .Err(_) })
+        }
+        .Sealed { stream } => {
+            if stream.wants_write() {
+                match stream.flush() {
+                    .Done => moved = true,
+                    .Pending => return (.Sealed { stream }, Carried { moved, over: false }),
+                    .Failed { .. } => return (.Sealed { stream }, Carried { moved, over: true }),
+                }
+            }
+            if held.len() == 0 { return (.Sealed { stream }, Carried { moved, over: false }) }
+            let (after, flow) = stream.write(held.view_of())
+            if flow is .Moved { .. } {
+                held.clear()
+                moved = true
+            }
+            (.Sealed { stream: after }, Carried { moved, over: flow is .Failed { .. } || flow is .Ended })
+        }
+    }
+}
+
+/// From PostgreSQL to the reactor.
+priv fn send_down(near: std.os.Fd, move far: FarEnd, mut held: std.bytes.Bytes, mut at: u64) -> (FarEnd, Carried) needs { std.sys.Net, tls.Tls } {
+    let (moved, over) = (false, false)
+    let end = move far
+    if held.len() < TUNNEL_MAX {
+        end = match move end {
+            .Clear { fd } => {
+                match read_some(fd, mut held) {
+                    .Some(some) => moved = some,
+                    .None => over = true,
+                }
+                .Clear { fd }
+            }
+            .Sealed { stream } => {
+                let (after, flow) = stream.read(mut held)
+                match flow {
+                    .Moved { .. } => moved = true,
+                    .Blocked => {}
+                    _ => over = true,
+                }
+                .Sealed { stream: after }
+            }
+        }
+    }
+    // Also at the end: PostgreSQL's last words say why it left.
+    let sent: Result<bool, Trouble> = try send_some(near, mut held, mut at)
+    (end, Carried { moved: moved || sent is .Ok(true), over: over || sent is .Err(_) })
+}
+
+/// Whether something came, or `None` when nothing will come again.
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<bool> needs { std.sys.Net } {
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, CARRY)
+    match got {
+        .Ok(n) if n > 0 => .Some(true),
+        .Err(e) if would_block(e) => .Some(false),
+        _ => .None,
+    }
+}

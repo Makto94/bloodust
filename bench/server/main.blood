@@ -33,9 +33,12 @@ fn draw(seed: std.sync.Shared<std.sync.Atomic<u64>>) -> i64 {
 /// The number after `name=` in a query, if it is one.
 fn number(query: [u8], name: str) -> Option<i64> {
     let text = std.text.from_utf8_slice(query) ?? return .None
-    if !text.starts_with(name) { return .None }
-    let n = std.num.parse_i64(text[name.len()..text.len()]) ?? return .None
-    .Some(n)
+    for part in text.split("&") {
+        if !part.starts_with(name) { continue }
+        let n = std.num.parse_i64(part[name.len()..part.len()]) ?? return .None
+        return .Some(n)
+    }
+    .None
 }
 
 fn how_many(req: http.Request) -> u64 {
@@ -105,9 +108,14 @@ layer Bench(seed: std.sync.Shared<std.sync.Atomic<u64>>): bloodust.App needs { s
             }
             R_FORTUNES => q.ask(FORTUNES, []),
             R_UPDATES => {
-                // Drawn once, sorted, so that two requests lock rows in the same order.
+                // Sorted, so that two requests lock rows in the same order. Each row once: updated twice, it would keep
+                // one of the two numbers and the answer would show both.
                 let ids: Vec<i64> = Vec.new()
-                for _ in 0..how_many(req) { ids.push(draw(seed)) }
+                let seen = Set.new<i64>()
+                while ids.len() < how_many(req) {
+                    let id = draw(seed)
+                    if seen.insert(id) { ids.push(id) }
+                }
                 ids.sort()
                 let (wanted, fresh) = ("{", "{")
                 for i in 0..ids.len() {
@@ -180,7 +188,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     defer stop.close()
     // A build that records a profile writes it when it ends: STOP_AFTER_MS ends it.
     let lasts = env_u64("STOP_AFTER_MS", 0)
-    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, Bench(seed) } {
+    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Bench(seed) } {
         scope {
             let clock = fork {
                 if lasts > 0 {

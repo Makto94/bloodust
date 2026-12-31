@@ -49,6 +49,21 @@ test "a server that skips its proof of the password is refused" {
     }
 }
 
+test "a clear password never crosses a network, unless TLS was switched off on purpose" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let q = asking(1)
+        for (mode, crosses) in [(pg.SslMode.Require, false), (pg.SslMode.Prefer, false), (pg.SslMode.Disable, true)] {
+            let l = Link.new(1000, false)
+            l.answers.data.push_bytes(b"R\0\0\0\x08\0\0\0\x03")
+            let target = here()
+            target.path = ""
+            target.config.sslmode = mode
+            let shaken = try l.shake_hands(target, mut q)
+            assert shaken is .Ok(_) == crosses && l.hello.len() > 0 == crosses
+        }
+    }
+}
+
 test "a page too large to leave becomes an error the client can read" {
     let s = Shard.new(Options { links: 1 })
     provide { Mute } {

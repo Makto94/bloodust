@@ -10,13 +10,15 @@ const LOOK_MS: u64 = 50
 /// A worker that ends sooner than this has not started well.
 priv const STEADY_NS: u64 = 5_000_000_000
 priv const PAUSE_MIN_NS: u64 = 50_000_000
-priv const PAUSE_MAX_NS: u64 = 5_000_000_000
+/// Short: while a worker rests, the others carry its load.
+priv const PAUSE_MAX_NS: u64 = 250_000_000
 /// Bad starts in a row, for each worker, before the crew that never worked gives up.
 priv const TRIES: u64 = 3
 
 struct Worker { child: Option<std.sys.IoChild>, started: u64, again_at: u64, pause: u64, bad: u64 }
 
-fn is_worker() -> bool needs { std.sys.Env } { std.sys.Env.var(WORKER) is .Some(_) }
+/// Whether [[serve]] started this process, as one of [[Options.workers]].
+pub fn is_worker() -> bool needs { std.sys.Env } { std.sys.Env.var(WORKER) is .Some(_) }
 
 /// How long to wait before the next start, and how many bad starts in a row that makes.
 fn next_pause(lived: u64, pause: u64, bad: u64) -> (u64, u64) {
@@ -24,10 +26,15 @@ fn next_pause(lived: u64, pause: u64, bad: u64) -> (u64, u64) {
     (std.num.min<u64>(std.num.max<u64>(pause * 2, PAUSE_MIN_NS), PAUSE_MAX_NS), bad + 1)
 }
 
+/// The program that is running, also when a new version has taken its place on the disk or it was deleted.
+priv fn program() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path()? }
+}
+
 /// The same program with the same arguments and environment, and its place. It reads the end of its input when this
 /// process goes away, even without a word: a worker never outlives the crew.
 priv fn start_worker(place: u64) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    let cmd = std.sys.command(program()?)
     cmd.args = std.os.args()
     let all: Vec<str> = ["$WORKER=$place"]
     for entry in std.sys.Env.vars_bytes() {
@@ -62,6 +69,8 @@ fn lead(options: Options, watcher: std.sys.SignalWatcher) needs { App, std.sys.P
             if crew[at].ended() is .Some(how) {
                 let lived = now - crew[at].started
                 crew[at].rest(now, lived)
+                // It gave up by itself, before it served. Any other end is a bug that a request met, and no reason to stop.
+                if how != "code(1)" { crew[at].bad = 0 }
                 App.trouble("worker $at ended ($how) after ${lived / 1_000_000} ms, and starts again")
             } else if crew[at].child is .Some(_) && now - crew[at].started >= STEADY_NS { steady = true }
         }

@@ -377,7 +377,7 @@ fn Link.shake_hands(mut l: Link, target: Target, mut questions: Questions) needs
             let params: Vec<u32> = Vec.new()
             if size < 6 || size < 6 + u16_at(data, at + 5) * 4 { fail pg.Error.Protocol("bad parameter description") }
             for i in 0..u16_at(data, at + 5) { params.push(u32_at(data, at + 7 + i * 4).to_u32()) }
-            l.answers.known.push(Statement { params, columns: Vec.new() })
+            l.answers.known.push(Statement { params, columns: Vec.new(), names: Vec.new() })
             l.answers.next = at + 1 + size
             continue
         }
@@ -438,10 +438,15 @@ fn Link.shake_hands(mut l: Link, target: Target, mut questions: Questions) needs
             }
             .RowDescription { fields } => {
                 let columns: Vec<Kind> = Vec.with_capacity(fields.len())
-                for field in fields { columns.push(kind_of(field.type_oid)) }
+                let names: Vec<str> = Vec.with_capacity(fields.len())
+                for field in fields {
+                    columns.push(kind_of(field.type_oid))
+                    names.push(field.name.clone())
+                }
                 if l.answers.known.len() == 0 { fail pg.Error.Protocol("a description nobody asked for") }
                 let last = l.answers.known.len() - 1
                 l.answers.known[last].columns = move columns
+                l.answers.known[last].names = move names
             }
             _ => {}
         }

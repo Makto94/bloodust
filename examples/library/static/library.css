@@ -1,0 +1,8 @@
+body { font: 1rem/1.5 system-ui, sans-serif; margin: 0; color: #1c1c1c; background: #faf8f4 }
+main { max-width: 44rem; margin: 0 auto; padding: 1rem }
+table { width: 100%; border-collapse: collapse }
+td { padding: .5rem .25rem; border-top: 1px solid #ddd6c8; overflow-wrap: anywhere }
+td form { margin: 0 }
+input, button { font: inherit; padding: .4rem .6rem; margin: .15rem 0; max-width: 100%; box-sizing: border-box }
+[role=status] { background: #fff3c4; padding: .5rem .75rem }
+@media (prefers-color-scheme: dark) { body { color: #eee; background: #1b1a18 } td { border-color: #3b3833 } [role=status] { background: #4a3f14 } }

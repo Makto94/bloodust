@@ -1,0 +1,58 @@
+/// The files of [[Settings.files]], read once at the start.
+namespace dust
+
+priv const MOST: u64 = 67_108_864
+
+fn load_files(root: str) -> Vec<File> needs { std.sys.Fs } fails { Wrong } {
+    let files: Vec<File> = []
+    let left = MOST
+    load_folder(root, "", mut files, mut left)?
+    files
+}
+
+priv fn load_folder(root: str, under: str, mut files: Vec<File>, mut left: u64) needs { std.sys.Fs } fails { Wrong } {
+    let folder = if under.len() == 0 { root.clone() } else { "$root/$under" }
+    for entry in std.sys.Fs.list(folder) catch { _ => fail Wrong { what: "cannot read the folder `$folder`" } } {
+        // `.env` and the like never leave.
+        if entry.name.starts_with(".") { continue }
+        let path = if under.len() == 0 { entry.name.clone() } else { "$under/${entry.name}" }
+        match entry.kind {
+            .Dir => load_folder(root, path, mut files, mut left)?,
+            .File => {
+                let body = std.sys.Fs.read("$root/$path") catch { _ => fail Wrong { what: "cannot read `$root/$path`" } }
+                if body.len() > left { fail Wrong { what: "`$root` holds more than $MOST bytes: serve large files from elsewhere" } }
+                left -= body.len()
+                let hash = std.hash.blake3(body)
+                let tag = "\""
+                std.enc.push_hex(mut tag, hash, 12)
+                tag.push("\"")
+                files.push(File { path, kind: kind_of(entry.name), tag, body })
+            }
+            // A link could lead anywhere.
+            _ => {}
+        }
+    }
+}
+
+fn kind_of(name: str) -> str {
+    let parts = name.split(".")
+    match std.text.lower(parts[parts.len() - 1]) {
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}

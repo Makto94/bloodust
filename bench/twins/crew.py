@@ -1,6 +1,6 @@
 """Workers that fall while others serve.  crew.py PROGRAM "psql command"  (its environment goes to the program)
 A bug must cut only the connections of its own worker, a new worker must take its place, and nobody may stay behind."""
-import os, signal, socket, subprocess, sys, threading, time
+import os, shutil, signal, socket, subprocess, sys, threading, time
 PROGRAM, PSQL = sys.argv[1], sys.argv[2].split(); bad = 0
 def sql(text): return subprocess.run([*PSQL, text], capture_output=True, text=True, check=True).stdout.split()
 def must(what, ok, more=""):
@@ -49,4 +49,12 @@ p = start(WORKERS="2"); crew = family(p.pid); p.kill(); p.wait(); time.sleep(4)
 must("a killed leader leaves no orphans", len(crew) == 2 and not any(map(alive, crew)))
 p = start(WORKERS="2", TWINS_URL="postgres://nobody:no@127.0.0.1:1/x?sslmode=disable"); code = p.wait(20)
 must("a crew that cannot start says why", code == 1 and "refused" in open("crew.err").read(), open("crew.err").read().strip().splitlines()[-1])
+
+p = start(WORKERS="4"); began = time.time()
+for _ in range(40): get(b"/trap"); time.sleep(0.05)
+time.sleep(1); must("a bug met again and again does not end the crew", p.poll() is None and get(b"/ask/a") == 200, f"40 falls in {time.time() - began:.1f} s"); p.send_signal(signal.SIGTERM); p.wait(15)
+real = PROGRAM; PROGRAM = "./crew.copy"; shutil.copy(real, PROGRAM); p = start(WORKERS="2"); shutil.copy(real, "crew.new"); os.replace("crew.new", PROGRAM)
+for _ in range(3): get(b"/trap"); time.sleep(0.6)
+must("workers come back after a deploy replaced the program", len(family(p.pid)) == 2 and get(b"/ask/a") == 200); os.remove(PROGRAM); get(b"/trap"); time.sleep(1)
+must("and after it was deleted", len(family(p.pid)) == 2 and get(b"/ask/a") == 200); p.send_signal(signal.SIGTERM); must("and leave", p.wait(15) == 0)
 os.remove("crew.err"); sys.exit(bool(bad))

@@ -4,10 +4,10 @@ test "a worker that keeps falling waits longer each time, and a steady one does 
     let (pause, bad): (u64, u64) = (0, 0)
     for _ in 0..12 {
         let (p, b) = next_pause(1_000_000, pause, bad)
-        assert p >= pause && p <= 5_000_000_000
+        assert p >= pause && p <= 250_000_000
         pause = p
         bad = b
     }
-    assert pause == 5_000_000_000 && bad == 12
+    assert pause == 250_000_000 && bad == 12
     assert next_pause(6_000_000_000, pause, bad) == (50_000_000, 0)
 }

@@ -1,0 +1,135 @@
+/// Rows: how what PostgreSQL returns becomes your structs.
+namespace dust
+
+/// What was read is not what the code expects: a bug, told with the names to fix.
+pub struct Wrong { pub what: str }
+
+/// A type that one column can hold.
+pub trait Cell {
+    /// `None` when the cell does not hold a `Self`.
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self>
+}
+
+impl Cell for i64 {
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self> { a.int(0, row, column) }
+}
+
+impl Cell for str {
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self> { a.text(0, row, column) }
+}
+
+impl Cell for bool {
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self> { a.bool(0, row, column) }
+}
+
+impl Cell for f64 {
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self> { a.float(0, row, column) }
+}
+
+impl Cell for Vec<u8> {
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self> {
+        let .Some(bytes) = a.cell(0, row, column) else { return .None }
+        let out: Vec<u8> = Vec.with_capacity(bytes.len())
+        for b in bytes { out.push(b) }
+        .Some(out)
+    }
+}
+
+/// A column that may be NULL.
+impl<T: Cell> Cell for Option<T> {
+    fn from_cell(a: bloodust.Answers, row: u64, column: u64) -> Option<Self> {
+        if a.cell(0, row, column) is .None { return .Some(.None) }
+        match T.from_cell(a, row, column) {
+            .Some(value) => .Some(.Some(value)),
+            .None => .None,
+        }
+    }
+}
+
+/// A type that one row can fill. `@derive(dust.Row)` fills each field from the column of the same name, in any order.
+@deriver(derive_row, uses: [dust.internal.read_cell])
+pub trait Row {
+    /// The names of the columns, with a comma between them. Empty for a type that takes the first column.
+    fn columns() -> str
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong }
+}
+
+impl Row for i64 {
+    fn columns() -> str { "" }
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<i64>(a, row, at[0], "1")? }
+}
+
+impl Row for str {
+    fn columns() -> str { "" }
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<str>(a, row, at[0], "1")? }
+}
+
+impl Row for bool {
+    fn columns() -> str { "" }
+    fn from_row(a: bloodust.Answers, row: u64, at: [u64]) -> Self fails { Wrong } { dust.internal.read_cell<bool>(a, row, at[0], "1")? }
+}
+
+pub fn dust.internal.read_cell<T: Cell>(a: bloodust.Answers, row: u64, column: u64, name: str) -> T fails { Wrong } {
+    match T.from_cell(a, row, column) {
+        .Some(value) => value,
+        .None => fail Wrong {
+            what: if a.cell(0, row, column) is .None { "column `$name` is NULL: its field must be an `Option`" }
+                else { "column `$name` does not hold what its field expects" }
+        },
+    }
+}
+
+/// Every row of one answer.
+fn read_rows<T: Row>(a: bloodust.Answers) -> Vec<T> fails { Wrong } {
+    let at: Vec<u64> = []
+    let names = T.columns()
+    if names.len() == 0 { at.push(0) }
+    else {
+        for name in names.split(",") {
+            let .Some(column) = a.column(0, name) else { fail Wrong { what: "no column is called `$name`" } }
+            at.push(column)
+        }
+    }
+    let rows: Vec<T> = Vec.with_capacity(a.count(0))
+    for row in 0..a.count(0) { rows.push(T.from_row(a, row, at)?) }
+    rows
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    std.meta.check_target_non_generic(s, "dust.Row")?
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail std.meta.Refused { field: "", reason: "`dust.Row` can only be derived for a struct" }
+    }
+    if fields.len() == 0 || std.meta.is_positional(fields.view_of()) {
+        fail std.meta.Refused { field: "", reason: "`dust.Row` needs a struct with named fields" }
+    }
+    let read = std.meta.declared_use(s, "dust.internal.read_cell")?
+    let b = std.meta.builder(s)
+    let target = s.target
+    let answers = std.meta.param(mut b, 0u32)
+    let row = std.meta.param(mut b, 1u32)
+    let at = std.meta.param(mut b, 2u32)
+    let names = ""
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if i > 0 { names.push(",") }
+        names.push(field.name)
+        let place = std.meta.u64_lit(mut b, i)
+        let name = std.meta.str_lit(mut b, field.name)
+        let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: read, type_args: [field.ty], has_member: false, member: "",
+            args: [std.meta.read_arg(answers), std.meta.read_arg(row), std.meta.read_arg(quote { $at[$place] }), std.meta.read_arg(name)],
+        })
+        inits.push(std.meta.FieldInit { name: field.name.clone(), value: std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call }) })
+    }
+    let columns = std.meta.str_lit(mut b, names)
+    let record = std.meta.quote_record(mut b, target, inits)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "columns", overflow: .Default, body: columns },
+        std.meta.ImplFn { name: "from_row", overflow: .Default, body: record },
+    ])
+}

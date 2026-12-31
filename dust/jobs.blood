@@ -1,0 +1,47 @@
+/// The jobs that [[Ctx.later]] left, done one at a time beside each process.
+namespace dust
+
+/// A job that gives up is tried again after 10 seconds, then 20, 40 and so on, up to a day, this many times. Then it stays in the table.
+priv const TRIES: u64 = 12
+
+priv const TAKE: str = """
+    UPDATE dust_job SET tries = tries + 1, due = now() + least(interval '10 seconds' * 2 ^ tries, interval '1 day')
+    WHERE id = (SELECT id FROM dust_job WHERE due <= now() AND tries < $$1 ORDER BY due LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, input, tries
+    """
+
+fn do_jobs(database: pg.Config) needs { Site, Dial, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        // PostgreSQL may be away: the reactors say so already.
+        do_jobs_on(database) ?? ()
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+}
+
+priv fn do_jobs_on(database: pg.Config) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
+    let conn = pg.connect(database)?
+    let ended = try work_through(mut conn)
+    conn.close()
+    ended?
+}
+
+priv fn work_through(mut conn: pg.Conn) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
+    let swept: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now - swept > 60_000_000_000 || swept == 0 {
+            swept = now
+            let _ = conn.exec("DELETE FROM dust_hit WHERE ends < now()", [], 1, .Auto)?
+        }
+        let found = conn.query(TAKE, [pg.Param.text("$TRIES")], 2, .Auto)?
+        if found.rows.len() == 0 {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            continue
+        }
+        let id = cell(found, 0)
+        let name = cell(found, 1)
+        if Site.work(name, cell(found, 2)) is .Some(_) { let _ = conn.exec("DELETE FROM dust_job WHERE id = $$1::text::bigint", [pg.Param.text(id)], 3, .Auto)? }
+        else { std.sys.Stdio.eprintln("dust: job $id `$name` gave up, try ${cell(found, 3)} of $TRIES") }
+    }
+}
+
+priv fn cell(found: pg.QueryResult, column: u64) -> str { text_of(found.rows[0][column]) }

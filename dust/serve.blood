@@ -1,0 +1,173 @@
+/// Between the engine and the handlers.
+namespace dust
+
+/// The route of [[Settings.files]].
+const FILES: u32 = 1_000_000
+
+/// A file kept in memory from the start.
+struct File { path: str, kind: str, tag: str, body: Vec<u8> }
+
+layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App needs {
+    Site, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for route in all_routes() {
+            bloodust.on(mut b, route.method, route.pattern, id)?
+            id += 1
+        }
+        if files.len() > 0 { b.add(.Get, "/static/*path", FILES)? }
+    }
+    fn statements() -> Vec<str> {
+        let all = own_statements()
+        for text in Site.statements() { all.push(text.clone()) }
+        all
+    }
+    fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
+        let began = std.sys.Clock.now()
+        let marks: [u64; 8] = [began, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), 0, 0, 0, 0, 0, 0]
+        let seed = std.sys.Random.bytes(32) ?? return .Reply(dress(Site.oops(503), rules))
+        for i in 0..32 { marks[SEED + i / 8] = (marks[SEED + i / 8] << 8) | seed[i].to_u64() }
+        let route = req.route_id()
+        if !is_ours(req, rules.friends) {
+            let kept = bloodust.Kept { req: req.clone(), said: [], marks }
+            return finish(new_ctx(move kept, rules), marks, route, .Oops { status: 403, why: "sent by another site" }, rules, mut q)
+        }
+        play(bloodust.Kept { req: req.clone(), said: [], marks }, route, rules, mut q)
+    }
+    fn answer(call: bloodust.Call, rows: bloodust.Answers, mut q: bloodust.Questions) -> bloodust.Next {
+        let .Some(kept) = q.take_kept() else { return .Undo(Site.oops(500)) }
+        for part in 0..rows.parts() { kept.said.push(.Rows(rows.only(part))) }
+        play(move kept, call.route, rules, mut q)
+    }
+    fn refused(call: bloodust.Call, failure: bloodust.Failure, mut q: bloodust.Questions) -> bloodust.Next {
+        let .Some(kept) = q.take_kept() else { return .Reply(failed_page(call, failure, rules)) }
+        if may_retry(failure) {
+            // Back to where the transaction began, and once more.
+            if kept.marks[HELD] > 0 { while kept.said.len() > kept.marks[HELD] - 1 { let _ = kept.said.pop() ?? break } }
+        } else {
+            // The end of a transaction was refused: there is no question to pin it on.
+            if call.step == 0 {
+                let marks = kept.marks
+                return finish(new_ctx(move kept, rules), marks, call.route, failed(failure), rules, mut q)
+            }
+            for _ in 0..call.step { kept.said.push(.Refused(failure.clone())) }
+        }
+        play(move kept, call.route, rules, mut q)
+    }
+    fn failed(call: bloodust.Call, failure: bloodust.Failure) -> http.Response { failed_page(call, failure, rules) }
+    fn trouble(what: str) { std.sys.Stdio.eprintln("dust: PostgreSQL: $what") }
+    fn inline(req: http.Request) -> http.Response { dress(send_file(files, req), rules) }
+    fn work(name: str, input: str) -> Option<str> {
+        if name == HASH {
+            let salt = std.sys.Random.bytes(16) ?? return .None
+            return hash_password(input, salt)
+        }
+        if name == CHECK { check_password(input) } else { Site.work(name, input) }
+    }
+    fn worked(call: bloodust.Call, output: Option<str>, mut q: bloodust.Questions) -> bloodust.Next {
+        let .Some(kept) = q.take_kept() else { return .Reply(Site.oops(500)) }
+        kept.said.push(.Done(output.clone()))
+        play(move kept, call.route, rules, mut q)
+    }
+    fn beside() { do_jobs(database) }
+}
+
+fn failed_page(call: bloodust.Call, failure: bloodust.Failure, rules: Rules) -> http.Response needs { Site, std.sys.Stdio } {
+    let status = bloodust.plain_failure(failure).status
+    if rules.log != .Nothing { std.sys.Stdio.eprintln("dust: route ${call.route} $status: ${words(failure)}") }
+    dress(Site.oops(status), rules)
+}
+
+/// Runs the handler, and turns what it wants into questions.
+fn play(move kept: bloodust.Kept, route: u32, rules: Rules, mut q: bloodust.Questions) -> bloodust.Next needs { Site, std.sys.Clock, std.sys.Stdio } {
+    let marks = kept.marks
+    let r = Routes { want: .Some(route.to_u64()), at: 0, all: [], ctx: .Some(new_ctx(move kept, rules)), ended: .None }
+    Site.routes(mut r)
+    let Routes { ctx, ended, .. } = move r
+    let .Some(told) = move ended else { return .Undo(Site.oops(404)) }
+    let .Some(back) = move ctx else { return .Undo(Site.oops(500)) }
+    let c = move back
+    let outcome = c.settle(move told)
+    finish(move c, marks, route, move outcome, rules, mut q)
+}
+
+fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules: Rules, mut q: bloodust.Questions)
+    -> bloodust.Next needs { Site, std.sys.Clock, std.sys.Stdio } {
+    match move outcome {
+        .Answer(response) => {
+            let dressed = c.dress(move response, rules)
+            note(c, marks, dressed.status, "", rules)
+            // Its transaction may still lose against another one, when it ends.
+            if c.hold != .No {
+                q.remember(0, "")
+                q.keep(kept_of(move c, marks))
+            }
+            .Reply(move dressed)
+        }
+        .Undo(response) => {
+            let dressed = c.dress(move response, rules)
+            note(c, marks, dressed.status, "", rules)
+            .Undo(move dressed)
+        }
+        .Oops { status, why } => {
+            note(c, marks, status, why, rules)
+            .Undo(dress(Site.oops(status), rules))
+        }
+        .Ask { wants, hold } => {
+            let next = marks
+            next[TRIPS] += 1
+            if next[TRIPS] > MAX_TRIPS {
+                return finish(move c, marks, route, .Oops { status: 500, why: "more than $MAX_TRIPS trips to PostgreSQL: ask together what can go together" }, rules, mut q)
+            }
+            let asked: u32 = 0
+            for want in wants {
+                match want {
+                    .Ask { sql, values } => {
+                        let .Some(index) = q.find(sql) else {
+                            return finish(move c, marks, route, .Oops { status: 500, why: "not in `statements`: $sql" }, rules, mut q)
+                        }
+                        q.ask(index, values)
+                        asked += 1
+                    }
+                    .Work { name, input } => q.work(name, input.clone()),
+                }
+            }
+            q.remember(asked, "")
+            match hold {
+                .No => {}
+                .Plain => q.hold(),
+                .Serializable => q.hold_serializable(),
+            }
+            if hold != .No { next[HELD] = c.held_at + 1 }
+            q.keep(kept_of(move c, next))
+            .Wait
+        }
+    }
+}
+
+fn kept_of(move c: Ctx, marks: [u64; 8]) -> bloodust.Kept {
+    let Ctx { req, said, .. } = move c
+    bloodust.Kept { req, said, marks }
+}
+
+/// A line of the log.
+fn note(c: Ctx, marks: [u64; 8], status: u16, why: str, rules: Rules) needs { std.sys.Clock, std.sys.Stdio } {
+    let took = std.sys.Clock.now() - marks[BEGAN]
+    if rules.log == .Nothing || (rules.log == .Trouble && status < 500 && took < SLOW_NS) { return }
+    // The path only: a query string may hold what a log must not.
+    let path = std.text.from_utf8_slice(c.req.path()) ?? "?"
+    std.sys.Stdio.eprintln("dust: ${std.text.show(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": $why" } else { "" }}")
+}
+
+fn send_file(files: Vec<File>, req: http.Request) -> http.Response needs { Site } {
+    let path = req.param(0) ?? ""
+    for file in files {
+        if file.path != path { continue }
+        let response = if req.header("if-none-match") == .Some(file.tag.clone()) { http.Response.empty(304) }
+            else { http.Response.bytes(200, file.body.clone()).with_content_type(file.kind) }
+        // The browser keeps it, and asks each time whether it is still that one.
+        return response.with_added_header("etag", file.tag).with_added_header("cache-control", "no-cache")
+    }
+    Site.oops(404)
+}

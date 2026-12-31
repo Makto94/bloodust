@@ -1,0 +1,50 @@
+/// The steps of the database, and the tables of `dust` itself.
+namespace dust
+
+bundle Dial = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+
+priv const OWN: str = """
+    CREATE TABLE IF NOT EXISTS dust_step (step int PRIMARY KEY, hash text NOT NULL, ran timestamptz NOT NULL DEFAULT now());
+    CREATE UNLOGGED TABLE IF NOT EXISTS dust_hit (key text PRIMARY KEY, slot bigint NOT NULL, hits bigint NOT NULL, ends timestamptz NOT NULL);
+    CREATE TABLE IF NOT EXISTS dust_job (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL, input text NOT NULL,
+        tries int NOT NULL DEFAULT 0, due timestamptz NOT NULL DEFAULT now(), added timestamptz NOT NULL DEFAULT now());
+    CREATE INDEX IF NOT EXISTS dust_job_due ON dust_job (due);
+    """
+
+fn told(e: pg.Error) -> Wrong { Wrong { what: std.text.show(e) } }
+
+/// Runs the steps that have not run yet, each in a transaction with its own mark. Two servers that start together take turns.
+fn migrate(database: pg.Config, steps: Vec<str>) -> u64 needs { Dial } fails { Wrong } {
+    let conn = pg.connect(database) catch { e => fail told(e) }
+    let ran = try migrate_on(mut conn, steps)
+    conn.close()
+    ran?
+}
+
+priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Wrong } {
+    // The lock goes with the connection.
+    let _ = conn.simple_query("SET client_min_messages = warning; SELECT pg_advisory_lock(4918402)") catch { e => fail told(e) }
+    let _ = conn.simple_query("BEGIN; $OWN COMMIT") catch { e => fail told(e) }
+    let known = conn.simple_query("SELECT step, hash FROM dust_step ORDER BY step") catch { e => fail told(e) }
+    let rows = known[known.len() - 1].rows.len()
+    if rows > steps.len() { fail Wrong { what: "the database has $rows steps and this program ${steps.len()}: it is older" } }
+    let ran: u64 = 0
+    for i in 0..steps.len() {
+        let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(steps[i])))
+        if i < rows {
+            if text_of(known[known.len() - 1].rows[i][1]) != hash { fail Wrong { what: "step ${i + 1} changed after it ran: put it back, and add a new one at the end" } }
+            continue
+        }
+        let _ = conn.simple_query("BEGIN; ${steps[i]}\n; INSERT INTO dust_step (step, hash) VALUES (${i + 1}, '$hash'); COMMIT") catch {
+            e => fail Wrong { what: "step ${i + 1}: ${told(e).what}" }
+        }
+        ran += 1
+    }
+    ran
+}
+
+/// A cell of `pg`, empty when it is NULL.
+fn text_of(cell: Option<Vec<u8>>) -> str {
+    let .Some(bytes) = cell else { return "" }
+    std.text.from_utf8_slice(bytes) ?? ""
+}

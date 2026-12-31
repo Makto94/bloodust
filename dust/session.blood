@@ -1,0 +1,84 @@
+/// Sessions: a few words kept in a signed cookie. The visitor can read them and cannot change them.
+namespace dust
+
+@derive(std.Json)
+struct Word { name: str, value: str }
+
+@derive(std.Json)
+struct Saved { until: i64, words: Vec<Word> }
+
+struct Session { read: bool, changed: bool, words: Vec<Word> }
+
+fn cookie_name(safe: bool) -> str { if safe { "__Host-dust" } else { "dust" } }
+
+fn Ctx.open_session(mut c: Ctx) {
+    if c.session.read { return }
+    c.session.read = true
+    let .Some(signed) = c.cookie(cookie_name(c.safe_cookies)) else { return }
+    let .Some(text) = http.Cookie.verify(std.bytes.of_str(c.secret), signed) else { return }
+    let saved = std.json.decode<Saved>(text) ?? return
+    if saved.until > c.now { c.session.words = saved.words.clone() }
+}
+
+/// A word of the session.
+pub fn Ctx.recall(mut c: Ctx, name: str) -> Option<str> {
+    c.open_session()
+    for word in c.session.words { if word.name == name { return .Some(word.value.clone()) } }
+    .None
+}
+
+/// Keeps a word in the session, for [[Settings.session_days]] from now. A browser holds about 4,000 bytes, and this takes twice
+/// what you write. Whoever keeps an old cookie can send it again: put in it who somebody is, not what they have.
+pub fn Ctx.remember(mut c: Ctx, name: str, value: str) {
+    c.forget(name)
+    c.session.words.push(Word { name: name.clone(), value: value.clone() })
+}
+
+/// Takes a word out of the session.
+pub fn Ctx.forget(mut c: Ctx, name: str) {
+    c.open_session()
+    let left: Vec<Word> = []
+    for word in c.session.words { if word.name != name { left.push(word.clone()) } }
+    c.session.words = move left
+    c.session.changed = true
+}
+
+/// Empties the session, as when somebody signs out.
+pub fn Ctx.forget_all(mut c: Ctx) { c.session = Session { read: true, changed: true, words: [] } }
+
+/// Says `text` on the next page that calls [[Ctx.news]].
+pub fn Ctx.tell(mut c: Ctx, text: str) { c.remember("news", text) }
+
+/// What [[Ctx.tell]] said, once.
+pub fn Ctx.news(mut c: Ctx) -> Option<str> {
+    let news = c.recall("news")
+    if news is .Some(_) { c.forget("news") }
+    news
+}
+
+/// The cookie to send, when the session changed.
+fn Ctx.session_cookie(c: Ctx) -> Option<str> {
+    if !c.session.changed { return .None }
+    let gone = c.session.words.len() == 0
+    let text = if gone { "" } else {
+        http.Cookie.sign(std.bytes.of_str(c.secret), std.json.encode(Saved { until: c.now + c.keep_s, words: c.session.words.clone() }))
+    }
+    http.Cookie.format(cookie_name(c.safe_cookies), text, http.CookieOptions {
+        secure: c.safe_cookies, max_age: .Some(if gone { 0 } else { c.keep_s.to_u64() }),
+    })
+}
+
+/// Whether a request that changes something was sent by one of our own pages. A browser says where a request comes from; what is
+/// not a browser says nothing, and carries nobody's cookies.
+fn is_ours(req: http.Request, friends: Vec<str>) -> bool {
+    match req.method() {
+        .Get | .Head | .Options => return true,
+        _ => {}
+    }
+    let origin = req.header("origin") ?? ""
+    if origin.len() > 0 && friends.contains(origin) { return true }
+    if req.header("sec-fetch-site") is .Some(site) { return site == "same-origin" || site == "none" }
+    if origin.len() == 0 { return true }
+    let host = req.header("host") ?? return false
+    origin == "https://$host" || origin == "http://$host"
+}

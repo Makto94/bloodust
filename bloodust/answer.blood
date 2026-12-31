@@ -81,6 +81,43 @@ priv fn Answers.nothing() -> Answers {
     Answers { known: Vec.new(), data: std.bytes.Bytes.new(), from: 0, next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false, open: false }
 }
 
+/// Rows that no PostgreSQL sent, for tests: every value as text, `None` for NULL.
+pub fn Answers.made(columns: [str], rows: [Vec<Option<str>>]) -> Answers {
+    let made = Answers.nothing()
+    let known = Statement { params: Vec.new(), columns: Vec.new() }
+    for name in columns {
+        known.columns.push(.Text)
+        known.names.push(name.clone())
+    }
+    made.known.push(move known)
+    made.parts.push(Part { statement: 0, first: 0, changed: rows.len() })
+    for row in rows {
+        let at = made.data.len()
+        made.data.push_u16_be(row.len().to_u16())
+        for value in row {
+            match value {
+                .Some(text) => {
+                    made.data.push_u32_be(text.len().to_u32())
+                    made.data.push_str(text)
+                }
+                .None => made.data.push_u32_be(std.u32.MAX),
+            }
+        }
+        made.rows.push(Span { at, size: made.data.len() - at })
+    }
+    made
+}
+
+/// How many columns the rows of question `part` have, and where the one called `name` is.
+pub fn Answers.width(a: Answers, part: u64) -> u64 { if part < a.parts.len() { a.known[a.parts[part].statement.to_u64()].columns.len() } else { 0 } }
+
+pub fn Answers.column(a: Answers, part: u64, name: str) -> Option<u64> {
+    if part >= a.parts.len() { return .None }
+    let names = a.known[a.parts[part].statement.to_u64()].names
+    for at in 0..names.len() { if names[at] == name { return .Some(at) } }
+    .None
+}
+
 /// The raw bytes of one cell: `None` for NULL and for a cell that does not exist.
 pub fn Answers.cell(a: Answers, part: u64, row: u64, column: u64) -> Option<[u8]> from { a } {
     if row >= a.count(part) { return .None }
@@ -169,6 +206,8 @@ fn Answers.read_on(mut a: Answers, asked: [u32], held: bool) -> Reading {
                 // `COMMIT` in a transaction that failed says `ROLLBACK`.
                 if held && asked[0] == COMMITTING && data[start + 5..end] != std.bytes.of_str("COMMIT\0").view_of() { return .Broken }
                 let last = a.parts.len() - 1
+                // Two of them in one trip would leave everything as it seems, and what was written before them undone.
+                if !(held && last == 0 && !(inside && asked[0] != OPENING)) && moves_transaction(data[start + 5..end]) { return .Broken }
                 a.parts[last].changed = last_number(data[start + 5..end])
             }
             'E' => {
@@ -195,6 +234,11 @@ fn Answers.read_on(mut a: Answers, asked: [u32], held: bool) -> Reading {
         }
         a.next = end
     }
+}
+
+/// Whether this command tag began or ended a transaction: only the engine may.
+priv fn moves_transaction(tag: [u8]) -> bool {
+    tag == b"BEGIN\0" || tag == b"START TRANSACTION\0" || tag == b"COMMIT\0" || tag == b"ROLLBACK\0"
 }
 
 /// Whether the columns of a `DataRow` fill it exactly. A row that lies about its lengths must not read as NULLs.

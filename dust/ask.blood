@@ -1,0 +1,133 @@
+/// Questions to PostgreSQL, transactions, and work done elsewhere.
+///
+/// Name a statement by its text: a constant, listed in [[Site.statements]].
+namespace dust
+
+fn Ctx.put(mut c: Ctx, move want: Want) -> Ticket {
+    let at = c.at
+    c.at += 1
+    if at >= c.said.len() { c.wants.push(move want) }
+    else if c.said[at] is .Refused(_) { c.unread.push(at) }
+    Ticket { at }
+}
+
+/// Asks without waiting. Questions asked one after the other leave together, in one trip and as one transaction. Read the answer
+/// with [[Ctx.rows]] or [[Ctx.changed]]; one that is never read is still carried out before the response leaves.
+pub fn Ctx.ask(mut c: Ctx, sql: str, values: [bloodust.Value]) -> Ticket {
+    let all: Vec<bloodust.Value> = []
+    if c.at >= c.said.len() { for value in values { all.push(value.clone()) } }
+    c.put(.Ask { sql: if c.at >= c.said.len() { sql.clone() } else { "" }, values: move all })
+}
+
+/// The rows of an answer.
+pub fn Ctx.rows<T: Row>(mut c: Ctx, ticket: Ticket) -> Vec<T> fails { Stop } {
+    c.need(ticket)?
+    match c.said[ticket.at] {
+        .Rows(a) => read_rows<T>(a) catch { Wrong { what } => fail .No { status: 500, why: what } },
+        .Refused(why) => fail .Failed(why.clone()),
+        .Done(_) => fail .No { status: 500, why: "not a question" },
+    }
+}
+
+/// How many rows a question inserted, updated, deleted or found.
+pub fn Ctx.changed(mut c: Ctx, ticket: Ticket) -> u64 fails { Stop } {
+    c.need(ticket)?
+    match c.said[ticket.at] {
+        .Rows(a) => a.changed(0),
+        .Refused(why) => fail .Failed(why.clone()),
+        .Done(_) => fail .No { status: 500, why: "not a question" },
+    }
+}
+
+/// Why PostgreSQL refused a question, if it did: for a handler that has an answer for it, such as "this name is taken" for
+/// SQLSTATE 23505. Without this a refusal ends the request. Nothing asked in the same trip was written, nor in the same transaction.
+pub fn Ctx.refusal(mut c: Ctx, ticket: Ticket) -> Option<str> fails { Stop } {
+    c.need(ticket)?
+    match c.said[ticket.at] {
+        .Refused(.Refused { code, .. }) => .Some(code.clone()),
+        .Refused(why) => fail .Failed(why.clone()),
+        _ => .None,
+    }
+}
+
+fn Ctx.need(mut c: Ctx, ticket: Ticket) fails { Stop } {
+    if ticket.at >= c.said.len() { fail .Wait }
+    let left: Vec<u64> = []
+    for at in c.unread { if at != ticket.at { left.push(at) } }
+    c.unread = move left
+}
+
+/// Every row.
+pub fn Ctx.all<T: Row>(mut c: Ctx, sql: str, values: [bloodust.Value]) -> Vec<T> fails { Stop } {
+    let asked = c.ask(sql, values)
+    c.rows<T>(asked)?
+}
+
+/// The first row, if there is one.
+pub fn Ctx.maybe<T: Row>(mut c: Ctx, sql: str, values: [bloodust.Value]) -> Option<T> fails { Stop } {
+    let rows = c.all<T>(sql, values)?
+    if rows.len() == 0 { return .None }
+    .Some(rows.swap_remove(0) ?? return .None)
+}
+
+/// The first row, or 404.
+pub fn Ctx.one<T: Row>(mut c: Ctx, sql: str, values: [bloodust.Value]) -> T fails { Stop } { c.maybe<T>(sql, values)? ?? fail stop(404) }
+
+/// Changes something, and says how many rows.
+pub fn Ctx.run(mut c: Ctx, sql: str, values: [bloodust.Value]) -> u64 fails { Stop } {
+    let asked = c.ask(sql, values)
+    c.changed(asked)?
+}
+
+/// From here on every question belongs to one transaction. It is saved when the handler returns a response, which leaves only when
+/// PostgreSQL has confirmed; `fail` undoes it. Lock what you decide on with `SELECT … FOR UPDATE`.
+pub fn Ctx.hold(mut c: Ctx) fails { Stop } { c.hold_as(.Plain)? }
+
+/// Like [[Ctx.hold]], as if no other transaction ran meanwhile, so there is nothing to lock. When two meet, one starts again from
+/// here by itself, and its handler does not notice.
+pub fn Ctx.hold_serializable(mut c: Ctx) fails { Stop } { c.hold_as(.Serializable)? }
+
+fn Ctx.hold_as(mut c: Ctx, how: Hold) fails { Stop } {
+    // What was asked before is not part of it, and goes first.
+    if c.wants.len() > 0 { fail .Wait }
+    if c.hold != .No { fail .No { status: 500, why: "the request already holds a transaction" } }
+    c.hold = how
+    c.held_at = c.at
+}
+
+/// Has [[Site.work]] do `name` with `input` on another thread, and waits for the outcome: `None` when it gave up. It needs
+/// [[Settings.hands]], and cannot be used after [[Ctx.hold]]: a transaction would wait for it.
+pub fn Ctx.work(mut c: Ctx, name: str, input: str) -> Option<str> fails { Stop } {
+    if c.wants.len() > 0 { fail .Wait }
+    if c.hold != .No { fail .No { status: 500, why: "work inside a transaction" } }
+    let asked = c.put(.Work { name: name.clone(), input: input.clone() })
+    c.need(asked)?
+    match c.said[asked.at] {
+        .Done(out) => out.clone(),
+        .Refused(why) => fail .Failed(why.clone()),
+        .Rows(_) => fail .No { status: 500, why: "not work" },
+    }
+}
+
+/// Lets `key` through `most` times in `seconds`, then answers 429. `key` is what you count: an account, an address your proxy told
+/// you. It counts in PostgreSQL, so for all your servers together. Use it before [[Ctx.hold]].
+pub fn Ctx.limit(mut c: Ctx, key: str, most: i64, seconds: i64) fails { Stop } {
+    if seconds < 1 { fail .No { status: 500, why: "a limit needs at least a second" } }
+    let slot = c.now / seconds
+    let hits = c.one<i64>(COUNT_HIT, [.Text(key.clone()), .Int(slot), .Int((slot + 1) * seconds)])?
+    if hits > most { fail .Answer(http.Response.status(429).with_added_header("retry-after", "${(slot + 1) * seconds - c.now}")) }
+}
+
+/// Leaves `name` to be done by [[Site.work]] after this request, with its transaction: if that is undone, the job never was. It
+/// is tried again when it gives up, and may be done twice if the server dies in the middle.
+pub fn Ctx.later(mut c: Ctx, name: str, input: str) { let _ = c.ask(ADD_JOB, [.Text(name.clone()), .Text(input.clone())]) }
+
+const COUNT_HIT: str = """
+    INSERT INTO dust_hit AS h (key, slot, hits, ends) VALUES ($$1, $$2, 1, to_timestamp($$3::bigint)) ON CONFLICT (key) DO UPDATE
+    SET hits = CASE WHEN h.slot = excluded.slot THEN h.hits + 1 ELSE 1 END, slot = excluded.slot, ends = excluded.ends RETURNING hits
+    """
+const ADD_JOB: str = "INSERT INTO dust_job (name, input) VALUES ($$1, $$2)"
+/// Whether PostgreSQL answers.
+const PING: str = "SELECT 1::bigint"
+
+fn own_statements() -> Vec<str> { [COUNT_HIT.clone(), ADD_JOB.clone(), PING.clone()] }

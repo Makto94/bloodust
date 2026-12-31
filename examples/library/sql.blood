@@ -1,0 +1,33 @@
+/// The database: the steps that made it, and every statement the site uses.
+namespace library
+
+const BOOKS: str = """
+    SELECT book.id, title, author, copies - count(loan.id) AS free, coalesce(bool_or(loan.reader = $$1), false) AS mine
+    FROM book LEFT JOIN loan ON loan.book = book.id GROUP BY book.id ORDER BY title LIMIT 200
+    """
+const READER: str = "SELECT id, name FROM reader WHERE id = $$1"
+const BY_NAME: str = "SELECT id, password FROM reader WHERE name = $$1"
+const JOIN: str = "INSERT INTO reader (name, password) VALUES ($$1, $$2) RETURNING id"
+const ADD: str = "INSERT INTO book (title, author, copies) VALUES ($$1, $$2, $$3)"
+const LOCK: str = "SELECT title, copies FROM book WHERE id = $$1 FOR UPDATE"
+const LENT: str = "SELECT count(*) FROM loan WHERE book = $$1"
+const LEND: str = "INSERT INTO loan (book, reader) VALUES ($$1, $$2)"
+const GIVE_BACK: str = "DELETE FROM loan WHERE book = $$1 AND reader = $$2"
+
+fn all_statements() -> Vec<str> {
+    [BOOKS.clone(), READER.clone(), BY_NAME.clone(), JOIN.clone(), ADD.clone(), LOCK.clone(), LENT.clone(), LEND.clone(), GIVE_BACK.clone()]
+}
+
+fn all_steps() -> Vec<str> {
+    [
+        """
+        CREATE TABLE reader (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL UNIQUE CHECK (name <> ''), password text NOT NULL);
+        CREATE TABLE book (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title text NOT NULL CHECK (title <> ''), author text,
+            copies int NOT NULL CHECK (copies BETWEEN 1 AND 1000));
+        CREATE TABLE loan (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, book bigint NOT NULL REFERENCES book, reader bigint NOT NULL REFERENCES reader,
+            since timestamptz NOT NULL DEFAULT now(), UNIQUE (book, reader));
+        INSERT INTO book (title, author, copies) VALUES ('The Waves', 'Virginia Woolf', 2), ('Beowulf', NULL, 1)
+        """,
+        "CREATE INDEX loan_reader ON loan (reader)",
+    ]
+}

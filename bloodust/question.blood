@@ -25,6 +25,7 @@ pub enum Kind { Int, Bytes, Text }
 pub struct Statement {
     pub params: Vec<u32>,
     pub columns: Vec<Kind>,
+    pub names: Vec<str> = [],
 }
 
 pub fn kind_of(oid: u32) -> Kind {
@@ -70,8 +71,9 @@ pub fn Questions.remember(mut q: Questions, step: u32, move carry: str) {
 /// quick ones. It counts on the first ask only; what [[App.answer]] asks stays on the same link.
 pub fn Questions.take_your_time(mut q: Questions) { q.slow = true }
 
-/// What a request takes along from one round to the next, beside `step` and `carry`: itself, and what it was told.
-pub struct Kept { pub req: http.Request, pub said: Vec<Said>, pub note: str }
+/// What a request takes along from one round to the next, beside `step` and `carry`: itself, what it was told, and
+/// eight numbers of your own.
+pub struct Kept { pub req: http.Request, pub said: Vec<Said>, pub marks: [u64; 8] }
 
 /// The outcome of one question, or of one piece of work.
 pub enum Said { Rows(Answers), Refused(Failure), Done(Option<str>) }

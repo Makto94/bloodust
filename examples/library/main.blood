@@ -1,0 +1,165 @@
+/// A lending library.
+///
+/// DATABASE_URL=postgres://me@127.0.0.1/me SECRET=$(openssl rand -hex 32) blood run library.main
+namespace library
+
+@derive(dust.Row, std.Json)
+struct Book { id: i64, title: str, author: Option<str>, free: i64, mine: bool }
+
+@derive(dust.Row)
+struct Reader { id: i64, name: str }
+
+@derive(dust.Row)
+struct Account { id: i64, password: str }
+
+@derive(dust.Row)
+struct Shelf { title: str, copies: i64 }
+
+layer Library: dust.Site needs { std.sys.Stdio } {
+    fn routes(mut r: dust.Routes) {
+        r.get("/") { c => try home(mut c) }
+        r.get("/enter") { c => .Ok(door(mut c)) }
+        r.post("/enter") { c => try enter(mut c) }
+        r.post("/join") { c => try join(mut c) }
+        r.post("/leave") { c => .Ok(leave(mut c)) }
+        r.post("/books") { c => try add(mut c) }
+        r.post("/books/{id}/borrow") { c => try borrow(mut c) }
+        r.post("/books/{id}/return") { c => try give_back(mut c) }
+        r.get("/api/books") { c => try api_books(mut c) }
+        r.health("/up")
+    }
+    fn statements() -> Vec<str> { all_statements() }
+    fn migrations() -> Vec<str> { all_steps() }
+    /// A real one would send an email, with a limit on how long it waits.
+    fn work(name: str, input: str) -> Option<str> {
+        std.sys.Stdio.eprintln("library: $name: $input")
+        .Some("")
+    }
+    fn oops(status: u16) -> http.Response {
+        page(status, http.reason(status), .None, html"<p>Something is not right. <a href=\"/\">Back to the books</a></p>")
+    }
+}
+
+/// Who is asking, or the door.
+fn reader(mut c: dust.Ctx) -> i64 fails { dust.Stop } {
+    let id = c.recall("reader") ?? fail dust.answer(dust.to("/enter"))
+    std.num.parse_i64(id) ?? fail dust.answer(dust.to("/enter"))
+}
+
+fn home(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let me = reader(mut c)?
+    // Two questions, one trip.
+    let who = c.ask(READER, [.Int(me)])
+    let shelf = c.ask(BOOKS, [.Int(me)])
+    let readers = c.rows<Reader>(who)?
+    let books = c.rows<Book>(shelf)?
+    if readers.len() == 0 {
+        c.forget_all()
+        return dust.to("/enter")
+    }
+    let rows: Vec<html.Html> = []
+    for book in books { rows.push(book_row(book)) }
+    let body = html"""
+        <form method="post" action="/leave"><p>${readers[0].name} <button>Leave</button></p></form>
+        <table>$rows</table>
+        <form method="post" action="/books"><input name="title" placeholder="Title" required maxlength="200"><input name="author" placeholder="Author">
+        <input name="copies" type="number" value="1" min="1" max="1000"><button>Add</button></form>
+        """
+    page(200, "Books", c.news(), body)
+}
+
+fn book_row(book: Book) -> html.Html {
+    let action = "/books/${book.id}/${if book.mine { "return" } else { "borrow" }}"
+    let button = if book.mine { html"<button>Return</button>" } else if book.free > 0 { html"<button>Borrow</button>" } else { html"all lent" }
+    html"<tr><td>${book.title}<td>${book.author.clone() ?? "unknown"}<td>${book.free}<td><form method=\"post\" action=\"$action\">$button</form></tr>"
+}
+
+fn door(mut c: dust.Ctx) -> http.Response {
+    let form = html"""
+        <form method="post"><input name="name" placeholder="Name" required maxlength="80">
+        <input name="password" type="password" placeholder="Password" required minlength="10">
+        <button formaction="/enter">Enter</button> <button formaction="/join">Join</button></form>
+        """
+    page(200, "Library", c.news(), form)
+}
+
+fn enter(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let name = c.field("name")
+    c.limit("enter $name", 10, 60)?
+    let found = c.maybe<Account>(BY_NAME, [.Text(name.clone())])?
+    let saved: Option<str> = if found is .Some(a) { .Some(a.password.clone()) } else { .None }
+    if !c.check_password(c.field("password"), saved)? {
+        c.tell("Wrong name or password.")
+        return dust.to("/enter")
+    }
+    if found is .Some(a) { c.remember("reader", "${a.id}") }
+    dust.to("/")
+}
+
+fn join(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let password = c.field("password")
+    if password.len() < 10 || password.len() > 200 {
+        c.tell("A password needs from 10 to 200 characters.")
+        return dust.to("/enter")
+    }
+    let saved = c.hash_password(password)?
+    let asked = c.ask(JOIN, [.Text(c.field("name")), .Text(saved)])
+    if c.refusal(asked)? is .Some(code) {
+        if code != "23505" { fail dust.stop(400) }
+        c.tell("Somebody has that name already.")
+        return dust.to("/enter")
+    }
+    c.remember("reader", "${c.rows<i64>(asked)?[0]}")
+    dust.to("/")
+}
+
+fn leave(mut c: dust.Ctx) -> http.Response {
+    c.forget_all()
+    dust.to("/enter")
+}
+
+fn add(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = reader(mut c)?
+    let copies = std.num.parse_i64(c.field("copies")) ?? fail dust.stop(400)
+    let author = c.field("author")
+    let _ = c.run(ADD, [.Text(c.field("title")), if author.len() > 0 { .Text(author) } else { .Null }, .Int(copies)])?
+    dust.to("/")
+}
+
+/// Reads, decides and writes in one transaction: the last copy goes to one reader, however many ask at once.
+fn borrow(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let me = reader(mut c)?
+    let id = c.path<i64>("id")?
+    c.hold()?
+    let shelf = c.one<Shelf>(LOCK, [.Int(id)])?
+    let lent = c.one<i64>(LENT, [.Int(id)])?
+    if lent >= shelf.copies { c.tell("“${shelf.title}” is all lent.") }
+    else {
+        let _ = c.run(LEND, [.Int(id), .Int(me)])?
+        c.later("mail", "reader $me has borrowed ${shelf.title}")
+        c.tell("“${shelf.title}” is yours.")
+    }
+    dust.to("/")
+}
+
+fn give_back(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let me = reader(mut c)?
+    if c.run(GIVE_BACK, [.Int(c.path<i64>("id")?), .Int(me)])? == 0 { fail dust.stop(404) }
+    dust.to("/")
+}
+
+fn api_books(mut c: dust.Ctx) -> http.Response fails { dust.Stop } { http.Response.json(200, c.all<Book>(BOOKS, [.Int(0)])?) }
+
+fn page(status: u16, title: str, news: Option<str>, body: html.Html) -> http.Response {
+    let told = if news is .Some(text) { html"<p role=\"status\"><strong>$text</strong></p>" } else { html"" }
+    http.Response.html(status, html"""
+        <!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>$title</title>
+        <link rel="stylesheet" href="/static/library.css"><main><h1>$title</h1>$told$body</main></html>
+        """)
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Library } {
+        dust.run(dust.Settings { files: "examples/library/static" })
+    }
+}

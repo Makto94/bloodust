@@ -1,0 +1,116 @@
+/// The program: settings, start, commands.
+namespace dust
+
+pub struct Settings {
+    /// Where PostgreSQL is. Empty: the variable `DATABASE_URL`.
+    pub database: str = "",
+    /// Signs the sessions: at least 32 characters, the same on every server. Empty: the variable `SECRET`.
+    pub secret: str = "",
+    /// Without sessions no secret is needed.
+    pub sessions: bool = true,
+    pub session_days: u64 = 30,
+    /// Cookies only over HTTPS, and on `localhost`. Turn it off only to try the site from another machine without HTTPS.
+    pub safe_cookies: bool = true,
+    /// Other sites whose pages may send forms here, as `https://example.com`.
+    pub friends: Vec<str> = [],
+    /// `Content-Security-Policy`: from where a page may load what it shows and runs. Empty: none.
+    pub policy: str = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    pub log: Log = .Trouble,
+    /// A folder served under `/static/`. It is read once, at the start. Empty: none.
+    pub files: str = "",
+    /// How the engine runs. `port`, `addr` and `workers` also come from the variables `PORT`, `HOST` and `WORKERS`.
+    pub engine: bloodust.Options = bloodust.Options { held_links: 2, hands: 1 },
+}
+
+pub bundle System = { bloodust.System, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+
+/// The whole program: `migrate` runs the steps that are missing and ends, `routes` lists the routes, and without a word it does
+/// the steps and serves until it is told to stop. Returns the exit status.
+pub fn run(settings: Settings) -> u8 needs { Site, System } {
+    let args = std.os.args()
+    let ended = try obey(settings, if args.len() > 0 { args[0].clone() } else { "serve" })
+    if ended is .Err(e) {
+        std.sys.Stdio.eprintln("dust: ${e.what}")
+        return 1
+    }
+    0
+}
+
+priv fn obey(settings: Settings, word: str) needs { Site, System } fails { Wrong } {
+    match word {
+        "serve" => serve(settings)?,
+        "migrate" => migrate_only(settings)?,
+        "routes" => {
+            for route in all_routes() { std.sys.Stdio.eprintln("${std.text.show(route.method)} ${route.pattern}") }
+        }
+        _ => fail Wrong { what: "`$word` is not a command: serve, migrate, routes" },
+    }
+}
+
+priv fn database_of(settings: Settings) -> pg.Config needs { std.sys.Env } fails { Wrong } {
+    let url = if settings.database.len() > 0 { settings.database.clone() } else { std.sys.Env.var("DATABASE_URL") ?? "" }
+    if url.len() == 0 { fail Wrong { what: "DATABASE_URL is not set, such as postgres://me@127.0.0.1/me" } }
+    pg.Config.from_url(url) catch { _ => fail Wrong { what: "DATABASE_URL is not valid" } }
+}
+
+priv fn migrate_only(settings: Settings) needs { Site, System } fails { Wrong } {
+    let ran = migrate(database_of(settings)?, Site.migrations())?
+    std.sys.Stdio.eprintln("dust: $ran new steps, ${Site.migrations().len()} in all")
+}
+
+priv fn number(name: str, usual: u64, most: u64) -> u64 needs { std.sys.Env } fails { Wrong } {
+    let .Some(text) = std.sys.Env.var(name) else { return usual }
+    let n = std.num.parse_u64(text) ?? most + 1
+    if n > most { fail Wrong { what: "$name must be a number up to $most" } }
+    n
+}
+
+/// `127.0.0.1` as a number.
+fn address_of(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let all: u32 = 0
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return .None
+        if n > 255 { return .None }
+        all = all * 256 + n.to_u32()
+    }
+    .Some(all)
+}
+
+fn rules_of(settings: Settings, secret: str) -> Rules {
+    let headers: Vec<(str, str)> = [
+        ("x-content-type-options", "nosniff"), ("referrer-policy", "strict-origin-when-cross-origin"), ("x-frame-options", "DENY"),
+        // Pages differ from person to person.
+        ("cache-control", "private, no-cache"),
+    ]
+    if settings.policy.len() > 0 { headers.push(("content-security-policy", settings.policy.clone())) }
+    Rules {
+        secret: secret.clone(), safe_cookies: settings.safe_cookies, keep_s: (settings.session_days * 86_400).to_i64(),
+        friends: settings.friends.clone(), headers, log: settings.log,
+    }
+}
+
+/// Does the steps that are missing, then serves until the process is told to stop.
+pub fn serve(settings: Settings) needs { Site, System } fails { Wrong } {
+    let database = database_of(settings)?
+    let secret = if settings.secret.len() > 0 { settings.secret.clone() } else { std.sys.Env.var("SECRET") ?? "" }
+    if settings.sessions && secret.len() < 32 { fail Wrong { what: "SECRET must hold at least 32 characters, such as those of `openssl rand -hex 32`" } }
+    if settings.session_days == 0 || settings.session_days > 400 { fail Wrong { what: "session_days must be from 1 to 400" } }
+    let options = settings.engine.clone()
+    options.port = number("PORT", options.port.to_u64(), 65_535)?.to_u16()
+    options.workers = number("WORKERS", options.workers, 256)?
+    if std.sys.Env.var("HOST") is .Some(host) {
+        let .Some(addr) = address_of(host) else { fail Wrong { what: "HOST must be an address such as 0.0.0.0" } }
+        options.addr = addr
+    }
+    let files = if settings.files.len() > 0 { load_files(settings.files)? } else { [] }
+    if !bloodust.is_worker() {
+        let ran = migrate(database, Site.migrations())?
+        if ran > 0 { std.sys.Stdio.eprintln("dust: $ran new steps in the database") }
+        std.sys.Stdio.eprintln("dust: http://localhost:${options.port}")
+    }
+    provide { Bridge(rules_of(settings, secret), files, database.clone()) } {
+        bloodust.serve(move database, options) catch { bloodust.Stopped { reason } => fail Wrong { what: reason } }
+    }
+}

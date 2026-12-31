@@ -1,0 +1,115 @@
+/// One request, as a handler sees it.
+///
+/// A handler is written as if PostgreSQL answered at once. It does not: when an answer is not there yet, the handler
+/// stops, and it runs again from its first line when the answer has come, with every earlier answer in its place. It
+/// can do so because a handler touches nothing but its `Ctx`: the compiler refuses one that needs anything else.
+namespace dust
+
+/// Why a handler stopped. Write `fail dust.stop(404)` or `fail dust.answer(response)`, and `?` after what may wait.
+pub enum Stop {
+    /// An answer has not come yet: the handler will run again.
+    Wait,
+    Answer(http.Response),
+    /// Answer with [[Site.oops]]. `why` is for the log.
+    No { status: u16, why: str },
+    Failed(bloodust.Failure),
+}
+
+/// Ends the request with this status, and undoes its transaction.
+pub fn stop(status: u16) -> Stop { .No { status, why: "" } }
+
+/// Ends the request with this response, and undoes its transaction.
+pub fn answer(move response: http.Response) -> Stop { .Answer(move response) }
+
+/// What a handler wants done before it can go on.
+enum Want { Ask { sql: str, values: Vec<bloodust.Value> }, Work { name: str, input: str } }
+
+@derive(Copy, Eq)
+enum Hold { No, Plain, Serializable }
+
+/// A question asked and not read yet: see [[Ctx.ask]].
+@derive(Copy)
+pub struct Ticket { at: u64 }
+
+pub struct Ctx {
+    pub req: http.Request,
+    /// Seconds since 1970, the same in the whole request.
+    pub now: i64,
+    said: Vec<bloodust.Said>,
+    /// How many questions this run has asked: `said` answers the first ones, `wants` holds the others.
+    at: u64,
+    wants: Vec<Want>,
+    hold: Hold,
+    held_at: u64,
+    /// Refused questions nobody has looked at.
+    unread: Vec<u64>,
+    seed: [u64; 4],
+    drawn: u64,
+    secret: str,
+    safe_cookies: bool,
+    keep_s: i64,
+    session: Session,
+}
+
+/// A value from the path, by its name: `c.path<i64>("id")?` for `/notes/{id}`. 404 when it is not one.
+pub fn Ctx.path<T: http.ParamValue>(c: Ctx, name: str) -> T fails { Stop } {
+    let at: u64 = 0
+    for piece in (c.req.route_pattern() ?? "").to_owned().split("{") {
+        if at > 0 && (piece.starts_with("$name}") || piece == name) {
+            let text = c.req.param(at - 1) ?? fail stop(404)
+            return T.from_param(text) catch { _ => fail stop(404) }
+        }
+        at += 1
+    }
+    fail .No { status: 500, why: "the route has no {$name}" }
+}
+
+/// The query string as a struct with `@derive(http.Query)`. 400 when it does not fit.
+pub fn Ctx.query<T: http.Query>(c: Ctx) -> T fails { Stop } {
+    let text = std.text.from_utf8_slice(c.req.query()) ?? fail stop(400)
+    T.from_query(text) catch { _ => fail stop(400) }
+}
+
+/// The fields of an HTML form, in order.
+pub fn Ctx.fields(c: Ctx) -> Vec<(str, str)> {
+    let text = std.text.from_utf8_slice(c.req.body_bytes()) ?? return []
+    http.Form.parse(text)
+}
+
+/// One field of an HTML form without the spaces around it, empty when it is not there.
+pub fn Ctx.field(c: Ctx, name: str) -> str {
+    let fields = c.fields()
+    (http.Form.get_cloned(fields, name) ?? "").trim()
+}
+
+/// An HTML form as a struct with `@derive(http.Query)`. 400 when it does not fit.
+pub fn Ctx.form<T: http.Query>(c: Ctx) -> T fails { Stop } {
+    let fields = c.fields()
+    T.from_query_pairs(fields) catch { _ => fail stop(400) }
+}
+
+/// A JSON body. 422 when it does not fit.
+pub fn Ctx.json<T: std.Json>(c: Ctx) -> T fails { Stop } {
+    c.req.json<T>() catch { http.Answered { answer } => fail .Answer(move answer) }
+}
+
+/// The value of a cookie.
+pub fn Ctx.cookie(c: Ctx, name: str) -> Option<str> {
+    let .Some(header) = c.req.header("cookie") else { return .None }
+    http.Cookie.get(header, name)
+}
+
+/// Sends the browser to another page with a GET, as after a form.
+pub fn to(path: str) -> http.Response { http.Response.empty(303).with_added_header("location", path) }
+
+/// 32 random hexadecimal digits, new at each call.
+pub fn Ctx.token(mut c: Ctx) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(40)
+    for word in c.seed { bytes.push_u64_le(word) }
+    bytes.push_u64_le(c.drawn)
+    c.drawn += 1
+    let all = std.hash.blake3(bytes.view_of())
+    let out = ""
+    std.enc.push_hex(mut out, all, 16)
+    out
+}

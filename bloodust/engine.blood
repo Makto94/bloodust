@@ -35,6 +35,9 @@ pub shareable service App {
     /// Does what [[Questions.work]] asked for, beside the reactor: it may block, and give up with `None`. What it needs goes
     /// in the `needs` of your layer. Put a limit on whatever it waits for: a stop waits for it.
     fn work(_name: str, _input: str) -> Option<str> { .None }
+    /// Runs beside the reactors of each process from the start, and is cancelled at the stop. For chores that repeat:
+    /// sleep and look at `std.tasks.scope_cancelled()`, because the stop waits for it.
+    fn beside() {}
     /// The work is done: answer, or ask.
     fn worked(call: Call, _output: Option<str>, mut _q: Questions) -> Next { .Reply(App.failed(call, .Misasked)) }
 }
@@ -182,7 +185,12 @@ pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.Wa
     }
     let over = std.sync.WaitFlag.new()
     defer over.close()
-    run_shards(target, options, stop, over, options.reactors - 1)?
+    scope {
+        let beside = fork { App.beside() }
+        let ended = try run_shards(target, options, stop, over, options.reactors - 1)
+        std.tasks.Task.cancel(move beside)
+        ended?
+    }
 }
 
 /// Whether `host` is this machine: nobody else can listen on the way.
@@ -342,5 +350,21 @@ layer Gate: http.Exchange needs { App } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.match_status == 200 { return .Reply(App.inline(req)) }
         .Reply(not_served(meta.match_status, req.allow))
+    }
+}
+
+/// The request written in `raw` as it travels, with its route found, or what the server answers by itself: for tests.
+pub fn request_of(router: http.Router, raw: str) -> Result<http.Request, http.Response> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 65_536) {
+        .Whole { req: wire } => {
+            let req = http.Request.from_wire(wire, move rx)
+            let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+            if find_route(router, mut spans, mut req) is .Refused { response, .. } { return .Err(response.clone()) }
+            .Ok(move req)
+        }
+        _ => .Err(http.Response.status(400)),
     }
 }

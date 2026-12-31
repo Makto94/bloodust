@@ -16,8 +16,14 @@ layer Quick: App {
 }
 
 /// A shard whose only held link is ready, with one request of `route` in it.
-fn holding(route: u32) -> Shard needs { App } {
+fn holding(route: u32) -> Shard needs { App, std.sys.Net, std.sys.Unix } {
     let s = Shard.new(Options { links: 1, held_links: 1 })
+    // A connection nobody speaks on. Both ends stay open until the tests end.
+    let ends = try std.sys.Unix.pair_nonblocking()
+    if move ends is .Ok((ours, theirs)) {
+        s.links[1].fd = std.os.into_raw(move ours)
+        let _ = std.os.into_raw(move theirs)
+    }
     s.questions = asking(1)
     s.links[1].phase = .Ready
     s.links[1].edition = 1
@@ -29,22 +35,24 @@ fn holding(route: u32) -> Shard needs { App } {
 }
 
 /// What PostgreSQL answers to a command of ours, and then to a question with one row.
-fn hears(mut s: Shard, tag: str, row: bool, status: [u8]) {
+fn hears(mut s: Shard, tag: str, row: bool, status: [u8]) { hears_of(mut s, tag, if row { "SELECT 1" } else { "" }, status) }
+
+fn hears_of(mut s: Shard, tag: str, second: str, status: [u8]) {
     let wire = std.bytes.Bytes.new()
     frame(mut wire, '1', b"")
     frame(mut wire, '2', b"")
     frame(mut wire, 'C', "$tag\0")
-    if row {
+    if second.len() > 0 {
         frame(mut wire, '2', b"")
         frame(mut wire, 'D', b"\0\x01\0\0\0\x04\0\0\0\x07")
-        frame(mut wire, 'C', b"SELECT 1\0")
+        frame(mut wire, 'C', "$second\0")
     }
     frame(mut wire, 'Z', status)
     s.links[1].answers.data.push_bytes(wire.view_of())
 }
 
 test "a held request is answered only when its commit is confirmed" {
-    provide { std.sys.Net.Live, Quick } {
+    provide { std.sys.Host, Quick } {
         let s = holding(1)
         assert s.line.len() == 0 && s.links[1].entries.len() == 1 && s.links[0].entries.len() == 0
         hears(mut s, "BEGIN", true, b"T")
@@ -57,7 +65,7 @@ test "a held request is answered only when its commit is confirmed" {
 }
 
 test "a commit that did not happen is never told as done" {
-    provide { std.sys.Net.Live, Quick } {
+    provide { std.sys.Host, Quick } {
         // PostgreSQL says ROLLBACK to the COMMIT of a transaction that had failed.
         let turned = holding(1)
         hears(mut turned, "BEGIN", true, b"T")
@@ -76,7 +84,7 @@ test "a commit that did not happen is never told as done" {
 }
 
 test "undo answers at once, and the link is free only after the rollback" {
-    provide { std.sys.Net.Live, Quick } {
+    provide { std.sys.Host, Quick } {
         let s = holding(9)
         hears(mut s, "BEGIN", true, b"T")
         let _ = s.settle_held(1, PACE, 2)
@@ -88,16 +96,21 @@ test "undo answers at once, and the link is free only after the rollback" {
 }
 
 test "a statement that ends the transaction by itself ends the connection" {
-    provide { std.sys.Net.Live, Quick } {
+    provide { std.sys.Host, Quick } {
         let s = holding(1)
         hears(mut s, "BEGIN", true, b"I")
         let _ = s.settle_held(1, PACE, 2)
         assert s.last_status() == 503 && s.links[1].phase == .Down && s.waiting == 0
+        // Also when it is the application that says BEGIN, and all seems as before.
+        let twice = holding(1)
+        hears_of(mut twice, "BEGIN", "BEGIN", b"T")
+        let _ = twice.settle_held(1, PACE, 2)
+        assert twice.last_status() == 503 && twice.links[1].phase == .Down
     }
 }
 
 test "the line for a held link is not endless" {
-    provide { std.sys.Net.Live, Quick } {
+    provide { std.sys.Host, Quick } {
         let s = holding(1)
         for _ in 0..2 {
             s.questions.ask(0, [.Int(2)])

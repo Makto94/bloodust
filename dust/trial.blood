@@ -1,0 +1,191 @@
+/// Trying a handler without a server and without PostgreSQL: you say what PostgreSQL answers, and read what was asked.
+///
+///     test "a stranger sees no note" {
+///         provide { Notes } {
+///             let end = dust.Trial.get("/notes/3").told(["id", "title"], []).run()
+///             assert end.status == 404 && end.asked[0].sql == NOTE
+///         }
+///     }
+namespace dust
+
+/// A request to try, and the answers it will get, in order.
+pub struct Trial { method: str, path: str, headers: str, body: str, words: Vec<Word>, said: Vec<bloodust.Said>, now: i64 }
+
+pub struct Asked { pub sql: str, pub values: Vec<bloodust.Value> }
+
+/// How it ended.
+pub struct End {
+    /// 0 when it was still waiting for an answer that the trial did not have.
+    pub status: u16,
+    pub headers: str,
+    pub body: str,
+    /// Everything it asked, also what it had asked when it stopped. Work is there too, by its name.
+    pub asked: Vec<Asked>,
+    /// How many trips to PostgreSQL it made.
+    pub trips: u64,
+    /// Whether it held a transaction, and whether that was saved.
+    pub held: bool,
+    pub saved: bool,
+    /// What the log says.
+    pub why: str,
+    words: Vec<Word>,
+}
+
+priv const SECRET: str = "a secret for tests, long as it must be"
+
+pub fn Trial.new(method: str, path: str) -> Trial {
+    Trial { method: method.clone(), path: path.clone(), headers: "", body: "", words: [], said: [], now: 1_800_000_000 }
+}
+
+pub fn Trial.get(path: str) -> Trial { Trial.new("GET", path) }
+
+/// A form, written as `title=Milk&done=1`.
+pub fn Trial.post(path: str, form: str) -> Trial {
+    let t = Trial.new("POST", path).header("content-type", "application/x-www-form-urlencoded")
+    t.body = form.clone()
+    t
+}
+
+pub fn Trial.header(move t: Trial, name: str, value: str) -> Trial {
+    let own = move t
+    own.headers.push("$name: $value\r\n")
+    own
+}
+
+pub fn Trial.body(move t: Trial, text: str) -> Trial {
+    let own = move t
+    own.body = text.clone()
+    own
+}
+
+/// A word the session already holds.
+pub fn Trial.knows(move t: Trial, name: str, value: str) -> Trial {
+    let own = move t
+    own.words.push(Word { name: name.clone(), value: value.clone() })
+    own
+}
+
+/// The next question is answered with these rows, all as text.
+pub fn Trial.told(move t: Trial, columns: [str], rows: [Vec<Option<str>>]) -> Trial {
+    let own = move t
+    own.said.push(.Rows(bloodust.Answers.made(columns, rows)))
+    own
+}
+
+/// The next question changed this many rows.
+pub fn Trial.changed(move t: Trial, rows: u64) -> Trial {
+    let own = move t
+    own.said.push(.Rows(bloodust.Answers.made([], Vec.filled<Vec<Option<str>>>(rows, []))))
+    own
+}
+
+/// The next question is refused with this SQLSTATE.
+pub fn Trial.refused(move t: Trial, code: str) -> Trial {
+    let own = move t
+    own.said.push(.Refused(.Refused { code: code.clone(), message: "refused in a trial" }))
+    own
+}
+
+/// The next work ends with this.
+pub fn Trial.did(move t: Trial, output: Option<str>) -> Trial {
+    let own = move t
+    own.said.push(.Done(output.clone()))
+    own
+}
+
+/// The value of a header of the response.
+pub fn End.header(e: End, name: str) -> Option<str> {
+    for line in e.headers.split("\r\n") {
+        let at = line.find(": ") ?? continue
+        if line[0..at].clone().eq_ignore_ascii_case(name) { return .Some(line[at + 2..line.len()].clone()) }
+    }
+    .None
+}
+
+/// A word of the session, as the visitor has it now.
+pub fn End.knows(e: End, name: str) -> Option<str> {
+    for word in e.words { if word.name == name { return .Some(word.value.clone()) } }
+    .None
+}
+
+/// Runs it as the server would, one trip at a time.
+pub fn Trial.run(move t: Trial) -> End needs { Site } {
+    let rules = Rules { secret: SECRET.clone(), safe_cookies: true, keep_s: 86_400, friends: [], headers: [], log: .Nothing }
+    let end = End { status: 0, headers: "", body: "", asked: [], trips: 0, held: false, saved: false, why: "", words: t.words.clone() }
+    let raw = "${t.method} ${t.path} HTTP/1.1\r\nhost: test\r\n${t.headers}"
+    if t.words.len() > 0 {
+        let signed = http.Cookie.sign(std.bytes.of_str(SECRET), std.json.encode(Saved { until: t.now + 1000, words: t.words.clone() }))
+        raw.push("cookie: ${cookie_name(true)}=$signed\r\n")
+    }
+    raw.push("content-length: ${t.body.len()}\r\n\r\n${t.body}")
+    let router = router_of() ?? return end.with("two routes want the same path")
+    match bloodust.request_of(router, raw) {
+        .Err(refused) => end.takes(refused),
+        .Ok(req) => {
+            if !is_ours(req, []) { return end.with("sent by another site").takes(Site.oops(403)) }
+            let known = own_statements()
+            for text in Site.statements() { known.push(text.clone()) }
+            let marks: [u64; 8] = [0, t.now.to_u64(), 1, 2, 3, 4, 0, 0]
+            let said: Vec<bloodust.Said> = []
+            loop {
+                let r = Routes { want: .Some(req.route_id().to_u64()), at: 0, all: [], ended: .None,
+                    ctx: .Some(new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)) }
+                Site.routes(mut r)
+                let Routes { ctx, ended, .. } = move r
+                let .Some(told) = move ended else { return end.with("no handler") }
+                let .Some(back) = move ctx else { return end.with("no handler") }
+                let c = move back
+                let outcome = c.settle(move told)
+                end.held = c.hold != .No
+                if c.session.changed { end.words = c.session.words.clone() }
+                match move outcome {
+                    .Answer(response) => {
+                        end.saved = true
+                        return end.takes(c.dress(move response, rules))
+                    }
+                    .Undo(response) => return end.takes(c.dress(move response, rules)),
+                    .Oops { status, why } => return end.with(why).takes(Site.oops(status)),
+                    .Ask { wants, .. } => {
+                        end.trips += 1
+                        let short = said.len() + wants.len() > t.said.len()
+                        for want in wants {
+                            match want {
+                                .Ask { sql, values } => {
+                                    if !known.contains(sql) { end.why = "not in `statements`: $sql" }
+                                    end.asked.push(Asked { sql: sql.clone(), values: values.clone() })
+                                }
+                                .Work { name, input } => end.asked.push(Asked { sql: name.clone(), values: [.Text(input.clone())] }),
+                            }
+                            if said.len() < t.said.len() { said.push(t.said[said.len()].clone()) }
+                        }
+                        if short || end.why.len() > 0 { return end }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn router_of() -> http.Router needs { Site } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let id: u32 = 0
+    for route in all_routes() {
+        bloodust.on(mut b, route.method, route.pattern, id)?
+        id += 1
+    }
+    b.compile()?
+}
+
+priv fn End.with(move e: End, why: str) -> End {
+    let own = move e
+    own.why = why.clone()
+    own
+}
+
+priv fn End.takes(move e: End, response: http.Response) -> End {
+    let own = move e
+    own.status = response.status
+    own.headers = response.headers.clone()
+    own.body = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    own
+}

@@ -30,6 +30,12 @@ try "require also checks the certificate" db.test require "$BAD" "certificate|tr
 try "a certificate for another name" other.test require "$GOOD" "name|certificate"
 try "the system's authorities do not know ours" db.test require "" "certificate|trust|unknown"
 try "prefer uses TLS with another machine" db.test prefer "$GOOD" hi
+python3 -c "
+import socket, time
+l = socket.create_server(('127.0.0.1', 5498)); held = []
+while True: held.append(l.accept()[0])" & MUTE=$!; sleep .5
+OLD=$PORT; PORT=5498; began=$(date +%s%3N); try "a server that accepts and never speaks" db.test require "$GOOD" "in time|timed out|not ready|within"; PORT=$OLD; kill $MUTE
+[ $(($(date +%s%3N) - began)) -lt 4500 ] || { echo "WRONG it waited $(($(date +%s%3N) - began)) ms for a mute server"; bad=1; }
 W=wrong try "a wrong password" db.test require "$GOOD" "password"
 try "no TLS asked, and the server insists" db.test disable "" "pg_hba|rejects"
 serve db.test require "$GOOD"; curl -s localhost:8080/ask/hi >/dev/null
@@ -43,6 +49,9 @@ printf 'hostssl all all 127.0.0.1/32 scram-sha-256\nlocal all all trust\n' > pg/
 for LEAN in ${LOOPS:-0 1}; do
   $Q < "$H/twins.sql" 2>/dev/null
   R=2; serve db.test require "$GOOD" || { echo "WRONG it does not start: $(tail -1 out)"; bad=1; continue; }
+  # Large bodies while PostgreSQL stops reading now and then: every byte must still arrive, once and in order.
+  ( for _ in 1 2 3 4 5 6 7 8; do kill -STOP $(pgrep -f "postgres: twins\|postgres: .*127.0.0.1" ) 2>/dev/null; sleep .4; kill -CONT $(pgrep -f "postgres: .*127.0.0.1") 2>/dev/null; sleep .5; done ) & SLOW=$!
+  python3 "$H/big.py" 8 || bad=1; wait $SLOW
   python3 "$H/storm.py" "${SECS:-20}" "$Q -c" "kill -TERM $S" | tail -3 || bad=1
   sleep 3; kill -0 $S 2>/dev/null && { echo "WRONG still running after SIGTERM"; bad=1; kill -9 $S; }; wait $S; must "stopped cleanly (lean $LEAN)" 0 $?; grep -E "trap|panic|#" out | head -${TRACE:-0}
 done

@@ -1,0 +1,113 @@
+/// One turn of a request: its handler runs as far as the answers go, and what it wants next leaves together.
+namespace dust
+
+/// What a turn needs to know of the settings.
+struct Rules {
+    secret: str,
+    safe_cookies: bool,
+    keep_s: i64,
+    friends: Vec<str>,
+    /// The headers of every response, by name and value.
+    headers: Vec<(str, str)>,
+    log: Log,
+}
+
+/// Which requests are written to stderr.
+@derive(Copy, Eq)
+pub enum Log {
+    /// The ones that took more than half a second, or ended with a 5xx.
+    Trouble,
+    All,
+    Nothing,
+}
+
+// Where things are in `Kept.marks`: 2 to 5 is the seed.
+const BEGAN: u64 = 0
+const WALL: u64 = 1
+const SEED: u64 = 2
+const TRIPS: u64 = 6
+/// One more than the number of answers before the transaction, 0 without one.
+const HELD: u64 = 7
+
+const MAX_TRIPS: u64 = 100
+const SLOW_NS: u64 = 500_000_000
+
+/// What a turn ended with.
+enum Outcome {
+    /// Answer, and save.
+    Answer(http.Response),
+    /// Answer, and undo.
+    Undo(http.Response),
+    /// Answer with the page for this status.
+    Oops { status: u16, why: str },
+    /// Ask these, `held` or not.
+    Ask { wants: Vec<Want>, hold: Hold },
+}
+
+fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
+    let bloodust.Kept { req, said, marks } = move kept
+    Ctx {
+        req, said, at: 0, wants: [], hold: .No, held_at: 0, unread: [], now: marks[WALL].to_i64(), drawn: 0,
+        seed: [marks[SEED], marks[SEED + 1], marks[SEED + 2], marks[SEED + 3]], secret: rules.secret.clone(), safe_cookies: rules.safe_cookies,
+        keep_s: rules.keep_s, session: Session { read: false, changed: false, words: [] },
+    }
+}
+
+/// What the way a handler ended means.
+fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
+    match move ended {
+        .Ok(response) => {
+            if c.wants.len() > 0 { return c.leave() }
+            // A question whose answer nobody read was refused: what the handler believes it did, it did not.
+            if c.unread.len() > 0 && c.said[c.unread[0]] is .Refused(why) { return failed(why) }
+            .Answer(move response)
+        }
+        .Err(.Wait) => c.leave(),
+        .Err(.Answer(response)) => .Undo(move response),
+        .Err(.No { status, why }) => .Oops { status, why: move why },
+        .Err(.Failed(why)) => failed(why),
+    }
+}
+
+/// What it wants goes to PostgreSQL, unless its transaction was already refused.
+priv fn Ctx.leave(mut c: Ctx) -> Outcome {
+    if c.hold != .No { for at in c.held_at..c.said.len() { if c.said[at] is .Refused(why) { return failed(why) } } }
+    .Ask { wants: std.mem.take(mut c.wants), hold: c.hold }
+}
+
+fn failed(why: bloodust.Failure) -> Outcome { .Oops { status: bloodust.plain_failure(why).status, why: words(why) } }
+
+/// A failure for the log. The visitor never sees it.
+fn words(why: bloodust.Failure) -> str {
+    match why {
+        .Refused { code, message } => "PostgreSQL refused: $code $message",
+        .Lost => "the connection to PostgreSQL ended before the answer",
+        .TimedOut => "PostgreSQL did not answer in time",
+        .Busy => "too many requests are waiting",
+        .Misasked => "a statement was asked with the wrong number or type of values, or the server has no `hands` or `held_links`",
+    }
+}
+
+/// Whether the same questions may work in a moment: two transactions met, and this one gave way.
+fn may_retry(why: bloodust.Failure) -> bool {
+    match why {
+        .Refused { code, .. } => code == "40001" || code == "40P01",
+        _ => false,
+    }
+}
+
+/// Adds the session and the headers of every response.
+fn Ctx.dress(c: Ctx, move response: http.Response, rules: Rules) -> http.Response {
+    let dressed = dress(move response, rules)
+    if c.session_cookie() is .Some(cookie) { dressed = (move dressed).with_added_header("set-cookie", cookie) }
+    dressed
+}
+
+fn dress(move response: http.Response, rules: Rules) -> http.Response {
+    let dressed = move response
+    let plain = dressed.headers.len() == 0
+    for (name, value) in rules.headers {
+        if plain || dressed.header(name) is .None { dressed = (move dressed).with_added_header(name, value) }
+    }
+    dressed
+}

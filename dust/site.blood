@@ -1,0 +1,63 @@
+/// An application: what you write.
+namespace dust
+
+/// A web application. Everything has a default but its routes and statements.
+pub shareable service Site {
+    /// Which handler answers what. This runs for every request, so it must always add the same routes.
+    fn routes(mut r: Routes);
+    /// Every statement the handlers use. They are prepared when the server starts, which stops if one is wrong.
+    fn statements() -> Vec<str>;
+    /// The steps that made the database what it is, oldest first. Add at the end and never change one that ran somewhere.
+    fn migrations() -> Vec<str> { [] }
+    /// Does what [[Ctx.work]] and [[Ctx.later]] ask for, on another thread: it may block. `None` gives up; a job is then tried
+    /// again. What it needs goes in the `needs` of your layer. Put a limit on whatever it waits for.
+    fn work(_name: str, _input: str) -> Option<str> { .None }
+    /// The page for a request that went wrong.
+    fn oops(status: u16) -> http.Response { http.Response.text(status, "$status ${http.reason(status)}\n") }
+}
+
+
+struct Route { method: http.Method, pattern: str }
+
+/// The routes of a site: `r.get("/notes/{id}") { c => try note(mut c) }`, where `note` is a
+/// `fn note(mut c: dust.Ctx) -> http.Response fails { dust.Stop }`.
+/// `{id}` is one piece of the path, `*rest` at the end is all that remains.
+pub struct Routes { want: Option<u64>, at: u64, all: Vec<Route>, ctx: Option<Ctx>, ended: Option<Result<http.Response, Stop>> }
+
+pub fn Routes.get(mut r: Routes, pattern: str, run: fn(mut Ctx) -> Result<http.Response, Stop>) { r.on(.Get, pattern, run) }
+pub fn Routes.post(mut r: Routes, pattern: str, run: fn(mut Ctx) -> Result<http.Response, Stop>) { r.on(.Post, pattern, run) }
+pub fn Routes.put(mut r: Routes, pattern: str, run: fn(mut Ctx) -> Result<http.Response, Stop>) { r.on(.Put, pattern, run) }
+pub fn Routes.patch(mut r: Routes, pattern: str, run: fn(mut Ctx) -> Result<http.Response, Stop>) { r.on(.Patch, pattern, run) }
+pub fn Routes.delete(mut r: Routes, pattern: str, run: fn(mut Ctx) -> Result<http.Response, Stop>) { r.on(.Delete, pattern, run) }
+
+/// Answers 200 when PostgreSQL does too: for whoever watches the server.
+pub fn Routes.health(mut r: Routes, pattern: str) { r.get(pattern) { c => try healthy(mut c) } }
+
+priv fn healthy(mut c: Ctx) -> http.Response fails { Stop } {
+    let _ = c.one<i64>(PING, [])?
+    http.Response.text(200, "ok\n")
+}
+
+/// Lists the route, or runs its handler when it is the one wanted. No table of handlers is kept.
+fn Routes.on(mut r: Routes, method: http.Method, pattern: str, run: fn(mut Ctx) -> Result<http.Response, Stop>) {
+    let at = r.at
+    r.at += 1
+    let .Some(want) = r.want else {
+        r.all.push(Route { method, pattern: pattern.clone() })
+        return
+    }
+    if want != at { return }
+    let .Some(c) = r.ctx.take() else { return }
+    let mine = move c
+    let ended: Result<http.Response, Stop> = run(mut mine)
+    // A stored function may return a piece of its argument, for all the compiler knows: a copy may leave.
+    r.ended = .Some(ended.clone())
+    r.ctx = .Some(move mine)
+}
+
+fn all_routes() -> Vec<Route> needs { Site } {
+    let r = Routes { want: .None, at: 0, all: [], ctx: .None, ended: .None }
+    Site.routes(mut r)
+    let Routes { all, .. } = move r
+    all
+}

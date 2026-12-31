@@ -1,0 +1,52 @@
+/// The handlers, tried without PostgreSQL.
+namespace library
+
+test "a stranger is shown the door, and nothing is asked" {
+    provide { std.sys.Host, Library } {
+        let end = dust.Trial.get("/").run()
+        assert end.status == 303 && end.header("location") == .Some("/enter") && end.asked.len() == 0
+    }
+}
+
+test "the page asks both questions in one trip" {
+    provide { std.sys.Host, Library } {
+        let end = dust.Trial.get("/").knows("reader", "7").told(["id", "name"], [[.Some("7"), .Some("Ada <3")]])
+            .told(["title", "id", "author", "mine", "free"], [[.Some("Emma"), .Some("3"), .None, .Some("f"), .Some("1")]]).run()
+        assert end.status == 200 && end.trips == 1 && end.asked.len() == 2
+        assert end.body.contains("Ada &lt;3") && end.body.contains("unknown") && end.body.contains("/books/3/borrow")
+    }
+}
+
+test "the last copy is lent once" {
+    provide { std.sys.Host, Library } {
+        let shelf: [Vec<Option<str>>] = [[.Some("Emma"), .Some("1")]]
+        let free = dust.Trial.post("/books/3/borrow", "").knows("reader", "7").told(["title", "copies"], shelf).told(["count"], [[.Some("0")]])
+            .changed(1).changed(1).run()
+        assert free.status == 303 && free.held && free.saved && free.asked[2].sql == LEND && free.knows("news") == .Some("“Emma” is yours.")
+        let lent = dust.Trial.post("/books/3/borrow", "").knows("reader", "7").told(["title", "copies"], shelf).told(["count"], [[.Some("1")]]).run()
+        assert lent.status == 303 && lent.asked.len() == 2 && lent.knows("news") == .Some("“Emma” is all lent.")
+    }
+}
+
+test "what does not exist, does not fit or comes from elsewhere is refused" {
+    provide { std.sys.Host, Library } {
+        assert dust.Trial.post("/books/x/borrow", "").knows("reader", "7").run().status == 404
+        let missing = dust.Trial.post("/books/9/borrow", "").knows("reader", "7").told(["title", "copies"], []).run()
+        assert missing.status == 404 && missing.held && !missing.saved
+        assert dust.Trial.post("/books", "title=A&copies=many").knows("reader", "7").run().status == 400
+        assert dust.Trial.post("/leave", "").header("origin", "https://elsewhere.example").run().status == 403
+        assert dust.Trial.get("/nowhere").run().status == 404
+    }
+}
+
+test "a taken name is told, and another refusal is not hidden" {
+    provide { std.sys.Host, Library } {
+        let form = "name=ada&password=long+enough+it+is"
+        let taken = dust.Trial.post("/join", form).did(.Some("hash")).refused("23505").run()
+        assert taken.status == 303 && taken.knows("news") == .Some("Somebody has that name already.") && taken.knows("reader") is .None
+        assert dust.Trial.post("/join", form).did(.Some("hash")).refused("23514").run().status == 400
+        let wrong = dust.Trial.post("/enter", form).told(["hits"], [[.Some("1")]]).told(["id", "password"], []).did(.None).run()
+        assert wrong.status == 303 && wrong.knows("reader") is .None
+        assert dust.Trial.post("/enter", form).told(["hits"], [[.Some("11")]]).run().status == 429
+    }
+}

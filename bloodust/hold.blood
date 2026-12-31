@@ -54,7 +54,9 @@ fn Shard.line_up(mut s: Shard, conn: http.ConnId, route: u32, now: u64) {
 }
 
 /// Gives the free held links to whoever is first in line, and sends away who waited too long.
-fn Shard.start_held(mut s: Shard, now: u64) -> bool needs { App } {
+fn Shard.start_held(mut s: Shard, now: u64) -> bool needs { App, std.sys.Net } {
+    // One that rested may be dead, whatever the others are doing.
+    for at in s.held_from..s.links.len() { s.links[at].look_alive(now) }
     let moved = false
     let away = s.held_are_away(now)
     while s.line.front() is .Some(first) {

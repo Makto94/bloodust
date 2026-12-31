@@ -65,6 +65,7 @@ fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
             if c.wants.len() > 0 { return c.leave() }
             // A question whose answer nobody read was refused: what the handler believes it did, it did not.
             if c.unread.len() > 0 && c.said[c.unread[0]] is .Refused(why) { return failed(why) }
+            if c.session.changed && c.secret.len() == 0 { return .Oops { status: 500, why: "it writes in the session, and `Settings.sessions` is false" } }
             // A browser throws a larger one away without a word, and the visitor would be signed out.
             if c.session_cookie() is .Some(cookie) && cookie.len() > 4096 {
                 return .Oops { status: 500, why: "the session takes ${cookie.len()} bytes, and a browser keeps 4096" }

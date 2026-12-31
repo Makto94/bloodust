@@ -275,6 +275,9 @@ test "a handshake outlives the requests that gave up on it" {
         // It rests, PostgreSQL closes it: the next look finds out.
         s.links[0].look_alive(300)
         assert s.links[0].phase == .Ready
+        // On this machine nothing on the way can forget it, however long it rests.
+        s.links[0].look_alive(1_000_000_000_000)
+        assert s.links[0].phase == .Ready
         shut(far)
         for _ in 0..2_000 {
             a_moment()
@@ -289,6 +292,37 @@ test "a handshake outlives the requests that gave up on it" {
         s.links[0].retry_at = 500
         let _ = s.turn(target, dialer, PACE, 400)
         assert s.ready.len() == 2 && s.last_status() == 503
+        shut(peer.listener)
+    }
+}
+
+test "a connection to another machine is not trusted after a long rest, also while others are busy" {
+    provide { std.sys.Host, crypto.Unaudited, Mute } {
+        let peer = Peer.open()?
+        let target = over_tcp(peer.port)
+        let dialer = Dialer.new(1)
+        defer dialer.close()
+        let s = Shard.new(Options { links: 1 })
+        s.questions = asking(1)
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        s.waiting = 1
+        let _ = s.turn(target, dialer, PACE, 0)
+        let other = peer.say(std.bytes.Bytes.new())?
+        let _ = s.turn(target, dialer, PACE, 100)
+        say_on(other, handshake(OID_INT4))?
+        s.settle_down(target, dialer, 200)
+        s.links[0].far = true
+        s.links[0].look_alive(59_000_000_000)
+        assert s.links[0].phase == .Ready
+        // Somebody waits on another connection: this one is looked at because it comes next.
+        s.waiting = 1
+        s.questions.ask(0, [.Int(1)])
+        s.wake_up(61_000_000_000)
+        assert s.links[0].phase == .Ready
+        s.wake_next(1, 61_000_000_000)
+        // It may connect again at once.
+        assert s.links[0].phase == .Down && s.links[0].retry_at <= 61_000_000_000
+        shut(other)
         shut(peer.listener)
     }
 }

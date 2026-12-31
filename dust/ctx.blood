@@ -98,8 +98,30 @@ fn misfit(e: http.QueryError) -> str {
     }
 }
 
-/// The fields of an HTML form, in order.
+/// More fields than any form has. They are read again at each turn, on the thread that serves everybody: half a million of them, which fit in
+/// a megabyte, would slow down all the others.
+priv const MAX_FIELDS: u64 = 1000
+
+priv fn has_too_many(body: [u8]) -> bool {
+    let fields: u64 = 1
+    for i in 0..body.len() {
+        if body[i] == '&' {
+            fields += 1
+            if fields > MAX_FIELDS { return true }
+        }
+    }
+    false
+}
+
+/// Whether it is a form with more than 1000 fields: it gets 413 before its handler runs.
+fn is_stuffed(req: http.Request) -> bool {
+    let kind = (req.header("content-type") ?? "").trim().lower()
+    kind.starts_with("application/x-www-form-urlencoded") && has_too_many(req.body_bytes())
+}
+
+/// The fields of an HTML form, in order. None when there are more than 1000.
 pub fn Ctx.fields(c: Ctx) -> Vec<(str, str)> {
+    if has_too_many(c.req.body_bytes()) { return [] }
     let text = std.text.from_utf8_slice(c.req.body_bytes()) ?? return []
     http.Form.parse(text)
 }

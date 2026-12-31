@@ -23,6 +23,7 @@ layer Garden: Site {
         r.get("/address") { c => .Ok(http.Response.text(200, c.address())) }
         r.job("eat") { c => try eat_later(mut c) }
         r.get("/words/{size}") { c => try words_of(mut c) }
+        r.get("/who") { c => .Ok(http.Response.text(200, c.recall("who") ?? "nobody")) }
     }
     fn statements() -> Vec<str> { [FRUIT.clone(), EAT.clone()] }
 }
@@ -270,4 +271,55 @@ test "a transaction that meets another has all its trips again, and not forever"
 test "a refusal is told without the value that somebody wrote" {
     assert !words(.Refused { code: "22007", message: "invalid input syntax for type date: \"4111\"" }).contains("4111")
     assert words(.Refused { code: "42P01", message: "relation \"a\"\u{1b}\ndoes not exist" }) == "PostgreSQL refused: relation \"a\"  does not exist (42P01)"
+}
+
+test "a session that has ended is nobody's" {
+    provide { Garden } {
+        let now = Trial.get("/who").now
+        for (until, body) in [(now + 1, "7"), (now, "nobody"), (now - 1, "nobody")] {
+            let signed = http.Cookie.sign(std.bytes.of_str(SECRET), std.json.encode(Saved { until, words: [Word { name: "who", value: "7" }] }))
+            assert Trial.get("/who").header("cookie", "${cookie_name(true)}=$signed").run().body == body
+        }
+    }
+}
+
+test "without sessions a page that writes in one says so" {
+    provide { Garden } {
+        let rules = rules_of(Settings { sessions: false }, "short")
+        let router = router_of()?
+        let .Ok(req) = bloodust.request_of(router, "GET /told HTTP/1.1\r\nhost: a\r\n\r\n") else { assert false }
+        let c = new_ctx(bloodust.Kept { req, said: [], marks: [0, 0, 0, 0, 0, 0, 0, 0] }, rules)
+        let page = tell_it(mut c)
+        assert c.settle(.Ok(move page)) is .Oops { status, .. } && status == 500
+    }
+}
+
+test "a form with more fields than any form has is refused before its handler" {
+    provide { Garden } {
+        assert Trial.post("/form", "fruit=fig&count=1${std.text.repeat("&", 998)}").run().status == 200
+        assert Trial.post("/form", "fruit=fig&count=1${std.text.repeat("&", 999)}").run().status == 413
+        // Under another name it is no form: it has no fields.
+        let raw = Trial.new("POST", "/form").header("content-type", "application/json").body("fruit=fig&count=1${std.text.repeat("&", 999)}")
+        assert raw.run().why == "the field 'fruit' is missing"
+    }
+}
+
+layer Shop: Site {
+    fn routes(mut r: Routes) { r.post("/eat/{name}") { c => try eat(mut c) } }
+    fn statements() -> Vec<str> { [EAT.clone()] }
+    fn oops(status: u16) -> http.Response { http.Response.text(status, "our page for $status") }
+}
+
+test "a wrong address gets the page of the site too" {
+    provide { Shop } {
+        let lost = Trial.get("/nowhere").run()
+        assert lost.status == 404 && lost.body == "our page for 404"
+        let wrong = Trial.get("/eat/fig").run()
+        assert wrong.status == 405 && wrong.body == "our page for 405" && (wrong.header("allow") ?? "").contains("POST")
+    }
+}
+
+test "a file that the browser has is not sent again, also when a proxy has marked its tag" {
+    for sent in ["\"a1\"", "W/\"a1\"", "\"zz\", W/\"a1\"", "*"] { assert knows_tag(sent, "\"a1\"") }
+    for sent in ["", "\"a2\"", "W/\"a2\""] { assert !knows_tag(sent, "\"a1\"") }
 }

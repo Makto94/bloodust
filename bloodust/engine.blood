@@ -30,6 +30,9 @@ pub shareable service App {
     fn trouble(what: str) -> ();
     /// How the log calls a route.
     fn route_name(route: u32) -> str { "route $route" }
+    /// The answer to a request that no route takes: 404, 405 with the methods that are right in `allow`, 400 for a broken path, 413 for a
+    /// body over the limit of its route. What cannot be read as HTTP at all is answered before, in plain text.
+    fn unserved(status: u16, allow: str) -> http.Response { not_served(status, allow) }
     /// A route that needs no database.
     fn inline(req: http.Request) -> http.Response;
     /// PostgreSQL refused a question, and nothing of its round was written; a held request lost its whole transaction.
@@ -46,6 +49,9 @@ pub shareable service App {
     /// Runs beside the reactors of each process from the start, and is cancelled at the stop. For chores that repeat:
     /// sleep and look at `std.tasks.scope_cancelled()`, because the stop waits for it.
     fn beside() {}
+    /// The same for chores that must not be cut half way: nothing cancels it. `leaving` is set when a stop begins: look at it between one
+    /// thing and the next, and rest with its `wait_timeout`. The stop waits until this returns.
+    fn chores(_leaving: std.sync.WaitFlag) {}
     /// The work is done: answer, or ask.
     fn worked(call: Call, _output: Option<str>, mut _q: Questions) -> Next {
         App.trouble("${App.route_name(call.route)}: the work is done, and `App.worked` is not written")
@@ -216,10 +222,19 @@ pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.Wa
     }
     let over = std.sync.WaitFlag.new()
     defer over.close()
+    let leaving = std.sync.WaitFlag.new()
+    defer leaving.close()
     scope {
         let beside = fork { App.beside() }
+        let telling = fork {
+            while !stop.wait_timeout(200_000_000) && !over.is_set() {}
+            leaving.notify_all()
+        }
+        let chores = fork { App.chores(leaving) }
         let ended = try run_shards(target, options, stop, over, options.reactors - 1)
         std.tasks.Task.cancel(move beside)
+        telling.join_ok()
+        chores.join_ok()
         ended?
     }
 }
@@ -396,14 +411,18 @@ fn tell_cut(cut: Vec<(u32, u64)>) needs { App } {
 
 /// The answer to a request that matches no route.
 fn not_served(status: u16, allow: str) -> http.Response {
-    if status == 405 { http.Response.wrong_method(allow) } else { http.Response.status(404) }
+    match status {
+        405 => http.Response.wrong_method(allow),
+        400 | 413 => http.Response.status(status),
+        _ => http.Response.status(404),
+    }
 }
 
 layer Gate: http.Exchange needs { App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { App.routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.match_status == 200 { return .Reply(App.inline(req)) }
-        .Reply(not_served(meta.match_status, req.allow))
+        .Reply(App.unserved(if meta.match_status == 405 { 405 } else { 404 }, req.allow))
     }
 }
 
@@ -416,8 +435,11 @@ pub fn request_of(router: http.Router, raw: str) -> Result<http.Request, http.Re
         .Whole { req: wire } => {
             let req = http.Request.from_wire(wire, move rx)
             let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
-            if find_route(router, mut spans, mut req) is .Refused { response, .. } { return .Err(response.clone()) }
-            .Ok(move req)
+            match find_route(router, mut spans, mut req) {
+                .Refused { response, .. } => .Err(response),
+                .Unserved { status, allow, .. } => .Err(not_served(status, allow)),
+                _ => .Ok(move req),
+            }
         }
         _ => .Err(http.Response.status(400)),
     }

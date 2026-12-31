@@ -128,8 +128,9 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
     let router = router_of() ?? return end.with("two routes want the same path")
     let sent: Result<http.Request, http.Response> = if t.job is .Some(_) { if job_request() is .Some(req) { .Ok(move req) } else { .Err(Site.oops(500)) } } else { bloodust.request_of(router, raw) }
     match move sent {
-        .Err(refused) => end.takes(refused),
+        .Err(refused) => end.takes(if refused.status < 400 { refused } else { own_page(refused.status, refused.header("allow") ?? "", rules) }),
         .Ok(req) => {
+            if is_stuffed(req) { return end.takes(Site.oops(413)) }
             if !is_ours(req, []) { return end.with("sent by another site").takes(Site.oops(403)) }
             let known = own_statements()
             for text in Site.statements() { known.push(text.clone()) }

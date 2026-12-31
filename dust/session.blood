@@ -15,6 +15,7 @@ fn cookie_name(safe: bool) -> str { if safe { "__Host-dust" } else { "dust" } }
 fn Ctx.open_session(mut c: Ctx) {
     if c.session.read { return }
     c.session.read = true
+    if c.secret.len() == 0 { return }
     let .Some(signed) = c.cookie(cookie_name(c.safe_cookies)) else { return }
     let .Some(text) = http.Cookie.verify(std.bytes.of_str(c.secret), signed) else { return }
     let saved = std.json.decode<Saved>(text) ?? return

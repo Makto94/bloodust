@@ -54,6 +54,13 @@ fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
     if s.waiting == 0 { for at in 0..s.links.len() { s.links[at].look_alive(now) } }
 }
 
+/// The others are busy, but the link that comes next may have rested for long.
+fn Shard.wake_next(mut s: Shard, quick: u64, now: u64) needs { std.sys.Net } {
+    if s.waiting == 0 || s.questions.count() == 0 { return }
+    let at = s.shortest(quick, s.questions.slow)
+    s.links[at].look_alive(now)
+}
+
 /// Hands an answer over, unless it is too large to leave.
 fn Shard.reply(mut s: Shard, conn: http.ConnId, move response: http.Response) needs { App } {
     let size = response.body.len() + response.headers.len()
@@ -301,6 +308,7 @@ layer Lane(target: Target, dialer: Dialer, pace: Pace, shard: std.sync.Shared<st
         let now = std.sys.Clock.now()
         mine.wake_up(now)
         let next = App.ask(req, mut mine.questions)
+        mine.wake_next(pace.quick, now)
         mine.follow(conn, meta.route_id, .None, move next, pace, now)
         give_shard(shard, move mine)
         .Ok(())

@@ -33,6 +33,7 @@ test "what does not exist, does not fit or comes from elsewhere is refused" {
         assert dust.Trial.post("/books/x/borrow", "").knows("reader", "7").run().status == 404
         let missing = dust.Trial.post("/books/9/borrow", "").knows("reader", "7").told(["title", "copies"], []).run()
         assert missing.status == 404 && missing.held && !missing.saved
+        assert dust.Trial.post("/books", "title=A%1bB&copies=1").knows("reader", "7").run().status == 400
         assert dust.Trial.post("/books", "title=A&copies=many").knows("reader", "7").run().status == 400
         assert dust.Trial.post("/leave", "").header("origin", "https://elsewhere.example").run().status == 403
         assert dust.Trial.get("/nowhere").run().status == 404
@@ -58,5 +59,17 @@ test "a reader is reminded of a book that is still out" {
         assert sent.status == 204 && sent.asked[1].sql == "mail"
         assert dust.Trial.job("remind", "3 7").told(["title"], []).run().asked.len() == 1
         assert !dust.Trial.job("remind", "3 7").told(["title"], [[.Some("Emma")]]).did(.None).run().saved
+    }
+}
+
+test "nobody uses up the tries of somebody else" {
+    provide { std.sys.Host, Library } {
+        let one: [Vec<Option<str>>] = [[.Some("1")]]
+        let keys: Vec<str> = []
+        for name in ["ada", "1.2.3.4 ada"] {
+            let end = dust.Trial.post("/enter", "name=$name&password=x").header("x-forwarded-for", "1.2.3.4").told(["hits"], one).told(["hits"], one).told(["hits"], one).run()
+            for i in 0..3 { if end.asked[i].values[0] is .Text(key) { keys.push(key.clone()) } }
+        }
+        assert keys.len() == 6 && keys[5] != keys[0]
     }
 }

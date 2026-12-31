@@ -26,6 +26,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
     fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
         let marks = new_marks() ?? return .Reply(dress(Site.oops(503), rules))
         let route = req.route_id()
+        if is_stuffed(req) { return .Reply(dress(Site.oops(413), rules)) }
         if !is_ours(req, rules.friends) {
             let kept = bloodust.Kept { req: req.clone(), said: [], marks }
             return finish(new_ctx(move kept, rules), marks, route, .Oops { status: 403, why: "sent by another site" }, rules, mut q)
@@ -59,6 +60,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
     }
     fn failed(call: bloodust.Call, failure: bloodust.Failure) -> http.Response { failed_page(call, failure, rules) }
     fn trouble(what: str) { std.sys.Stdio.eprintln("dust: $what") }
+    fn unserved(status: u16, allow: str) -> http.Response { own_page(status, allow, rules) }
     fn inline(req: http.Request) -> http.Response { dress(send_file(files, req), rules) }
     fn work(name: str, input: str) -> Option<str> {
         if own_work(name, input) is .Some(done) { return done.clone() }
@@ -73,7 +75,13 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
         let all = all_routes()
         if route.to_u64() < all.len() { "${http.method_name(all[route.to_u64()].method)} ${all[route.to_u64()].pattern}" } else { "/static/" }
     }
-    fn beside() { do_jobs(database, roots_pem, rules) }
+    fn chores(leaving: std.sync.WaitFlag) { do_jobs(database, roots_pem, rules, leaving) }
+}
+
+/// The page of the site for a request that no route takes.
+fn own_page(status: u16, allow: str, rules: Rules) -> http.Response needs { Site } {
+    let page = dress(Site.oops(status), rules)
+    if allow.len() > 0 { page.with_added_header("allow", allow) } else { page }
 }
 
 /// The time and the seed of a request.
@@ -171,11 +179,20 @@ fn note(c: Ctx, marks: [u64; 8], status: u16, why: str, rules: Rules) needs { st
     std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS] % MET} trips${if why.len() > 0 { ": ${bloodust.on_one_line(why)}" } else { "" }}")
 }
 
+/// Whether the browser has this one already. A proxy that compresses marks the tag as weak, `W/"..."`.
+fn knows_tag(sent: str, tag: str) -> bool {
+    for one in sent.split(",") {
+        let known = one.trim()
+        if known == "*" || (if known.starts_with("W/") { known[2..known.len()].clone() } else { known.clone() }) == tag { return true }
+    }
+    false
+}
+
 fn send_file(files: Vec<File>, req: http.Request) -> http.Response needs { Site } {
     let path = piece_of(req, 0) ?? ""
     for file in files {
         if file.path != path { continue }
-        let response = if req.header("if-none-match") == .Some(file.tag.clone()) { http.Response.empty(304) }
+        let response = if knows_tag(req.header("if-none-match") ?? "", file.tag) { http.Response.empty(304) }
             else { http.Response.bytes(200, file.body.clone()).with_content_type(file.kind) }
         // The browser keeps it, and asks each time whether it is still that one.
         return response.with_added_header("etag", file.tag).with_added_header("cache-control", "no-cache")

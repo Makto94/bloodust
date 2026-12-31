@@ -24,20 +24,24 @@ priv const SILENCE_NS: u64 = 30_000_000_000
 /// What is known of the jobs from outside: since when PostgreSQL is being waited for, 0 while it is not, and the jobs that are done
 /// while it went away before it could be told.
 /// `told` is the last trouble that the log has, and `told_at` when it got it.
-struct Seen { since: u64, done: Vec<str>, told: str, told_at: u64 }
+/// A stop lets the job at hand end, `busy`, and lets no other begin once it is `over`.
+struct Seen { since: u64, done: Vec<str>, told: str, told_at: u64, busy: bool, over: bool }
 
-fn do_jobs(database: pg.Config, roots_pem: str, rules: Rules) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
-    let watch = std.sync.Shared.new_mutex<Seen>(Seen { since: 0, done: [], told: "", told_at: 0 })
+fn do_jobs(database: pg.Config, roots_pem: str, rules: Rules, leaving: std.sync.WaitFlag) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
+    let watch = std.sync.Shared.new_mutex<Seen>(Seen { since: 0, done: [], told: "", told_at: 0, busy: false, over: false })
     defer watch.release_mutex()
-    while !std.tasks.scope_cancelled() {
-        watch_jobs(database, roots_pem, rules, watch)
-        if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(2)) }
+    while !leaving.is_set() {
+        watch_jobs(database, roots_pem, rules, watch, leaving)
+        let _ = leaving.wait_timeout(2_000_000_000)
     }
 }
 
-/// Works through one connection, and gives it up when it has been silent for too long.
-priv fn watch_jobs(database: pg.Config, roots_pem: str, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
-    std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.since = 0 })
+/// Works through one connection, and gives it up when it has been silent for too long, or at a stop when no job is at hand.
+priv fn watch_jobs(database: pg.Config, roots_pem: str, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>, leaving: std.sync.WaitFlag) needs { Site, Dial, std.sys.Stdio, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| {
+        s.since = 0
+        s.busy = false
+    })
     let ended = std.sync.WaitFlag.new()
     defer ended.close()
     scope {
@@ -46,7 +50,17 @@ priv fn watch_jobs(database: pg.Config, roots_pem: str, rules: Rules, watch: std
             if (try do_jobs_on(database, roots_pem, rules, watch)) is .Err(e) { complain(e, watch) }
         }
         loop {
-            if ended.wait_timeout(1_000_000_000) { return working.join_ok() }
+            if ended.wait_timeout(200_000_000) { return working.join_ok() }
+            if leaving.is_set() {
+                let busy = std.sync.Shared.with_mutex<Seen, bool>(watch, |mut s: Seen| -> bool {
+                    s.over = true
+                    s.busy
+                })
+                if !busy {
+                    std.tasks.Task.cancel(move working)
+                    return
+                }
+            }
             let from = std.sync.Shared.with_mutex<Seen, u64>(watch, |mut s: Seen| -> u64 { s.since })
             if from > 0 && std.sys.Clock.now() - from > SILENCE_NS {
                 std.sys.Stdio.eprintln("dust: PostgreSQL is silent: the jobs try another connection")
@@ -63,6 +77,8 @@ priv fn complain(e: pg.Error, watch: std.sync.Shared<std.sync.Mutex<Seen>>) need
     let now = std.sys.Clock.now()
     let same = what.clone()
     let new = std.sync.Shared.with_mutex<Seen, bool>(watch, |mut s: Seen| -> bool {
+        // The stop itself has ended the connection.
+        if s.over && !s.busy { return false }
         let new = s.told != same || now - s.told_at > 60_000_000_000
         if new {
             s.told = same
@@ -102,6 +118,11 @@ priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std
             if std.tasks.scope_cancelled() { return }
             let id = text_of(row[0])
             if cell(say(mut conn, LOCK, id, 4, watch)?, 0) != "t" { continue }
+            let begins = std.sync.Shared.with_mutex<Seen, bool>(watch, |mut s: Seen| -> bool {
+                s.busy = !s.over
+                s.busy
+            })
+            if !begins { return }
             let taken = say(mut conn, TAKE, id, 5, watch)?
             if taken.rows.len() > 0 {
                 did = true
@@ -118,6 +139,7 @@ priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std
                 if gave_up is .Some(why) { std.sys.Stdio.eprintln("dust: job $id `$shown` gave up, try $tries of $TRIES: $why") }
             }
             let _ = say(mut conn, UNLOCK, id, 6, watch)?
+            std.sync.Shared.with_mutex<Seen, ()>(watch, |mut s: Seen| { s.busy = false })
         }
         if !did && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(1)) }
     }

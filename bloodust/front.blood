@@ -114,7 +114,7 @@ impl http.Handler for Catch {
 }
 
 /// Where a request goes.
-enum Way { Inline, Postgres, Refused { response: http.Response, close: bool } }
+enum Way { Inline, Postgres, Refused { response: http.Response, close: bool }, Unserved { status: u16, allow: str, close: bool } }
 
 /// Finds the route of `req` and fills it in, with `pkg/http`'s own reading of the target.
 fn find_route(router: http.Router, mut spans: [http.ParamSpan; 16], mut req: http.Request) -> Way {
@@ -127,7 +127,7 @@ fn find_route(router: http.Router, mut spans: [http.ParamSpan; 16], mut req: htt
     match router.match_target_bytes(head.method, target, mut spans) {
         .Found { index, param_count, policy, .. } => {
             if policy.effective_max_body() is .Some(limit) && req.body_span.len.to_u64() > limit {
-                return .Refused { response: http.Response.status(413), close: true }
+                return .Unserved { status: 413, allow: "", close: true }
             }
             req.route_id = index.to_u32()
             req.match_status = 200
@@ -140,9 +140,9 @@ fn find_route(router: http.Router, mut spans: [http.ParamSpan; 16], mut req: htt
             if policy.body_plan is .Worker { .. } { .Postgres } else { .Inline }
         }
         .OptionsStar { allow } => .Refused { response: http.Response.empty(204).with_header("Allow", allow.to_owned()), close: false },
-        .WrongMethod { allow } => .Refused { response: http.Response.wrong_method(allow.to_owned()), close: false },
-        .NotFound => .Refused { response: http.Response.status(404), close: false },
-        .BadTarget => .Refused { response: http.Response.status(400), close: true },
+        .WrongMethod { allow } => .Unserved { status: 405, allow: allow.to_owned(), close: false },
+        .NotFound => .Unserved { status: 404, allow: "", close: false },
+        .BadTarget => .Unserved { status: 400, allow: "", close: true },
     }
 }
 
@@ -408,6 +408,7 @@ priv fn Front.answer_some(mut f: Front, mut ring: std.sys.Uring, rules: Rules, a
         }
         let (response, close) = match move way {
             .Refused { response, close } => (response, close),
+            .Unserved { status, allow, close } => (App.unserved(status, allow), close),
             _ => (App.inline(req), false),
         }
         give_back(mut f.seats[at].conn, mut f.rooms, move req, size)
@@ -432,6 +433,7 @@ priv fn Front.ask_http(mut f: Front, rules: Rules, at: u64) -> bool needs { App,
         .Postgres => f.ask(rules, at, req, owed),
         .Inline => { let _ = f.write(rules, at, owed, App.inline(req)) }
         .Refused { response, close } => { let _ = f.write(rules, at, Owed { close: owed.close || close, head_only: owed.head_only }, move response) }
+        .Unserved { status, allow, close } => { let _ = f.write(rules, at, Owed { close: owed.close || close, head_only: owed.head_only }, App.unserved(status, allow)) }
     }
     true
 }
@@ -440,6 +442,7 @@ priv fn Front.ask(mut f: Front, rules: Rules, at: u64, req: http.Request, owed: 
     let now = std.sys.Clock.now()
     f.shard.wake_up(now)
     let next = App.ask(req, mut f.shard.questions)
+    f.shard.wake_next(rules.pace.quick, now)
     f.seats[at].owed = .Some(owed)
     f.shard.follow(http.ConnId { slot: at.to_u32(), gen: f.seats[at].gen }, req.route_id, .None, move next, rules.pace, now)
 }

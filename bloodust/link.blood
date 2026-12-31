@@ -7,6 +7,8 @@ namespace bloodust
 priv const READ_MAX: u64 = 262_144
 priv const RETRY_NS: u64 = 100_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
+/// A firewall on the way may have forgotten a connection that rested longer, and it says nothing: the request would wait in vain.
+priv const REST_NS: u64 = 60_000_000_000
 
 /// One request that waits for PostgreSQL.
 pub struct Call {
@@ -79,6 +81,9 @@ struct Link {
     kept: Option<http.Response>,
     /// How the request on a held link wants its transaction, if it has to begin again.
     hold: Hold,
+    /// When something last moved on it, and whether PostgreSQL is on another machine.
+    used_at: u64,
+    far: bool,
     /// Why the last connection ended, and what the application was told about it.
     trouble: str,
     told: str,
@@ -88,7 +93,7 @@ fn Link.new(timeout_ms: u64, held: bool) -> Link {
     Link {
         timeout_ms, held, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
-        lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, hold: .No, trouble: "", told: "",
+        lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, hold: .No, used_at: 0, far: false, trouble: "", told: "",
     }
 }
 
@@ -251,6 +256,7 @@ fn Link.open(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble 
 }
 
 fn Link.greet(mut l: Link, target: Target) fails { Trouble } {
+    l.far = target.path.len() == 0 && target.ip >> 24 != 127
     // A reply that takes longer than a request may wait is of no use: PostgreSQL stops working on it too.
     let options = "${target.config.options} -c statement_timeout=${l.timeout_ms}${if l.held { " -c idle_in_transaction_session_timeout=60000" } else { "" }}"
     let out: Vec<u8> = Vec.new()
@@ -303,6 +309,7 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
         }
     }
     let _ = std.os.into_raw(move fd)
+    if moved { l.used_at = now }
     moved
 }
 
@@ -377,9 +384,14 @@ fn Link.exchange(mut l: Link, fd: std.os.Fd, target: Target, mut questions: Ques
     true
 }
 
-/// Hangs up a resting connection that PostgreSQL closed meanwhile, so the next request finds out before it is sent.
+/// Hangs up a resting connection that PostgreSQL closed meanwhile, or that rested too long, so the next request finds out before it is sent.
 fn Link.look_alive(mut l: Link, now: u64) needs { std.sys.Net } {
     if l.phase != .Ready || l.entries.len() > 0 { return }
+    if l.far && now > l.used_at + REST_NS {
+        l.trouble = ""
+        l.hang_up(now)
+        return
+    }
     let fd: std.os.Fd = std.os.from_raw(l.fd)
     let closed = try { std.sys.Net.recv_upto(fd, mut l.answers.data, READ_MAX)? == 0 } catch { e => !would_block(e) }
     let _ = std.os.into_raw(move fd)

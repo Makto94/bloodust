@@ -121,7 +121,8 @@ fn rules_of(settings: Settings, secret: str) -> Rules {
     ]
     if settings.policy.len() > 0 { headers.push(("content-security-policy", settings.policy.clone())) }
     Rules {
-        secret: secret.clone(), safe_cookies: settings.safe_cookies, keep_s: (settings.session_days * 86_400).to_i64(),
+        // Without sessions nothing is signed, whatever SECRET holds.
+        secret: if settings.sessions { secret.clone() } else { "" }, safe_cookies: settings.safe_cookies, keep_s: (settings.session_days * 86_400).to_i64(),
         friends: settings.friends.clone(), headers, log: settings.log,
     }
 }

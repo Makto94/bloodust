@@ -38,7 +38,7 @@ layer Library: dust.Site needs { std.sys.Stdio } {
     fn work(name: str, input: str) -> Option<str> {
         // A name that is not known must not count as done.
         if name != "mail" { return .None }
-        std.sys.Stdio.eprintln("library: $name: $input")
+        std.sys.Stdio.eprintln("library: $name: ${bloodust.on_one_line(input)}")
         .Some("")
     }
     fn oops(status: u16) -> http.Response {
@@ -93,9 +93,10 @@ fn enter(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let name = c.field("name")
     // By name and address, or whoever knows a name could keep its owner out; and by address, for one who tries many names.
     // The address is what the proxy in front wrote. Without one it is what the visitor wrote, or nothing.
+    // Each limit begins with a word of its own: with the same one, the name `1.2.3.4 ada` would use up the tries of ada at 1.2.3.4.
     c.limit("enter ${c.address()} $name", 10, 60)?
     c.limit("from ${c.address()}", 60, 60)?
-    c.limit("enter $name", 100, 60)?
+    c.limit("named $name", 100, 60)?
     let found = c.maybe<Account>(BY_NAME, [.Text(name.clone())])?
     let saved: Option<str> = if found is .Some(a) { .Some(a.password.clone()) } else { .None }
     if !c.check_password(c.field("password"), saved)? {
@@ -140,6 +141,7 @@ fn add(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let author = c.field("author")
     // The page says so too, but a page can be rewritten. A title travels in the session when a book is lent.
     if title.len() == 0 || title.len() > 800 || author.len() > 800 { fail dust.stop(400) }
+    if bloodust.on_one_line(title) != title || bloodust.on_one_line(author) != author { fail dust.stop(400) }
     let _ = c.run(ADD, [.Text(title), if author.len() > 0 { .Text(author) } else { .Null }, .Int(copies)])?
     dust.to("/")
 }

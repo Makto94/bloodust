@@ -14,6 +14,7 @@ layer Garden: Site {
         r.post("/both") { c => try both(mut c) }
         r.get("/bad") { c => try bad(mut c) }
         r.post("/swallow") { c => try swallow(mut c) }
+        r.post("/half") { c => try half(mut c) }
         r.post("/taken") { c => try taken(mut c) }
         r.post("/limited") { c => try limited(mut c) }
         r.get("/words/{size}") { c => try words_of(mut c) }
@@ -46,6 +47,14 @@ fn swallow(mut c: Ctx) -> http.Response fails { Stop } {
     let there = c.one<i64>(PING, []) ?? 0
     let _ = c.run(EAT, [.Text("$there")])?
     http.Response.text(200, "$there")
+}
+
+/// Its transaction is lost with the second question, and it says yes.
+fn half(mut c: Ctx) -> http.Response fails { Stop } {
+    c.hold()?
+    let _ = c.run(EAT, [.Text("a")])?
+    let _ = c.run(EAT, [.Text("b")]) ?? 0
+    http.Response.text(201, "both")
 }
 
 /// Asks two things, and has an answer ready for the refusal of the first.
@@ -120,6 +129,12 @@ test "addresses" {
 
 test "an answer that is not here yet cannot be replaced by a made up one" {
     provide { Garden } {
+        // Refused, late or not what was expected: there is no number to go on with.
+        for end in [Trial.post("/swallow", "").refused("57014").changed(1).run(), Trial.post("/swallow", "").told(["n"], [[.Some("many")]]).changed(1).run()] {
+            assert end.status >= 500 && end.asked.len() == 1 && !end.saved
+        }
+        let half = Trial.post("/half", "").changed(1).refused("23505").run()
+        assert half.status == 409 && half.held && !half.saved
         let end = Trial.post("/swallow", "").told(["n"], [[.Some("7")]]).changed(1).run()
         assert end.status == 200 && end.body == "7" && end.asked.len() == 2
         assert end.asked[1].values[0] is .Text(text) && text == "7"

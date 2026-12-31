@@ -44,6 +44,8 @@ pub struct Ctx {
     slow: bool,
     /// Something had to wait in this run: what the handler does after that, it does without an answer it asked for.
     waiting: bool,
+    /// The status and the reason of the first mistake or refusal it ran into. Only [[Ctx.refusal]] settles a refusal.
+    broken: Option<(u16, str)>,
     /// Where the questions begin that left in the last trip read so far, and those of the next one.
     trip: u64,
     next_trip: u64,

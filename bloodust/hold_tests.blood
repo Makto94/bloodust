@@ -148,7 +148,7 @@ test "work goes out, comes back, and is not waited for forever" {
         }
         assert s.waiting == 2 && s.turn_work(hands, PACE, 1) && s.errands.len() == 0
         let first = hands.wanted.try_recv()?
-        assert first.name == "add" && first.input == "1"
+        assert first.name == "add" && first.input == "1" && first.is_wanted(1) && !first.is_wanted(1 + PACE.work_ms * 1_000_000)
         assert hands.made.try_send(Done { id: first.id, output: .Some("2") }) is .Ok(_)
         // `Quick` has no `worked`: the default answers with an error, and the request is over.
         assert s.turn_work(hands, PACE, 2) && s.last_status() == 500 && s.waiting == 1

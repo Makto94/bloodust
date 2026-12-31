@@ -56,8 +56,8 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 1. **Outside `c.hold()?` each trip is its own transaction**, already saved when the next one leaves. If a handler reads, decides and writes, or
    writes in two trips, call `c.hold()?` first and lock what you decide on with `SELECT ... FOR UPDATE`; or call `c.hold_serializable()?` and lock
    nothing.
-2. Ask `c.work`, `c.check_password` and `c.limit` **before** `c.hold`. End questions with `?`, not `?? value`: `??` also hides a refusal or a
-   missing row.
+2. Ask `c.work`, `c.check_password` and `c.limit` **before** `c.hold`. End questions with `?`, not `?? value`: `c.one(..) ?? 0` means 0 for a
+   missing row; a refusal ends the request all the same. Never write a loop that waits for an answer to change.
 3. **Let a constraint refuse duplicates** (`UNIQUE`, `EXCLUDE`). It becomes 409, and an impossible value or a missing reference 400. To say
    something better: `let a = c.ask(..)`, then `if c.refusal(a)? is .Some(code) { .. }` with `code == "23505"`.
    After `c.hold` a refusal undoes the whole transaction, whatever you answer.

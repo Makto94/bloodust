@@ -106,7 +106,8 @@ PostgreSQL restarted, frozen for 4 seconds, a column that changes type under a p
 several requests at once, TLS servers that lie or stop talking. No request got somebody else's answer. The programs are in
 [`bench/twins`](../bench/twins).
 
-- While PostgreSQL is away requests get 503. After `timeout_ms` a request gets 504; those behind it on the same connection go on. After a 503 or a 504 a write **may** have happened, except in
+- While PostgreSQL is away requests get 503. After `timeout_ms` a request gets 504; those behind it on the same connection go on, until the
+  line is a whole `timeout_ms` behind: then the connection is closed and begun again, or PostgreSQL would work for people who left. After a 503 or a 504 a write **may** have happened, except in
   a held transaction that never came to its `COMMIT`.
 - **After changing the type of a column, restart the application.** A column you *read* is noticed: the
   first request on each connection gets 500, and the next ones work. One you *compare or write* is not: the route may answer errors (`42883`, `42804`), refuse values that only fit the new type, or pass
@@ -117,8 +118,8 @@ several requests at once, TLS servers that lie or stop talking. No request got s
   start, and one told to ignore it leaves slow queries running after their 504.
 - A stop waits `drain_ms` (6 seconds) for the requests being answered. Keep it above `timeout_ms`, and above `slow_timeout_ms` if you
   use slow links, or a stop cuts requests whose write is saved. Work in progress is waited for too.
-- A second copy of the program on the same port does not start. For a release without a gap set `Options.share_port`: start the new one,
-  then stop the old one.
+- A second copy of the program on the same port does not start. For a release set `Options.share_port`, start the new one and then stop
+  the old one: about one request in a thousand was cut in our trial, those that reached the old one as it closed.
 - With [`front: .Lean`](../bloodust/front.blood) the HTTP loop is ours and not `pkg/http`'s. It needs Linux with io_uring; where the
   kernel has none the other one runs, and where a container forbids it the server says so and stops.
 

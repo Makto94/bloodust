@@ -47,7 +47,7 @@ enum Outcome {
 fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
     let bloodust.Kept { req, said, marks } = move kept
     Ctx {
-        req, said, at: 0, wants: [], hold: .No, held_at: 0, slow: false, waiting: false, trip: 0, next_trip: 0, unread: [], now: marks[WALL].to_i64(), drawn: 0,
+        req, said, at: 0, wants: [], hold: .No, held_at: 0, slow: false, waiting: false, broken: .None, trip: 0, next_trip: 0, unread: [], now: marks[WALL].to_i64(), drawn: 0,
         seed: [marks[SEED], marks[SEED + 1], marks[SEED + 2], marks[SEED + 3]], secret: rules.secret.clone(), safe_cookies: rules.safe_cookies,
         keep_s: rules.keep_s, session: Session { read: false, changed: false, words: [] },
     }
@@ -56,6 +56,7 @@ fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
 /// What the way a handler ended means.
 fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
     // Also when the handler went on, as after `c.one(..) ?? 0`: it comes back here with the answer.
+    if c.broken is .Some((status, why)) { return .Oops { status, why: why.clone() } }
     if c.waiting { return c.leave() }
     match move ended {
         .Ok(response) => {
@@ -81,7 +82,12 @@ priv fn Ctx.leave(mut c: Ctx) -> Outcome {
     .Ask { wants: std.mem.take(mut c.wants), hold: c.hold }
 }
 
-fn failed(why: bloodust.Failure) -> Outcome { .Oops { status: bloodust.plain_failure(why).status, why: words(why) } }
+fn failed(why: bloodust.Failure) -> Outcome {
+    let (status, text) = why_of(why)
+    .Oops { status, why: text }
+}
+
+fn why_of(why: bloodust.Failure) -> (u16, str) { (bloodust.plain_failure(why).status, words(why)) }
 
 /// A failure for the log. The visitor never sees it.
 fn words(why: bloodust.Failure) -> str {

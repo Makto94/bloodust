@@ -123,7 +123,7 @@ container), `WORKERS` (0). Everything else is in [`dust.Settings`](dust/run.bloo
 - Leave room in `max_connections`: it keeps `workers × (reactors × (links + slow_links + held_links) + 1)` connections, with `workers` at
   least 1. By default that is 5, and 10 with `WORKERS=2`. Connect directly: PgBouncer in its usual configuration refuses it.
 - A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
-  first, and there is no gap. A stop takes up to 6 seconds and answers whoever is waiting; a job that is running is cut 9 seconds
+  first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop takes up to 6 seconds and answers whoever is waiting; a job that is running is cut 9 seconds
   after the stop when there are workers, and done again later.
 - The version before can be started again after a migration, as long as its statements still work.
 - A password costs about 50 ms of a processor. One thread checks them, 20 a second: more are 504, for everybody. Limit attempts by address too, as

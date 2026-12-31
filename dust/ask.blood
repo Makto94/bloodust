@@ -6,7 +6,7 @@ namespace dust
 fn Ctx.put(mut c: Ctx, move want: Want) -> Ticket {
     let at = c.at
     c.at += 1
-    if at >= c.said.len() { if !c.waiting { c.wants.push(move want) } }
+    if at >= c.said.len() { if !c.waiting && c.broken is .None { c.wants.push(move want) } }
     else if c.said[at] is .Refused(_) { c.unread.push(at) }
     Ticket { at }
 }
@@ -23,9 +23,12 @@ pub fn Ctx.ask(mut c: Ctx, sql: str, values: [bloodust.Value]) -> Ticket {
 pub fn Ctx.rows<T: Row>(mut c: Ctx, ticket: Ticket) -> Vec<T> fails { Stop } {
     c.need(ticket)?
     match c.said[ticket.at] {
-        .Rows(a) => read_rows<T>(a) catch { Wrong { what } => fail .No { status: 500, why: what } },
-        .Refused(why) => fail .Failed(why.clone()),
-        .Done(_) => fail .No { status: 500, why: "not a question" },
+        .Rows(a) => read_rows<T>(a) catch { Wrong { what } => fail c.breaks(.No { status: 500, why: what }) },
+        .Refused(why) => {
+            let known = why.clone()
+            fail c.breaks(.Failed(move known))
+        }
+        .Done(_) => fail c.breaks(.No { status: 500, why: "not a question" }),
     }
 }
 
@@ -34,8 +37,11 @@ pub fn Ctx.changed(mut c: Ctx, ticket: Ticket) -> u64 fails { Stop } {
     c.need(ticket)?
     match c.said[ticket.at] {
         .Rows(a) => a.changed(0),
-        .Refused(why) => fail .Failed(why.clone()),
-        .Done(_) => fail .No { status: 500, why: "not a question" },
+        .Refused(why) => {
+            let known = why.clone()
+            fail c.breaks(.Failed(move known))
+        }
+        .Done(_) => fail c.breaks(.No { status: 500, why: "not a question" }),
     }
 }
 
@@ -53,7 +59,10 @@ pub fn Ctx.refusal(mut c: Ctx, ticket: Ticket) -> Option<str> fails { Stop } {
             c.unread = move left
             .Some(known)
         }
-        .Refused(why) => fail .Failed(why.clone()),
+        .Refused(why) => {
+            let known = why.clone()
+            fail c.breaks(.Failed(move known))
+        }
         _ => .None,
     }
 }
@@ -62,6 +71,19 @@ pub fn Ctx.refusal(mut c: Ctx, ticket: Ticket) -> Option<str> fails { Stop } {
 fn Ctx.wait(mut c: Ctx) -> Stop {
     c.waiting = true
     .Wait
+}
+
+/// The request is over, also for a handler that catches this and goes on, as with `?? 0`: what it would say or save rests on nothing.
+fn Ctx.breaks(mut c: Ctx, move stop: Stop) -> Stop {
+    // While it waits, what it does rests on a made up value, and so does the mistake.
+    if c.broken is .None && !c.waiting {
+        c.broken = match stop {
+            .Failed(why) => .Some(why_of(why)),
+            .No { status, why } => .Some((status, why.clone())),
+            _ => .None,
+        }
+    }
+    move stop
 }
 
 fn Ctx.need(mut c: Ctx, ticket: Ticket) fails { Stop } {
@@ -116,7 +138,7 @@ fn Ctx.hold_as(mut c: Ctx, how: Hold) fails { Stop } {
     // What was asked before is not part of it, and goes first.
     if c.wants.len() > 0 { fail c.wait() }
     c.end_trip()
-    if c.hold != .No { fail .No { status: 500, why: "the request already holds a transaction" } }
+    if c.hold != .No { fail c.breaks(.No { status: 500, why: "the request already holds a transaction" }) }
     c.hold = how
     c.held_at = c.at
 }
@@ -126,21 +148,24 @@ fn Ctx.hold_as(mut c: Ctx, how: Hold) fails { Stop } {
 pub fn Ctx.work(mut c: Ctx, name: str, input: str) -> Option<str> fails { Stop } {
     if c.wants.len() > 0 { fail c.wait() }
     c.end_trip()
-    if c.hold != .No { fail .No { status: 500, why: "work inside a transaction" } }
+    if c.hold != .No { fail c.breaks(.No { status: 500, why: "work inside a transaction" }) }
     let asked = c.put(.Work { name: name.clone(), input: input.clone() })
     c.need(asked)?
     match c.said[asked.at] {
         .Done(out) => out.clone(),
-        .Refused(why) => fail .Failed(why.clone()),
-        .Rows(_) => fail .No { status: 500, why: "not work" },
+        .Refused(why) => {
+            let known = why.clone()
+            fail c.breaks(.Failed(move known))
+        }
+        .Rows(_) => fail c.breaks(.No { status: 500, why: "not work" }),
     }
 }
 
 /// Lets `key` through `most` times in `seconds`, then answers 429. `key` is what you count: an account, an address your proxy told
 /// you. It counts in PostgreSQL, so for all your servers together. Use it before [[Ctx.hold]].
 pub fn Ctx.limit(mut c: Ctx, key: str, most: i64, seconds: i64) fails { Stop } {
-    if seconds < 1 { fail .No { status: 500, why: "a limit needs at least a second" } }
-    if c.hold != .No { fail .No { status: 500, why: "a limit inside a transaction would be undone with it: call it before" } }
+    if seconds < 1 { fail c.breaks(.No { status: 500, why: "a limit needs at least a second" }) }
+    if c.hold != .No { fail c.breaks(.No { status: 500, why: "a limit inside a transaction would be undone with it: call it before" }) }
     let slot = c.now / seconds
     let hits = c.one<i64>(COUNT_HIT, [.Text(key.clone()), .Int(slot), .Int((slot + 1) * seconds)])?
     if hits > most { fail .Answer(http.Response.status(429).with_added_header("retry-after", "${(slot + 1) * seconds - c.now}")) }

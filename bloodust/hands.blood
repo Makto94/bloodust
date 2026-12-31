@@ -26,11 +26,13 @@ fn work_for(hands: Hands) needs { App, std.sys.Clock } {
     loop {
         let job = hands.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
         if std.tasks.scope_cancelled() { return }
-        // Nobody waits for it any more.
-        if std.sys.Clock.now() >= job.due { continue }
+        if !job.is_wanted(std.sys.Clock.now()) { continue }
         if hands.made.send(Done { id: job.id, output: App.work(job.name, job.input) }) is .Err(_) { return }
     }
 }
+
+/// Whether somebody still waits for it.
+fn Job.is_wanted(j: Job, now: u64) -> bool { now < j.due }
 
 /// Asks for `name` to be done with `input`, away from the reactor: [[App.worked]] gets the outcome. It is a round of its
 /// own: it replaces the questions asked in the same call. It needs [[Options.hands]].

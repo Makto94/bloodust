@@ -287,7 +287,7 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
         l.hang_up(now)
         return true
     }
-    if l.phase == .Ready && (if l.held { l.oldest_is_late(now) } else { l.entries.len() > 0 && l.head_by <= now }) {
+    if l.phase == .Ready && l.is_stuck(now) {
         l.trouble = "PostgreSQL did not answer within ${l.timeout_ms} ms"
         l.hang_up(now)
         l.timed_out = true
@@ -325,6 +325,17 @@ fn Link.goes_before(l: Link, other: Link) -> bool {
 fn Link.oldest_is_late(l: Link, now: u64) -> bool {
     let .Some(oldest) = l.entries.front() else { return false }
     oldest.due <= now
+}
+
+/// Whether to give up on the connection, and not only on who waits.
+fn Link.is_stuck(l: Link, now: u64) -> bool {
+    if l.held { l.oldest_is_late(now) } else { l.entries.len() > 0 && (l.head_by <= now || l.is_hopeless(now)) }
+}
+
+/// The line is a whole `timeout_ms` behind: whoever stands in it now would be late too, and PostgreSQL would go on for nobody.
+fn Link.is_hopeless(l: Link, now: u64) -> bool {
+    let .Some(oldest) = l.entries.front() else { return false }
+    std.u64.saturating_add(oldest.due, l.timeout_ms * std.num.max<u64>(oldest.asked.len(), 1) * 1_000_000) <= now
 }
 
 /// The oldest entry has its turn from now: `statement_timeout` holds for each of its statements.

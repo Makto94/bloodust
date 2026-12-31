@@ -2,7 +2,8 @@
 namespace dust
 
 /// How long a statement of a job may take, under the silence after which the connection is given up.
-const JOB_STATEMENT: str = "SET statement_timeout = '25s'"
+/// And how long PostgreSQL keeps the rows of a transaction locked for a server that has gone silent.
+const JOB_LIMITS: str = "SELECT set_config('statement_timeout', '25s', false), set_config('idle_in_transaction_session_timeout', '30s', false)"
 
 /// Runs the handler that [[Routes.job]] gave to `name` until it ends, and takes the job out of the table, in its transaction if it holds
 /// one. Returns why it gave up.
@@ -24,6 +25,8 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
         let .Some(told) = move ended else { return .Some("no handler") }
         let .Some(back) = move after else { return .Some("no handler") }
         let c = move back
+        // What it asks last goes with the end of the job: one that leaves itself again must not become two.
+        let last = told is .Ok(_) && !c.waiting
         let outcome = c.settle(move told)
         match move outcome {
             .Answer(_) => {
@@ -51,7 +54,7 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
                     said.push(.Done(if own_work(what, with) is .Some(done) { done.clone() } else { Site.work(what, with) }))
                     continue
                 }
-                if hold != .No && !open {
+                if (hold != .No || last) && !open {
                     let _ = tell(mut conn, if hold == .Serializable { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" }, [], watch)?
                     open = true
                 }

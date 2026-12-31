@@ -21,7 +21,12 @@ pub fn explain(e: pg.Error, asked: str) -> str {
 }
 
 /// A message may carry what somebody typed: it must not begin a line of its own in the log.
-pub fn on_one_line(text: str) -> str { text.replace("\n", " ").replace("\r", " ") }
+pub fn on_one_line(text: str) -> str {
+    let out = ""
+    // Nor give orders to the terminal of who reads it.
+    for c in text.chars() { if c < 32 || (c >= 127 && c < 160) { out.push(" ") } else { std.text.push_char(mut out, c) } }
+    out
+}
 
 /// The part of `asked` around its character `position`, which counts from 1, on one line. From the start when there is none.
 fn place(asked: str, position: u64) -> str {

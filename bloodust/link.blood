@@ -252,7 +252,7 @@ fn Link.open(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble 
 
 fn Link.greet(mut l: Link, target: Target) fails { Trouble } {
     // A reply that takes longer than a request may wait is of no use: PostgreSQL stops working on it too.
-    let options = "${target.config.options} -c statement_timeout=${l.timeout_ms}"
+    let options = "${target.config.options} -c statement_timeout=${l.timeout_ms}${if l.held { " -c idle_in_transaction_session_timeout=60000" } else { "" }}"
     let out: Vec<u8> = Vec.new()
     pg.encode_startup(pg.StartupParams {
         user: target.config.user.clone(), database: target.config.database.clone(),

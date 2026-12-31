@@ -85,7 +85,17 @@ fn piece_of(req: http.Request, at: u64) -> Option<str> {
 /// The query string as a struct with `@derive(http.Query)`. 400 when it does not fit.
 pub fn Ctx.query<T: http.Query>(c: Ctx) -> T fails { Stop } {
     let text = std.text.from_utf8_slice(c.req.query()) ?? fail stop(400)
-    T.from_query(text) catch { e => fail .No { status: 400, why: "query: ${e.describe()}" } }
+    T.from_query(text) catch { e => fail .No { status: 400, why: misfit(e) } }
+}
+
+/// The field that does not fit, and never what the visitor wrote in it: that must not reach the log.
+fn misfit(e: http.QueryError) -> str {
+    match e {
+        .MissingField { name } => "the field '$name' is missing",
+        .DuplicateField { name } => "the field '$name' is there twice",
+        .InvalidField { name, .. } => "the field '$name' does not fit its type",
+        .MalformedQuery { .. } => "the query string is broken",
+    }
 }
 
 /// The fields of an HTML form, in order.
@@ -103,7 +113,7 @@ pub fn Ctx.field(c: Ctx, name: str) -> str {
 /// An HTML form as a struct with `@derive(http.Query)`. 400 when it does not fit.
 pub fn Ctx.form<T: http.Query>(c: Ctx) -> T fails { Stop } {
     let fields = c.fields()
-    T.from_query_pairs(fields) catch { e => fail .No { status: 400, why: "form: ${e.describe()}" } }
+    T.from_query_pairs(fields) catch { e => fail .No { status: 400, why: misfit(e) } }
 }
 
 /// A JSON body. 422 when it does not fit.
@@ -129,7 +139,7 @@ pub fn to(path: str) -> http.Response {
 pub fn Ctx.address(c: Ctx) -> str {
     let head = c.req.head().headers
     let bytes = c.req.rx.view_of()
-    let lines = std.text.from_utf8_slice(bytes[head.off.to_u64()..head.off.to_u64() + head.len.to_u64()]) ?? return ""
+    let lines = std.text.from_utf8_lossy(bytes[head.off.to_u64()..head.off.to_u64() + head.len.to_u64()])
     let last = ""
     // A proxy may add a line of its own under the one that the visitor wrote.
     for line in lines.split("\r\n") {

@@ -90,6 +90,7 @@ fn door(mut c: dust.Ctx) -> http.Response {
 fn enter(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     let name = c.field("name")
     // By name and address, or whoever knows a name could keep its owner out; and by address, for one who tries many names.
+    // Without a proxy in front the address is empty, and all count together.
     c.limit("enter ${c.address()} $name", 10, 60)?
     c.limit("from ${c.address()}", 60, 60)?
     c.limit("enter $name", 100, 60)?

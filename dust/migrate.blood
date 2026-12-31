@@ -7,9 +7,12 @@ bundle Dial = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.R
 /// that may run twice if the server dies in the middle.
 priv const ALONE: str = "-- alone"
 
+/// Those that `$$1` makes: `INDEX name ON`, with quotes or a schema or without.
 priv const BROKEN: str = """
-    SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-    WHERE NOT i.indisvalid AND position(lower(c.relname) IN lower($$1)) > 0
+    SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid,
+        lower(regexp_replace($$1, '[[:space:]]+', ' ', 'g')) AS step, lower(replace(c.relname, '"', '""')) AS name
+    WHERE NOT i.indisvalid AND (position(' ' || name || ' on ' IN step) > 0 OR position('.' || name || ' on ' IN step) > 0
+        OR position('"' || name || '" on ' IN step) > 0)
     """
 
 priv const OWN: str = """

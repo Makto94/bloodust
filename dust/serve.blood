@@ -163,7 +163,7 @@ fn note(c: Ctx, marks: [u64; 8], status: u16, why: str, rules: Rules) needs { st
     if rules.log == .Nothing || (rules.log == .Trouble && status < 500 && took < SLOW_NS && why.len() == 0) { return }
     // The path only: a query string may hold what a log must not.
     let path = std.text.from_utf8_slice(c.req.path()) ?? "?"
-    std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": $why" } else { "" }}")
+    std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": ${bloodust.on_one_line(why)}" } else { "" }}")
 }
 
 fn send_file(files: Vec<File>, req: http.Request) -> http.Response needs { Site } {

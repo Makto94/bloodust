@@ -97,6 +97,12 @@ pub fn serve(settings: Settings) needs { Site, System } fails { Wrong } {
     let database = database_of(settings)?
     let secret = if settings.secret.len() > 0 { settings.secret.clone() } else { std.sys.Env.var("SECRET") ?? "" }
     if settings.sessions && secret.len() < 32 { fail Wrong { what: "SECRET must hold at least 32 characters, such as those of `openssl rand -hex 32`" } }
+    for text in Site.statements() {
+        let word = text.trim().split(" ")[0].replace(";", "")
+        if ["begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release", "set"].any({ no => word.eq_ignore_ascii_case(no) }) {
+            fail Wrong { what: "`$text` cannot be one of the `statements`: a transaction begins with `c.hold()?`, a `return` saves it and `fail` undoes it" }
+        }
+    }
     if settings.session_days == 0 || settings.session_days > 400 { fail Wrong { what: "session_days must be from 1 to 400" } }
     let options = settings.engine.clone()
     options.port = number("PORT", options.port.to_u64(), 65_535)?.to_u16()

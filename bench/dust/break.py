@@ -38,6 +38,9 @@ for _ in range(120):
     if sql("select count(*) from dust_job") == "0": break
     time.sleep(.5)
 must("every job of a saved request is done", sql("select count(*) from dust_job") == "0"); must("and once, whatever connection died", {int(x) for x in sql("select id from done").split()} == moved and sql("select max(times) from done") == "1")
+[one.ask(f"/job/tick/{i}", "POST") for i in range(20)]; stop_at = time.time() + SECS
+while time.time() < stop_at: sql("select count(pg_terminate_backend(pid)) from pg_stat_activity where pid <> pg_backend_pid() and backend_type = 'client backend' and random() < .6"); time.sleep(.05)
+time.sleep(3); must("a job that repeats stays one", sql("select count(*), count(distinct input) from dust_job where name = 'tick'") == "20|20", sql("select max(id) from dust_job") + " jobs so far"); sql("delete from dust_job")
 got = collections.Counter(); [t.join() for t in crowd(60, lambda i: got.update([Client().ask(f"/sit/{i}", "POST")[0]]))]
 must("twenty seats, twenty people", sql("select count(*) from seat") == "20" and got[201] == 20 and set(got) <= {201, 409, 503}, str(dict(got)))
 must("an answer that is not here cannot be made up", [one.ask(f"/swallow/{i}", "POST")[0] for i in range(8)] == [201] * 5 + [409] * 3 and sql("select count(*) from seat") == "25")

@@ -17,6 +17,8 @@ layer Garden: Site {
         r.post("/half") { c => try half(mut c) }
         r.post("/taken") { c => try taken(mut c) }
         r.post("/limited") { c => try limited(mut c) }
+        r.get("/told") { c => .Ok(tell_it(mut c)) }
+        r.post("/long") { c => try long_key(mut c) }
         r.post("/form") { c => try form_of(mut c) }
         r.get("/address") { c => .Ok(http.Response.text(200, c.address())) }
         r.job("eat") { c => try eat_later(mut c) }
@@ -79,6 +81,16 @@ fn eat_later(mut c: Ctx) -> http.Response fails { Stop } {
     if c.run(EAT, [.Text(c.input.clone())])? == 0 { fail stop(404) }
     c.later_in(60, "eat", c.input.clone())
     done()
+}
+
+fn tell_it(mut c: Ctx) -> http.Response {
+    c.tell("hello")
+    http.Response.text(200, "told")
+}
+
+fn long_key(mut c: Ctx) -> http.Response fails { Stop } {
+    c.limit(std.text.repeat("k", 5000), 3, 60)?
+    http.Response.text(200, "in")
 }
 
 fn limited(mut c: Ctx) -> http.Response fails { Stop } {
@@ -217,5 +229,21 @@ test "the address is the one the nearest proxy wrote" {
         let from = "x-forwarded-for"
         assert Trial.get("/address").run().body == "" && Trial.get("/address").header(from, "6.6.6.6, 1.2.3.4").run().body == "1.2.3.4"
         assert Trial.get("/address").header(from, "6.6.6.6").header("X-Forwarded-For", "1.2.3.4").run().body == "1.2.3.4"
+    }
+}
+
+test "a message does not make a session longer" {
+    provide { Garden } {
+        assert (Trial.get("/told").knows("who", "7").run().header("set-cookie") ?? "").contains("Max-Age=1000;")
+        assert (Trial.get("/words/1").knows("who", "7").run().header("set-cookie") ?? "").contains("Max-Age=86400;")
+    }
+}
+
+test "a long key is shortened, and what a visitor wrote stays out of the log" {
+    provide { Garden } {
+        let end = Trial.post("/long", "").told(["hits"], [[.Some("1")]]).run()
+        assert end.status == 200 && end.asked[0].values[0] is .Text(key) && key.len() == 64
+        let bad = Trial.post("/form", "fruit=fig&count=4111%0Adust: false").run()
+        assert bad.status == 400 && bad.why == "the field 'count' does not fit its type"
     }
 }

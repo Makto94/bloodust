@@ -83,7 +83,7 @@ priv fn do_jobs_on(database: pg.Config, rules: Rules, watch: std.sync.Shared<std
 priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Site, Dial, std.sys.Stdio } fails { pg.Error } {
     let swept: u64 = 0
     let handled = all_jobs()
-    let _ = tell(mut conn, JOB_STATEMENT, [], watch)?
+    let _ = tell(mut conn, JOB_LIMITS, [], watch)?
     let done = std.sync.Shared.with_mutex<Seen, Vec<str>>(watch, |mut s: Seen| -> Vec<str> { s.done.clone() })
     for id in done { delete(mut conn, id, watch)? }
     while !std.tasks.scope_cancelled() {

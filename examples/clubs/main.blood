@@ -37,7 +37,7 @@ layer Clubs: bloodust.App needs { std.sys.Stdio } {
     fn inline(_req: http.Request) -> http.Response { http.Response.text(200, "GET /club/1") }
 }
 
-fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, tls.Tls, std.sys.Env, std.tasks.Tasks } fails { bloodust.Stopped } {
+fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, tls.Tls, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { bloodust.Stopped } {
     let database = pg.Config.from_url(std.sys.Env.var("DATABASE_URL") ?? "postgres://postgres@127.0.0.1/postgres") catch {
         _ => fail bloodust.Stopped { reason: "DATABASE_URL is not valid" }
     }

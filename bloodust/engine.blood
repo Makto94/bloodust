@@ -7,6 +7,8 @@ pub enum Next {
     Reply(http.Response),
     /// Answer when PostgreSQL has replied to what was asked with [[Questions.ask]].
     Wait,
+    /// Answer now. What a request that called [[Questions.hold]] wrote is rolled back; for the others it is like `Reply`.
+    Undo(http.Response),
 }
 
 /// An application. Its handlers run on the reactor threads and never wait, so they must not block.
@@ -29,7 +31,7 @@ pub shareable service App {
     fn inline(req: http.Request) -> http.Response;
 }
 
-/// 503 for what may work in a moment, 504 for what took too long, 409 when somebody already has it (SQLSTATE 23505
+/// 503 for what may work in a moment (also SQLSTATE 40001 and 40P01), 504 for what took too long, 409 when somebody already has it (SQLSTATE 23505
 /// unique, 23P01 exclusion), 400 for a value PostgreSQL or another constraint refused (classes 22 and 23), 500
 /// otherwise. The body never carries the database's words.
 pub fn plain_failure(failure: Failure) -> http.Response {
@@ -40,6 +42,8 @@ pub fn plain_failure(failure: Failure) -> http.Response {
         .Refused { code, .. } => {
             if code == "23505" || code == "23P01" { 409 }
             else if code.starts_with("22") || code.starts_with("23") { 400 }
+            // Two transactions met, and this one gave way: the same request may work in a moment.
+            else if code == "40001" || code == "40P01" { 503 }
             else if code == "57014" { 504 } else { 500 }
         }
     })
@@ -65,6 +69,9 @@ pub struct Options {
     pub port: u16 = 8080,
     /// Threads, each with its own HTTP loop and database connections. One per core you give it.
     pub reactors: u64 = 1,
+    /// Processes, each with `reactors` threads, for [[serve]] only. 0 serves from this one. In Blood a bug such as an
+    /// index out of range ends its process: with 2 or more the others go on while a new one takes its place.
+    pub workers: u64 = 0,
     /// PostgreSQL connections per reactor. One is fastest when every query is short; a slow query delays only the
     /// requests behind it on the same connection, so add some when queries differ.
     pub links: u64 = 2,
@@ -73,6 +80,9 @@ pub struct Options {
     /// Extra connections per reactor for the requests that call [[Questions.take_your_time]], and their own limit.
     pub slow_links: u64 = 0,
     pub slow_timeout_ms: u64 = 30_000,
+    /// Extra connections per reactor for the requests that call [[Questions.hold]]: how many transactions one reactor
+    /// may have open at once. The others wait in line, as long as `timeout_ms`.
+    pub held_links: u64 = 0,
     /// How long a connection may take to be ready.
     pub connect_ms: u64 = 2000,
     /// Requests that may wait at once on one reactor; past this they get 503.
@@ -92,8 +102,9 @@ pub struct Options {
 
 /// What is wrong with these options, if anything: found at start, not by the first request that meets it.
 fn Options.problem(o: Options) -> Option<str> {
+    if o.workers > 256 { return .Some("workers must be at most 256") }
     if o.reactors == 0 || o.links == 0 { return .Some("reactors and links must be at least 1") }
-    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 { return .Some("reactors, links and slow_links must be at most 1024") }
+    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 || o.held_links > 1024 { return .Some("reactors, links, slow_links and held_links must be at most 1024") }
     // PostgreSQL's own limit for `statement_timeout`, where 0 would mean no limit at all.
     for ms in [o.timeout_ms, o.slow_timeout_ms, o.connect_ms] {
         if ms == 0 || ms > 2_147_483_647 { return .Some("timeout_ms, slow_timeout_ms and connect_ms must be from 1 to 2147483647") }
@@ -110,8 +121,19 @@ pub bundle System = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std
 
 /// Serves until the process is told to stop (SIGTERM, as a deploy or `docker stop` sends, or Ctrl-C), then ends like
 /// [[serve_until]]. Call it before anything that starts threads: they would take the signal first.
-pub fn serve(move database: pg.Config, options: Options) needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
+///
+/// With `options.workers` this process serves nothing: it starts that many copies of the program, with the same
+/// arguments and environment, and keeps them alive. What `main` does before this call happens in each of them.
+pub fn serve(move database: pg.Config, options: Options)
+    needs { App, System, std.sys.Env, std.sys.Process, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
+    if options.problem() is .Some(reason) { fail Stopped { reason } }
     let watcher = std.sys.Signals.open([.Term, .Int]) catch { e => fail Stopped { reason: "cannot watch signals: ${std.text.show(e.kind)}" } }
+    if options.workers > 0 && !is_worker() {
+        let led = try lead(options, watcher)
+        watcher.close() ?? ()
+        return led?
+    }
+    let leash = Leash.new()
     let stop = std.sync.WaitFlag.new()
     defer stop.close()
     let ended = std.sync.WaitFlag.new()
@@ -122,11 +144,12 @@ pub fn serve(move database: pg.Config, options: Options) needs { App, System, st
             try serve_until(database.clone(), options, stop)
         }
         while !ended.is_set() {
-            let told = std.sys.Signals.wait(watcher, .Some(200_000_000)) ?? .None
-            if told is .Some(_) { stop.notify_all() }
+            let told = std.sys.Signals.wait(watcher, .Some(LOOK_MS * 1_000_000)) ?? .None
+            if told is .Some(_) || leash.is_loose() { stop.notify_all() }
         }
         serving.join_ok()
     }
+    leash.close()
     watcher.close() ?? ()
     outcome?
 }
@@ -181,7 +204,7 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     let dialer = Dialer.new(shard.links.len())
     defer dialer.close()
     scope {
-        let dialing = fork { dial_all(target, options.roots_pem, dialer, options.links + options.slow_links) }
+        let dialing = fork { dial_all(target, options.roots_pem, dialer, options.links + options.slow_links + options.held_links) }
         let outcome = try run_loop(move shard, target, options, dialer, stop, over)
         std.tasks.Task.cancel(move dialing)
         outcome?
@@ -204,7 +227,7 @@ priv fn run_loop(move shard: Shard, target: Target, options: Options, dialer: Di
     needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
     shard.links[0].open_first(target, dialer, mut shard.questions)?
     let settings = http.ServerConfig {
-        addr: options.addr, port: options.port, reuseport: options.reactors > 1, max_conns: options.max_conns, config: options.http,
+        addr: options.addr, port: options.port, reuseport: options.reactors > 1 || options.workers > 0, max_conns: options.max_conns, config: options.http,
         drain_ms: options.drain_ms,
     }
     let pace = Pace {

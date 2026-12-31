@@ -46,6 +46,8 @@ fn Target.is_dialed(t: Target) -> bool { t.path.len() > 0 || t.secure != .Never 
 struct Link {
     /// How long a request may wait on this link.
     timeout_ms: u64,
+    /// Carries one request at a time, in a transaction: see `hold.blood`.
+    held: bool,
     fd: i32,
     phase: Phase,
     retry_at: u64,
@@ -68,22 +70,25 @@ struct Link {
     leaving: bool,
     owed: u64,
     later: std.bytes.Bytes,
+    /// On a held link: the answer that waits for the `COMMIT`.
+    kept: Option<http.Response>,
     /// Why the last connection ended, and what the application was told about it.
     trouble: str,
     told: str,
 }
 
-fn Link.new(timeout_ms: u64) -> Link {
+fn Link.new(timeout_ms: u64, held: bool) -> Link {
     Link {
-        timeout_ms, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
+        timeout_ms, held, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
-        lost: 0, timed_out: false, leaving: false, owed: 0, later: std.bytes.Bytes.new(), trouble: "", told: "",
+        lost: 0, timed_out: false, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, trouble: "", told: "",
     }
 }
 
 /// Gives up on every entry. Their questions go with them: one that left later would be answered to somebody else.
 fn Link.lose_all(mut l: Link) {
     l.lost = l.entries.len()
+    l.kept = .None
     l.timed_out = false
     l.ask.clear()
     l.ask_at = 0
@@ -476,5 +481,5 @@ fn Link.read_oldest(mut l: Link) -> Reading {
     let .Some(oldest) = l.entries.front() else { return .NotYet }
     if l.phase != .Ready { return .NotYet }
     if oldest.edition != l.edition { return .Broken }
-    l.answers.read_on(oldest.asked)
+    l.answers.read_on(oldest.asked, l.held)
 }

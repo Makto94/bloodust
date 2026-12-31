@@ -1,0 +1,199 @@
+/// Held requests: every round of one request on a connection of its own, inside one transaction.
+///
+/// The other links carry many requests at once and end a transaction at every `Sync`. A held link carries one request
+/// from `BEGIN` to `COMMIT`; who comes meanwhile waits in a line shared by all of them. The client hears nothing before
+/// PostgreSQL has confirmed the `COMMIT`.
+namespace bloodust
+
+/// Marks that stand among the statements of an entry for what the engine asks by itself.
+const OPENING: u32 = 0xffff_fffe
+const COMMITTING: u32 = 0xffff_fffd
+const UNDOING: u32 = 0xffff_fffc
+
+/// How a request wants its rounds.
+@derive(Copy, Eq, Show)
+enum Hold { No, Plain, Serializable }
+
+/// Keeps one connection for this request until it is answered: what [[App.ask]] and every [[App.answer]] ask is one
+/// transaction. It can read, decide and write, with `select ... for update` where two requests may meet.
+/// [[Next.Reply]] commits, and is sent once PostgreSQL has confirmed; [[Next.Undo]] rolls back; a refused question
+/// rolls back and goes to [[App.failed]]. It needs [[Options.held_links]], and counts in [[App.ask]] only.
+pub fn Questions.hold(mut q: Questions) { q.held = .Plain }
+
+/// Like [[Questions.hold]], in a `SERIALIZABLE` transaction. PostgreSQL may refuse one with SQLSTATE 40001, even at the
+/// end: nothing was written, and the client may try again.
+pub fn Questions.hold_serializable(mut q: Questions) { q.held = .Serializable }
+
+/// A request in line for a connection of its own. Nothing of it has left.
+struct Held { conn: http.ConnId, call: Call, asked: Vec<u32>, bytes: std.bytes.Bytes, hold: Hold, edition: u64, due: u64 }
+
+/// Parse, Bind and Execute without a name or parameters: only for what the engine asks by itself.
+fn push_command(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('P')
+    out.push_u32_be((text.len() + 8).to_u32())
+    out.push_byte(0)
+    out.push_str(text)
+    out.push_str("\0\0\0")
+    out.push_str("B\0\0\0\x0c\0\0\0\0\0\0\0\0")
+    out.push_str("E\0\0\0\t\0\0\0\0\0")
+}
+
+/// Whether link `at` is one of those that carry one request at a time.
+fn Shard.is_held(s: Shard, at: u64) -> bool { at >= s.held_from }
+
+/// Puts a request that asked to be held in line.
+fn Shard.line_up(mut s: Shard, conn: http.ConnId, route: u32, now: u64) {
+    let due = now + (s.links[s.held_from].timeout_ms + GRACE_MS) * 1_000_000
+    s.line.push_back(Held {
+        conn, due, hold: s.questions.held, edition: s.questions.edition, asked: std.mem.take(mut s.questions.asked),
+        bytes: std.mem.replace(mut s.questions.bytes, std.bytes.Bytes.with_capacity(1024)),
+        call: Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) },
+    })
+    s.waiting += 1
+}
+
+/// Gives the free held links to whoever is first in line, and sends away who waited too long.
+fn Shard.start_held(mut s: Shard, now: u64) -> bool needs { App } {
+    let moved = false
+    let away = s.held_are_away(now)
+    while s.line.front() is .Some(first) {
+        let hopeless = away || first.due <= now || first.edition != s.questions.edition
+        let free: Option<u64> = if hopeless { .None } else { s.free_held() }
+        if !hopeless && free is .None { break }
+        let .Some(held) = s.line.pop_front() else { break }
+        moved = true
+        if free is .Some(at) { s.links[at].begin(move held, now) } else {
+            s.waiting -= 1
+            s.reply(held.conn, App.failed(held.call, .Busy))
+        }
+    }
+    moved
+}
+
+/// Whether PostgreSQL has just refused every held link: like on the other links, nobody waits for the next try.
+priv fn Shard.held_are_away(s: Shard, now: u64) -> bool {
+    for at in s.held_from..s.links.len() { if s.links[at].phase != .Down || now >= s.links[at].retry_at { return false } }
+    true
+}
+
+fn Shard.free_held(s: Shard) -> Option<u64> {
+    for at in s.held_from..s.links.len() {
+        if s.links[at].phase == .Ready && !s.links[at].leaving && s.links[at].entries.len() == 0 && s.links[at].edition == s.questions.edition { return .Some(at) }
+    }
+    .None
+}
+
+fn Link.begin(mut l: Link, move held: Held, now: u64) {
+    push_command(mut l.ask, if held.hold == .Serializable { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" })
+    l.ask.push_bytes(held.bytes.view_of())
+    let asked: Vec<u32> = [OPENING]
+    for index in held.asked { asked.push(index) }
+    let Held { conn, call, edition, .. } = move held
+    l.stand(Entry { conn, call: move call, asked: move asked, due: l.limit(now), edition })
+}
+
+fn Link.limit(l: Link, now: u64) -> u64 { now + (l.timeout_ms + GRACE_MS) * 1_000_000 }
+
+/// Closes what was pushed with a `Sync` and waits for its reply.
+priv fn Link.stand(mut l: Link, move entry: Entry) {
+    l.ask.push_str("S\0\0\0\x04")
+    l.entries.push_back(move entry)
+}
+
+/// Asks for the end of the transaction. The edition is the link's own: these replies have no columns.
+priv fn Link.finish(mut l: Link, conn: http.ConnId, move call: Call, how: u32, now: u64) {
+    push_command(mut l.ask, if how == COMMITTING { "COMMIT" } else { "ROLLBACK" })
+    l.stand(Entry { conn, call: move call, asked: [how], due: l.limit(now), edition: l.edition })
+}
+
+/// Settles what held link `at` has heard. One request, so at most one entry at a time.
+fn Shard.settle_held(mut s: Shard, at: u64, now: u64) -> u64 needs { App, std.sys.Net } {
+    let settled: u64 = 0
+    while s.links[at].entries.len() > 0 {
+        let gone = s.links[at].lost > 0
+        if !gone {
+            match s.links[at].read_oldest() {
+                .NotYet => break,
+                .Broken => {
+                    s.links[at].trouble = "PostgreSQL answered out of turn, or a statement ended the transaction it was in"
+                    s.links[at].hang_up(now)
+                    continue
+                }
+                .Whole => {}
+            }
+        }
+        let .Some(entry) = s.links[at].entries.pop_front() else { break }
+        let Entry { conn, call, asked, .. } = move entry
+        let kept = s.links[at].kept.take()
+        let stage = asked[0]
+        s.waiting -= 1
+        settled += 1
+        if gone {
+            s.links[at].lost -= 1
+            // Who undoes was answered already, and a connection that ends undoes by itself.
+            if stage != UNDOING { s.reply(conn, App.failed(call, if s.links[at].timed_out { .TimedOut } else { .Lost })) }
+        } else if s.links[at].answers.refused is .Some(failure) {
+            let outdated = s.links[at].answers.outdated
+            let open = s.links[at].answers.open
+            let failed: Option<http.Response> = if stage == UNDOING { .None } else { .Some(App.failed(call, failure)) }
+            s.links[at].answers.forget()
+            if move failed is .Some(response) { s.reply(conn, move response) }
+            if outdated || stage == UNDOING { s.links[at].leave("a table changed: its statements are prepared again", now) }
+            else if open { s.undo(at, conn, move call, now) }
+        } else if stage == COMMITTING || stage == UNDOING {
+            s.links[at].answers.forget()
+            if move kept is .Some(response) { s.reply(conn, move response) }
+        } else {
+            let next = App.answer(call, s.links[at].answers, mut s.questions)
+            s.links[at].answers.forget()
+            s.follow_held(at, conn, call.route, move next, now)
+        }
+        // It could not leave in the middle of a transaction.
+        if s.links[at].phase == .Ready && s.links[at].entries.len() == 0 && s.links[at].edition != s.questions.edition { s.links[at].leave("", now) }
+    }
+    if s.links[at].has_stray_reply() {
+        s.links[at].trouble = "PostgreSQL answered out of turn"
+        s.links[at].hang_up(now)
+    }
+    settled
+}
+
+priv fn Shard.undo(mut s: Shard, at: u64, conn: http.ConnId, move call: Call, now: u64) {
+    s.links[at].finish(conn, move call, UNDOING, now)
+    s.waiting += 1
+}
+
+/// Goes on with a transaction, or ends it.
+priv fn Shard.follow_held(mut s: Shard, at: u64, conn: http.ConnId, route: u32, move next: Next, now: u64) needs { App } {
+    let call = Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) }
+    match move next {
+        .Reply(response) => {
+            // Not said yet: PostgreSQL may still refuse, for a constraint that waits for the end.
+            s.links[at].kept = .Some(move response)
+            s.links[at].finish(conn, move call, COMMITTING, now)
+            s.waiting += 1
+        }
+        .Undo(response) => {
+            s.reply(conn, move response)
+            s.undo(at, conn, move call, now)
+        }
+        .Wait => {
+            let trouble: Option<Failure> =
+                if s.questions.count() == 0 || s.questions.misasked() { .Some(.Misasked) }
+                // Written for tables that changed after this transaction began.
+                else if s.questions.edition != s.links[at].edition { .Some(.Busy) }
+                else { .None }
+            if trouble is .Some(failure) {
+                s.reply(conn, App.failed(call, failure))
+                s.undo(at, conn, move call, now)
+            } else {
+                s.links[at].ask.push_bytes(s.questions.bytes.view_of())
+                s.links[at].stand(Entry {
+                    conn, call: move call, asked: std.mem.take(mut s.questions.asked), due: s.links[at].limit(now), edition: s.questions.edition,
+                })
+                s.waiting += 1
+            }
+        }
+    }
+    s.questions.reset()
+}

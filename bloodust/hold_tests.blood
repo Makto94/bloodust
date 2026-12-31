@@ -1,0 +1,130 @@
+/// Held requests: one at a time on a link, never answered before the end, never outside their transaction.
+namespace bloodust
+
+/// A layer that replies to every answer, so each request is one round.
+layer Quick: App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn statements() -> Vec<str> { [] }
+    fn ask(_req: http.Request, mut _q: Questions) -> Next { .Wait }
+    fn answer(call: Call, rows: Answers, mut _q: Questions) -> Next {
+        if rows.parts() != 1 || rows.count(0) != 1 { return .Undo(http.Response.status(500)) }
+        if call.route == 9 { .Undo(http.Response.status(402)) } else { .Reply(http.Response.status(201)) }
+    }
+    fn failed(_call: Call, failure: Failure) -> http.Response { plain_failure(failure) }
+    fn trouble(_what: str) {}
+    fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+/// A shard whose only held link is ready, with one request of `route` in it.
+fn holding(route: u32) -> Shard needs { App } {
+    let s = Shard.new(Options { links: 1, held_links: 1 })
+    s.questions = asking(1)
+    s.links[1].phase = .Ready
+    s.links[1].edition = 1
+    s.links[1].answers.known = s.questions.known.clone()
+    s.questions.hold()
+    s.follow(http.RequestMeta {}.conn_id, route, .None, .Wait, PACE, 1)
+    let _ = s.start_held(1)
+    s
+}
+
+/// What PostgreSQL answers to a command of ours, and then to a question with one row.
+fn hears(mut s: Shard, tag: str, row: bool, status: [u8]) {
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, '1', b"")
+    frame(mut wire, '2', b"")
+    frame(mut wire, 'C', "$tag\0")
+    if row {
+        frame(mut wire, '2', b"")
+        frame(mut wire, 'D', b"\0\x01\0\0\0\x04\0\0\0\x07")
+        frame(mut wire, 'C', b"SELECT 1\0")
+    }
+    frame(mut wire, 'Z', status)
+    s.links[1].answers.data.push_bytes(wire.view_of())
+}
+
+test "a held request is answered only when its commit is confirmed" {
+    provide { std.sys.Net.Live, Quick } {
+        let s = holding(1)
+        assert s.line.len() == 0 && s.links[1].entries.len() == 1 && s.links[0].entries.len() == 0
+        hears(mut s, "BEGIN", true, b"T")
+        assert s.settle_held(1, 2) == 1
+        assert s.ready.len() == 0 && s.waiting == 1 && s.links[1].entries.len() == 1
+        hears(mut s, "COMMIT", false, b"I")
+        assert s.settle_held(1, 3) == 1
+        assert s.last_status() == 201 && s.waiting == 0 && s.links[1].phase == .Ready
+    }
+}
+
+test "a commit that did not happen is never told as done" {
+    provide { std.sys.Net.Live, Quick } {
+        // PostgreSQL says ROLLBACK to the COMMIT of a transaction that had failed.
+        let turned = holding(1)
+        hears(mut turned, "BEGIN", true, b"T")
+        let _ = turned.settle_held(1, 2)
+        hears(mut turned, "ROLLBACK", false, b"I")
+        let _ = turned.settle_held(1, 3)
+        assert turned.ready.len() == 1 && turned.last_status() == 503 && turned.waiting == 0
+        // The connection ends before the confirmation.
+        let cut = holding(1)
+        hears(mut cut, "BEGIN", true, b"T")
+        let _ = cut.settle_held(1, 2)
+        cut.links[1].hang_up(3)
+        let _ = cut.settle_held(1, 3)
+        assert cut.ready.len() == 1 && cut.last_status() == 503 && cut.links[1].kept is .None
+    }
+}
+
+test "undo answers at once, and the link is free only after the rollback" {
+    provide { std.sys.Net.Live, Quick } {
+        let s = holding(9)
+        hears(mut s, "BEGIN", true, b"T")
+        let _ = s.settle_held(1, 2)
+        assert s.last_status() == 402 && s.waiting == 1 && s.free_held() is .None
+        hears(mut s, "ROLLBACK", false, b"I")
+        let _ = s.settle_held(1, 3)
+        assert s.ready.len() == 1 && s.waiting == 0 && s.free_held() is .Some(1)
+    }
+}
+
+test "a statement that ends the transaction by itself ends the connection" {
+    provide { std.sys.Net.Live, Quick } {
+        let s = holding(1)
+        hears(mut s, "BEGIN", true, b"I")
+        let _ = s.settle_held(1, 2)
+        assert s.last_status() == 503 && s.links[1].phase == .Down && s.waiting == 0
+    }
+}
+
+test "the line for a held link is not endless" {
+    provide { std.sys.Net.Live, Quick } {
+        let s = holding(1)
+        for _ in 0..2 {
+            s.questions.ask(0, [.Int(2)])
+            s.questions.hold()
+            s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1)
+        }
+        assert s.line.len() == 2 && s.waiting == 3 && !s.start_held(2)
+        // One waited too long; for the other a table changed.
+        let .Some(last) = s.line.pop_back() else { return }
+        last.due = std.u64.MAX
+        last.edition = 7
+        s.line.push_back(move last)
+        assert s.start_held(60_000_000_000) && s.line.len() == 0 && s.ready.len() == 2 && s.last_status() == 503 && s.waiting == 1
+    }
+}
+
+test "a request can be held only where there are links for it, and from its first round" {
+    provide { Mute } {
+        let s = Shard.new(Options { links: 1 })
+        s.questions = asking(1)
+        s.questions.hold()
+        s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1)
+        assert s.last_status() == 500 && s.waiting == 0
+        let late = Shard.new(Options { links: 1, held_links: 1 })
+        late.questions = asking(1)
+        late.questions.hold()
+        late.follow(http.RequestMeta {}.conn_id, 1, .Some(0), .Wait, PACE, 1)
+        assert late.last_status() == 500 && late.waiting == 0
+    }
+}

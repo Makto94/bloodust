@@ -13,12 +13,17 @@ const TWICE: u32 = 13
 const ROWS: u32 = 14
 const SHAPE: u32 = 15
 const WRITE: u32 = 16
+/// Moves money in three rounds of one transaction: takes it, looks at what is left, gives it.
+const PAY: u32 = 17
+/// A bug on purpose: it ends the process.
+const TRAP: u32 = 18
 
 layer Twin: bloodust.App needs { std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/hello/{name}", HELLO)?
         b.add(.Post, "/body", BODY)?
         b.add(.Get, "/bye", BYE)?
+        b.add(.Get, "/trap", TRAP)?
         b.add(.Get, "/big/{size}", BIG)?
         b.add(.Get, "/odd/{status}", ODD)?
         bloodust.on(mut b, .Get, "/ask/{text}", ASK)?
@@ -28,12 +33,16 @@ layer Twin: bloodust.App needs { std.sys.Stdio } {
         bloodust.on(mut b, .Get, "/rows/{n}", ROWS)?
         bloodust.on(mut b, .Get, "/shape", SHAPE)?
         bloodust.on(mut b, .Post, "/write/{n}", WRITE)?
+        bloodust.on(mut b, .Post, "/pay/{n}", PAY)?
     }
     fn statements() -> Vec<str> {
         [
             "select $$1::text", "select $$1::text, pg_sleep($$2::int / 1000.0)", "select $$1::int + 1",
             "select $$1::text || repeat('x', 80) from generate_series(1, 700)", "select v from twin_shape where id = 1",
             "insert into twin_written values ($$1)",
+            "select id, amount from twin_money where id in ($$1, $$2) order by id for update",
+            "update twin_money set amount = amount + $$2 where id = $$1 returning amount",
+            "insert into twin_moves values ($$1)", "select 1 / $$1::int",
         ]
     }
     fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
@@ -44,6 +53,12 @@ layer Twin: bloodust.App needs { std.sys.Stdio } {
             SHAPE => q.ask(4, []),
             ROWS => q.ask(3, [.Text(req.param(0) ?? "")]),
             WRITE => q.ask(5, [.Int(number(req) ?? return .Reply(http.Response.status(400)))]),
+            PAY => {
+                let n = number(req) ?? return .Reply(http.Response.status(400))
+                if n % 4 == 0 { q.hold_serializable() } else { q.hold() }
+                q.ask(6, [.Int(giver(n)), .Int(taker(n))])
+                q.remember(0, "$n")
+            }
             _ => q.ask(2, [.Int(number(req) ?? return .Reply(http.Response.status(400)))]),
         }
         .Wait
@@ -54,17 +69,24 @@ layer Twin: bloodust.App needs { std.sys.Stdio } {
             q.remember(1, "")
             return .Wait
         }
+        if call.route == PAY { return pay(call, rows, mut q) }
         if call.route == WRITE { return .Reply(http.Response.text(201, "${rows.changed(0)}")) }
         let page: str = ""
         for i in 0..rows.count(0) { page.push(rows.text(0, i, 0) ?? "null") }
         .Reply(http.Response.text(200, page))
     }
-    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response { bloodust.plain_failure(failure) }
+    fn failed(_call: bloodust.Call, failure: bloodust.Failure) -> http.Response {
+        bloodust.plain_failure(failure).with_header("X-Why", if failure is .Refused { code, .. } { code.clone() } else { std.text.show(failure) })
+    }
     fn trouble(what: str) { std.sys.Stdio.eprintln("twins: $what") }
     fn inline(req: http.Request) -> http.Response {
         match req.route_id() {
             HELLO => http.Response.text(200, "${req.param(0) ?? ""}|${text_of(req.query())}|${req.header("x-mark") ?? "-"}|${req.route_pattern() ?? "none"}"),
             BODY => http.Response.text(201, text_of(req.body_bytes())),
+            TRAP => {
+                let none: Vec<u8> = []
+                http.Response.status(none[req.head.target.len.to_u64()].to_u16())
+            }
             BYE => http.Response.text(200, "bye").with_header("Connection", "close"),
             BIG => {
                 let size = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.status(400)
@@ -73,6 +95,33 @@ layer Twin: bloodust.App needs { std.sys.Stdio } {
             _ => http.Response.status((std.num.parse_u64(req.param(0) ?? "") ?? 500).to_u16()),
         }
     }
+}
+
+/// Two different accounts out of eight, always the same for one `n`.
+fn giver(n: i64) -> i64 { n % 8 + 1 }
+fn taker(n: i64) -> i64 { (n % 8 + 1 + n / 8 % 7) % 8 + 1 }
+
+fn pay(call: bloodust.Call, rows: bloodust.Answers, mut q: bloodust.Questions) -> bloodust.Next {
+    let n = std.num.parse_i64(call.carry) ?? 0
+    let amount = n % 97 + 1
+    match call.step {
+        0 => {
+            if rows.count(0) != 2 { return .Undo(http.Response.status(500)) }
+            q.ask(7, [.Int(giver(n)), .Int(0 - amount)])
+            q.ask(8, [.Int(n)])
+            // PostgreSQL finds the second only at the end, and refuses the `COMMIT`.
+            if n % 10 == 7 { q.ask(8, [.Int(n)]) }
+        }
+        1 => {
+            // Already written, and taken back.
+            if (rows.int(0, 0, 0) ?? -1) < 0 { return .Undo(http.Response.status(402)) }
+            if n % 10 == 5 { q.ask(9, [.Int(0)]) }
+            q.ask(7, [.Int(taker(n)), .Int(amount)])
+        }
+        _ => return .Reply(http.Response.text(201, "$n")),
+    }
+    q.remember(call.step + 1, call.carry.clone())
+    .Wait
 }
 
 fn number(req: http.Request) -> Option<i64> {
@@ -101,8 +150,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         database.application_name = "twins"
     }
     let options = bloodust.Options {
-        roots_pem: std.sys.Env.var("ROOTS_PEM") ?? "", links: env_u64("LINKS", 2),
-        port: 8080, reactors: env_u64("REACTORS", 1), timeout_ms: 3000, max_conns: env_u64("MAX_CONNS", 20_000), drain_ms: 3000,
+        roots_pem: std.sys.Env.var("ROOTS_PEM") ?? "", links: env_u64("LINKS", 2), held_links: env_u64("HELD", 2),
+        port: 8080, reactors: env_u64("REACTORS", 1), workers: env_u64("WORKERS", 0), timeout_ms: 3000, max_conns: env_u64("MAX_CONNS", 20_000), drain_ms: 3000,
         front: if env_u64("LEAN", 0) == 1 { .Lean } else { .Standard },
         http: http.Config { idle_ms: env_u64("IDLE_MS", 60_000), write_ms: env_u64("WRITE_MS", 30_000), max_body: 200_000 },
     }

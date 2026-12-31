@@ -12,7 +12,7 @@ fn here() -> Target {
 }
 
 test "requests given up while PostgreSQL is away take their questions with them" {
-    let l = Link.new(1000)
+    let l = Link.new(1000, false)
     l.retry_at = 100
     let q = asking(1)
     l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
@@ -26,7 +26,7 @@ test "requests given up while PostgreSQL is away take their questions with them"
 }
 
 test "a reply without a request is noticed, a notice is not" {
-    let l = Link.new(1000)
+    let l = Link.new(1000, false)
     l.phase = .Ready
     l.answers.data.push_bytes(b"N\0\0\0\x04")
     assert !l.has_stray_reply()
@@ -39,7 +39,7 @@ test "a reply without a request is noticed, a notice is not" {
 }
 
 test "a server that skips its proof of the password is refused" {
-    let l = Link.new(1000)
+    let l = Link.new(1000, false)
     provide { std.sys.Random.Live, crypto.Unaudited } {
         let (client, _) = pg.ScramClient.client_first("nonce")?
         l.scram = .Some(move client)
@@ -71,7 +71,7 @@ test "a link that is down does not attract requests, and slow ones stay apart" {
 }
 
 test "a steady load gives back the questions that have left, and only those" {
-    let l = Link.new(1000)
+    let l = Link.new(1000, false)
     let q = asking(1)
     l.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
     let one = l.ask.len()
@@ -202,7 +202,7 @@ fn Shard.last_status(s: Shard) -> u64 {
 }
 
 test "an answer to an older edition is never read" {
-    let l = Link.new(1000)
+    let l = Link.new(1000, false)
     l.phase = .Ready
     l.edition = 2
     let q = asking(1)
@@ -307,7 +307,7 @@ test "an answer larger than max_answer ends the connection" {
 }
 
 test "a short parameter description is refused" {
-    let l = Link.new(1000)
+    let l = Link.new(1000, false)
     let q = asking(1)
     l.answers.data.push_bytes(b"t\0\0\0\x06\0\x05")
     provide { std.sys.Random.Live, crypto.Unaudited } {

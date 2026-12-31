@@ -10,7 +10,7 @@ pub enum Failure {
     Lost,
     /// No reply within `Options.timeout_ms`. A write may have happened.
     TimedOut,
-    /// Too many requests are already waiting; nothing was asked.
+    /// Too many requests are already waiting, or a table changed under a held one: nothing was written.
     Busy,
     /// The handler asked for a statement that does not exist, with the wrong number of values, or asked nothing.
     Misasked,
@@ -34,6 +34,8 @@ pub struct Answers {
     refused: Option<Failure>,
     /// PostgreSQL refused a statement because its table changed: only a new connection prepares it again.
     outdated: bool,
+    /// A transaction was open when PostgreSQL ended this reply.
+    open: bool,
 }
 
 /// The room a buffer starts with, and what it keeps after an answer that needed more.
@@ -41,7 +43,7 @@ priv const ROOM: u64 = 65_536
 priv const ROOM_MAX: u64 = 1_048_576
 
 fn Answers.new() -> Answers {
-    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(ROOM), from: 0, next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
+    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(ROOM), from: 0, next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false, open: false }
 }
 
 /// How many questions were answered: as many as were asked.
@@ -119,7 +121,9 @@ pub fn Answers.float(a: Answers, part: u64, row: u64, column: u64) -> Option<f64
 enum Reading { NotYet, Whole, Broken }
 
 /// Reads on from where it stopped until `ReadyForQuery`. `asked` are the statements the oldest request asked.
-fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
+/// `held` says that they belong to a transaction of their own: then `ReadyForQuery` must still find it open, until its end.
+fn Answers.read_on(mut a: Answers, asked: [u32], held: bool) -> Reading {
+    let inside = held && asked[0] != COMMITTING && asked[0] != UNDOING
     loop {
         let start = a.next
         let have = a.data.len()
@@ -140,6 +144,8 @@ fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
             }
             'C' => {
                 if a.parts.len() == 0 { return .Broken }
+                // `COMMIT` in a transaction that failed says `ROLLBACK`.
+                if held && asked[0] == COMMITTING && data[start + 5..end] != std.bytes.of_str("COMMIT\0").view_of() { return .Broken }
                 let last = a.parts.len() - 1
                 a.parts[last].changed = last_number(data[start + 5..end])
             }
@@ -151,10 +157,17 @@ fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
             }
             'Z' => {
                 a.next = end
-                // A statement that opens a transaction would leave the next requests inside it.
-                if size != 5 || data[start + 5] != 'I' { return .Broken }
-                return if a.refused is .None && a.parts.len() != asked.len() { .Broken } else { .Whole }
+                if size != 5 { return .Broken }
+                a.open = data[start + 5] != 'I'
+                if a.refused is .None && a.parts.len() != asked.len() { return .Broken }
+                // A statement that opens a transaction would leave the next requests inside it, and one that closes it
+                // would take a held request out of its own.
+                if a.refused is .None && a.open != inside { return .Broken }
+                if a.open && !held { return .Broken }
+                if held && a.refused is .None && asked[0] == OPENING { a.parts = a.parts.slice(1, a.parts.len()) }
+                return .Whole
             }
+            '1' if held => {}
             'I' | 'N' | 'S' | 'A' | 'n' | '3' => {}
             _ => return .Broken,
         }
@@ -181,6 +194,7 @@ fn Answers.forget(mut a: Answers) {
     a.parts.clear()
     a.refused = .None
     a.outdated = false
+    a.open = false
     a.from = a.next
     if a.next == a.data.len() { a.empty() }
 }

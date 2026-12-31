@@ -36,7 +36,7 @@ pub fn kind_of(oid: u32) -> Kind {
 }
 
 /// The questions of one request. They leave together behind one `Sync`, so they succeed or fail as one
-/// implicit transaction.
+/// implicit transaction. For one that lasts over several rounds see [[Questions.hold]].
 pub struct Questions {
     known: Vec<Statement>,
     /// Grows each time `known` changes. A question may only leave on a link that learned the same edition.
@@ -46,10 +46,11 @@ pub struct Questions {
     step: u32,
     carry: str,
     slow: bool,
+    held: Hold,
 }
 
 pub fn Questions.new(known: Vec<Statement>) -> Questions {
-    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false }
+    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No }
 }
 
 /// How many questions have been asked since the last request.
@@ -122,6 +123,7 @@ fn Questions.reset(mut q: Questions) {
     q.step = 0
     q.carry = ""
     q.slow = false
+    q.held = .No
 }
 
 priv fn in_binary(oid: u32, value: Value) -> bool {
@@ -188,5 +190,5 @@ priv fn close_frame(mut out: std.bytes.Bytes, at: u64) {
 
 /// A stand-in that owns no memory.
 fn Questions.empty() -> Questions {
-    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false }
+    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No }
 }

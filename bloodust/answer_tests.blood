@@ -59,14 +59,14 @@ test "a reply reads the same whole or one byte at a time" {
     let wire = two_questions()
     let whole = fresh()
     whole.data.push_bytes(wire.view_of())
-    assert whole.read_on([0, 1]) == .Whole
+    assert whole.read_on([0, 1], false) == .Whole
     expect_two_questions(whole)
     let slow = fresh()
     for i in 0..wire.len() {
-        assert slow.read_on([0, 1]) == .NotYet
+        assert slow.read_on([0, 1], false) == .NotYet
         slow.data.push_byte(wire.view_of()[i])
     }
-    assert slow.read_on([0, 1]) == .Whole
+    assert slow.read_on([0, 1], false) == .Whole
     expect_two_questions(slow)
 }
 
@@ -75,11 +75,11 @@ test "the next reply starts where the last one ended" {
     let wire = two_questions()
     a.data.push_bytes(wire.view_of())
     row(mut a.data, 1, "cut")
-    assert a.read_on([0, 1]) == .Whole
+    assert a.read_on([0, 1], false) == .Whole
     a.forget()
     a.compact()
     assert a.next == 0 && a.data.len() == wire.len() - wire.len() + 5 + 2 + 4 + 4 + 4 + 3
-    assert a.read_on([0]) == .NotYet
+    assert a.read_on([0], false) == .NotYet
 }
 
 test "an error carries its code and skips the questions behind it" {
@@ -87,20 +87,20 @@ test "an error carries its code and skips the questions behind it" {
     frame(mut a.data, '2', b"")
     frame(mut a.data, 'E', b"SERROR\0C23505\0Mduplicate key\0\0")
     frame(mut a.data, 'Z', b"I")
-    assert a.read_on([1, 0, 0]) == .Whole
+    assert a.read_on([1, 0, 0], false) == .Whole
     assert a.refused == .Some(.Refused { code: "23505", message: "duplicate key" })
 }
 
 test "bytes that are not a reply are refused" {
     let short = fresh()
     short.data.push_bytes(b"D\0\0\0\x01")
-    assert short.read_on([0]) == .Broken
+    assert short.read_on([0], false) == .Broken
     let missing = fresh()
     frame(mut missing.data, 'Z', b"I")
-    assert missing.read_on([0]) == .Broken
+    assert missing.read_on([0], false) == .Broken
     let extra = fresh()
     frame(mut extra.data, '2', b"")
-    assert extra.read_on([]) == .Broken
+    assert extra.read_on([], false) == .Broken
 }
 
 test "a question is the bytes of Bind and Execute" {
@@ -136,7 +136,7 @@ test "an open transaction ends the connection" {
     frame(mut wire, 'Z', b"T")
     let a = fresh()
     a.data.push_bytes(wire.view_of())
-    assert a.read_on([0]) == .Broken
+    assert a.read_on([0], false) == .Broken
 }
 
 test "each integer type has its own limits" {
@@ -148,12 +148,12 @@ test "a table that changed is recognised in any language, other refusals are not
     let a = fresh()
     frame(mut a.data, 'E', b"C0A000\0Mil piano in cache non deve cambiare\0RRevalidateCachedQuery\0\0")
     frame(mut a.data, 'Z', b"I")
-    assert a.read_on([0]) == .Whole && a.outdated
+    assert a.read_on([0], false) == .Whole && a.outdated
     a.forget()
     assert !a.outdated
     frame(mut a.data, 'E', b"C0A000\0Mcached plan\0RExecInitNode\0\0")
     frame(mut a.data, 'Z', b"I")
-    assert a.read_on([0]) == .Whole && !a.outdated
+    assert a.read_on([0], false) == .Whole && !a.outdated
 }
 
 test "a reply that has begun does not keep the delivered ones in memory" {
@@ -163,13 +163,13 @@ test "a reply that has begun does not keep the delivered ones in memory" {
     a.data.push_bytes(one.view_of()[0..half])
     // The next reply has always begun, as under a steady load.
     for _ in 0..500 {
-        assert a.read_on([0, 1]) == .NotYet
+        assert a.read_on([0, 1], false) == .NotYet
         a.compact()
         // The rows already read move with their bytes.
         assert a.rows.len() == 2 && a.int(0, 0, 0) == .Some(7)
         a.data.push_bytes(one.view_of()[half..one.len()])
         a.data.push_bytes(one.view_of()[0..half])
-        assert a.read_on([0, 1]) == .Whole
+        assert a.read_on([0, 1], false) == .Whole
         expect_two_questions(a)
         a.forget()
         assert a.held() == half
@@ -182,7 +182,7 @@ test "a large answer gives its memory back" {
     a.data.reserve(4_000_000)
     let one = two_questions()
     a.data.push_bytes(one.view_of())
-    assert a.read_on([0, 1]) == .Whole
+    assert a.read_on([0, 1], false) == .Whole
     a.forget()
     assert a.data.cap() <= 1_048_576
 }
@@ -192,7 +192,7 @@ test "a row that lies about its lengths is refused" {
         let a = fresh()
         frame(mut a.data, '2', b"")
         frame(mut a.data, 'D', body)
-        assert a.read_on([0]) == .Broken
+        assert a.read_on([0], false) == .Broken
     }
 }
 
@@ -209,7 +209,7 @@ test "a boolean is read only from a boolean" {
         body.push_str("t")
         frame(mut a.data, 'D', body.view_of())
         frame(mut a.data, 'Z', b"I")
-        assert a.read_on([0]) == .Whole && a.bool(0, 0, 0) == wanted && a.bool(0, 0, 1) == .None
+        assert a.read_on([0], false) == .Whole && a.bool(0, 0, 0) == wanted && a.bool(0, 0, 1) == .None
         a.forget()
     }
 }

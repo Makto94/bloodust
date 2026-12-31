@@ -12,10 +12,10 @@ priv const REMEMBER: str = """
     INSERT INTO dust_alone (step, broken) SELECT $$1::text::int, coalesce(array_agg(indexrelid), '{}') FROM pg_index WHERE NOT indisvalid
     ON CONFLICT (step) DO NOTHING
     """
-/// After it, on the tables that the step names: those that are new, and an old one that it names too.
+/// After it, on the tables that the step names (the index of a partitioned one is unfinished by nature): those that are new, and an old one that it names too.
 priv const BROKEN: str = """
     SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
-    WHERE NOT i.indisvalid AND position(lower(t.relname) IN lower(replace($$2, '""', '"'))) > 0
+    WHERE NOT i.indisvalid AND c.relkind = 'i' AND position(lower(t.relname) IN lower(replace($$2, '""', '"'))) > 0
         AND (NOT EXISTS (SELECT 1 FROM dust_alone WHERE step = $$1::text::int AND i.indexrelid = ANY (broken))
             OR position(lower(c.relname) IN lower(replace($$2, '""', '"'))) > 0)
     """

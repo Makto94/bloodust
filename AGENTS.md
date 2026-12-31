@@ -70,8 +70,9 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 5. Every statement a handler uses must be in `statements()`. One that is missing is a 500, and the log names it: a `dust.Trial` finds it first.
 6. Never change a migration that ran: add another at the end. On a large table: `"-- alone\nCREATE INDEX CONCURRENTLY IF NOT EXISTS ..."`, alone in its step.
 7. After a 503 or a 504 a write **may** have happened.
-8. An index out of bounds or an overflow ends the process. Use `get_cloned`, `??` and `parse_*`, and set `WORKERS=2` or more.
-9. Build pages with `html"..."`, never with `"..."`: it escapes. Inline `<script>` and `<style>` are blocked by `Settings.policy`: put them in
+8. `SET` in a statement changes the connection for everybody: only `SET LOCAL`, after `c.hold`.
+9. An index out of bounds or an overflow ends the process. Use `get_cloned`, `??` and `parse_*`, and set `WORKERS=2` or more.
+10. Build pages with `html"..."`, never with `"..."`: it escapes. Inline `<script>` and `<style>` are blocked by `Settings.policy`: put them in
    the folder of `Settings.files`, served under `/static/`.
 
 ## Check your work

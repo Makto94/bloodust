@@ -41,6 +41,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
         let .Some(kept) = q.take_kept() else { return .Reply(failed_page(call, failure, rules)) }
         if may_retry(failure) {
             // Back to where the transaction began, and once more.
+            kept.marks[TRIPS] += MET
             if kept.marks[HELD] > 0 { while kept.said.len() > kept.marks[HELD] - 1 { let _ = kept.said.pop() ?? break } }
         } else {
             // The end of a transaction was refused: there is no question to pin it on.
@@ -122,7 +123,10 @@ fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules
         .Ask { wants, hold } => {
             let next = marks
             next[TRIPS] += 1
-            if next[TRIPS] > MAX_TRIPS {
+            if next[TRIPS] % MET > MAX_TRIPS {
+                if next[TRIPS] > MET {
+                    return finish(move c, marks, route, .Oops { status: 503, why: "it met other transactions ${next[TRIPS] / MET} times" }, rules, mut q)
+                }
                 return finish(move c, marks, route, .Oops { status: 500, why: "more than $MAX_TRIPS trips to PostgreSQL: ask together what can go together" }, rules, mut q)
             }
             let asked: u32 = 0
@@ -163,7 +167,7 @@ fn note(c: Ctx, marks: [u64; 8], status: u16, why: str, rules: Rules) needs { st
     if rules.log == .Nothing || (rules.log == .Trouble && status < 500 && took < SLOW_NS && why.len() == 0) { return }
     // The path only: a query string may hold what a log must not.
     let path = std.text.from_utf8_slice(c.req.path()) ?? "?"
-    std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS]} trips${if why.len() > 0 { ": ${bloodust.on_one_line(why)}" } else { "" }}")
+    std.sys.Stdio.eprintln("dust: ${http.method_name(c.req.method())} $path $status ${took / 1000} us ${marks[TRIPS] % MET} trips${if why.len() > 0 { ": ${bloodust.on_one_line(why)}" } else { "" }}")
 }
 
 fn send_file(files: Vec<File>, req: http.Request) -> http.Response needs { Site } {

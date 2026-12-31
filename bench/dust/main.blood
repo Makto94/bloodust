@@ -11,6 +11,9 @@ const SLEEP: str = "SELECT 1::bigint FROM pg_sleep($$1::float8 / 1000)"
 const DONE: str = "INSERT INTO done (id) VALUES ($$1) ON CONFLICT (id) DO UPDATE SET times = done.times + 1"
 const LATE: str = "INSERT INTO late (n) VALUES ($$1)"
 
+const TALLY: str = "SELECT n FROM tally"
+const SET_TALLY: str = "UPDATE tally SET n = $$1"
+
 /// Bytes go and come back, and dates and numbers are read as they are printed.
 const ODD: str = "SELECT $$1::bytea AS bytes, 1.50::numeric AS price, $$2::int8 AS n, $$3::bool AS yes, NULL::text AS none"
 
@@ -25,7 +28,8 @@ layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.post("/sit/{who}") { c => try sit(mut c) }
         r.post("/job/{name}/{input}") { c => try leave_job(mut c) }
         r.job("job") { c => try once(mut c) }
-        r.job("touch") { c => try touch(mut c) }
+        r.job("tally") { c => try tally(mut c) }
+        r.post("/tally") { c => try tally(mut c) }
         r.job("tick") { c => .Ok(tick(mut c)) }
         r.job("odd") { c => try odd(mut c) }
         r.job("commit") { c => try refused_at_the_end(mut c) }
@@ -42,13 +46,14 @@ layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.health("/up")
     }
     fn statements() -> Vec<str> {
-        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone(), ODD.clone()]
+        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone(), ODD.clone(), TALLY.clone(), SET_TALLY.clone()]
     }
     fn migrations() -> Vec<str> {
         let all: Vec<str> = ["""
         CREATE TABLE purse (id bigint PRIMARY KEY, money bigint NOT NULL CHECK (money >= 0));
         INSERT INTO purse SELECT i, 1000 FROM generate_series(1, 8) i;
         CREATE TABLE moved (id bigint PRIMARY KEY, note text NOT NULL);
+        CREATE TABLE tally (n bigint NOT NULL); INSERT INTO tally VALUES (0);
         CREATE TABLE seat (who bigint NOT NULL);
         CREATE TABLE done (id bigint PRIMARY KEY, times bigint NOT NULL DEFAULT 1);
         CREATE TABLE late (n bigint NOT NULL, UNIQUE (n) DEFERRABLE INITIALLY DEFERRED)
@@ -110,14 +115,11 @@ fn once(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     dust.done()
 }
 
-/// Meets those who move money, and changes nothing.
-fn touch(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+/// One more, from a page or from a job: what was read before meeting another is worth nothing after.
+fn tally(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     c.hold_serializable()?
-    let has = c.one<i64>(MONEY, [.Int(1)])?
-    if has > 0 {
-        let _ = c.run(TAKE, [.Int(1), .Int(1)])?
-        let _ = c.run(GIVE, [.Int(1), .Int(1)])?
-    }
+    let n = c.one<i64>(TALLY, [])?
+    let _ = c.run(SET_TALLY, [.Int(n + 1)])?
     dust.done()
 }
 

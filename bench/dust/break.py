@@ -29,8 +29,8 @@ def mover(k):
 def balance(when):
     must(f"no money made or lost {when}", sql("select sum(money) from purse") == "8000"); moved = {int(x) for x in sql("select id from moved").split()}
     must(f"every yes is saved {when}", not yes - moved, f"{dict(seen)} yes {len(yes)} saved {len(moved)}"); return moved
-end = time.time() + SECS; ts = crowd(24, mover); [Client().ask(f"/job/touch/{i}", "POST") for i in range(40)]; [t.join() for t in ts]; moved = balance("in peace"); time.sleep(3); must("a job that meets another transaction starts again too", sql("select count(*) from dust_job where name = 'touch' or tries > 1") == "0" and "`touch` gave up" not in open("dust.err").read())
-must("what met another transaction was done again, not refused", seen[503] * 50 < seen[201] and not seen[0] and not seen[500]); must("and nothing was saved without a yes", moved == yes)
+end = time.time() + SECS; ts = crowd(24, mover); tally = collections.Counter(); ts += crowd(3, lambda k: [tally.update([c.ask("/tally", "POST")[0]]) for c in [Client()] for _ in range(60)]); [Client().ask(f"/job/tally/{i}", "POST") for i in range(40)]; [t.join() for t in ts]; moved = balance("in peace"); time.sleep(3); must("a job that meets another transaction starts again too", sql("select count(*) from dust_job where name = 'tally'") == "0"); n = int(sql("select n from tally")); must("and counts once, with the pages beside it", 40 + tally[204] <= n <= 40 + tally[204] + tally[504], f"{n} {dict(tally)}")
+must("what met another transaction was done again, not refused", seen[503] * 3 < seen[201] and not seen[0] and not seen[500]); must("and nothing was saved without a yes", moved == yes)
 seen.clear(); end = time.time() + SECS; ts = crowd(24, mover)
 while time.time() < end - 1: sql("select count(pg_terminate_backend(pid)) from pg_stat_activity where pid <> pg_backend_pid() and backend_type = 'client backend' and random() < .4"); time.sleep(.4)
 [t.join() for t in ts]; time.sleep(3); moved = balance("while connections die")

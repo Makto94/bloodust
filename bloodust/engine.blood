@@ -34,7 +34,7 @@ pub shareable service App {
     /// Without this, [[App.failed]] answers. It may ask again: a held request then starts a new transaction.
     fn refused(call: Call, failure: Failure, mut _q: Questions) -> Next {
         if failure is .Refused { code, message } && plain_failure(failure).status != 400 && plain_failure(failure).status != 409 {
-            App.trouble("route ${call.route}: PostgreSQL refused: $message ($code)")
+            App.trouble("route ${call.route}: PostgreSQL refused: ${on_one_line(message)} ($code)")
         }
         .Reply(App.failed(call, failure))
     }
@@ -258,7 +258,7 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     }
 }
 
-priv fn work_all(hands: Hands, more: u64) needs { App, std.tasks.Tasks } {
+priv fn work_all(hands: Hands, more: u64) needs { App, std.sys.Clock, std.tasks.Tasks } {
     if more == 0 { return }
     if more == 1 { return work_for(hands) }
     scope {

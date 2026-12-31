@@ -6,7 +6,7 @@ namespace dust
 fn Ctx.put(mut c: Ctx, move want: Want) -> Ticket {
     let at = c.at
     c.at += 1
-    if at >= c.said.len() { c.wants.push(move want) }
+    if at >= c.said.len() { if !c.waiting { c.wants.push(move want) } }
     else if c.said[at] is .Refused(_) { c.unread.push(at) }
     Ticket { at }
 }
@@ -40,21 +40,42 @@ pub fn Ctx.changed(mut c: Ctx, ticket: Ticket) -> u64 fails { Stop } {
 }
 
 /// Why PostgreSQL refused a question, if it did: for a handler that has an answer for it, such as "this name is taken" for
-/// SQLSTATE 23505. Without this a refusal ends the request. Nothing asked in the same trip was written, nor in the same transaction.
+/// SQLSTATE 23505. Without this a refusal ends the request. Nothing asked in the same trip was written. After
+/// [[Ctx.hold]] nothing of the whole transaction is: all that is left to do is to answer.
 pub fn Ctx.refusal(mut c: Ctx, ticket: Ticket) -> Option<str> fails { Stop } {
     c.need(ticket)?
     match c.said[ticket.at] {
-        .Refused(.Refused { code, .. }) => .Some(code.clone()),
+        .Refused(.Refused { code, .. }) => {
+            let known = code.clone()
+            // The questions of the same trip were refused with it, and the handler knows.
+            let left: Vec<u64> = []
+            for at in c.unread { if at < c.trip || at >= c.next_trip || ticket.at < c.trip { left.push(at) } }
+            c.unread = move left
+            .Some(known)
+        }
         .Refused(why) => fail .Failed(why.clone()),
         _ => .None,
     }
 }
 
+/// The handler has to stop here. One that catches this and goes on asks nothing more: it would ask with made up values.
+fn Ctx.wait(mut c: Ctx) -> Stop {
+    c.waiting = true
+    .Wait
+}
+
 fn Ctx.need(mut c: Ctx, ticket: Ticket) fails { Stop } {
-    if ticket.at >= c.said.len() { fail .Wait }
+    if ticket.at >= c.said.len() { fail c.wait() }
+    if ticket.at >= c.next_trip { c.end_trip() }
     let left: Vec<u64> = []
     for at in c.unread { if at != ticket.at { left.push(at) } }
     c.unread = move left
+}
+
+/// Everything asked so far has left together.
+fn Ctx.end_trip(mut c: Ctx) {
+    c.trip = c.next_trip
+    c.next_trip = c.at
 }
 
 /// Every row.
@@ -93,7 +114,8 @@ pub fn Ctx.hold_serializable(mut c: Ctx) fails { Stop } { c.hold_as(.Serializabl
 
 fn Ctx.hold_as(mut c: Ctx, how: Hold) fails { Stop } {
     // What was asked before is not part of it, and goes first.
-    if c.wants.len() > 0 { fail .Wait }
+    if c.wants.len() > 0 { fail c.wait() }
+    c.end_trip()
     if c.hold != .No { fail .No { status: 500, why: "the request already holds a transaction" } }
     c.hold = how
     c.held_at = c.at
@@ -102,7 +124,8 @@ fn Ctx.hold_as(mut c: Ctx, how: Hold) fails { Stop } {
 /// Has [[Site.work]] do `name` with `input` on another thread, and waits for the outcome: `None` when it gave up. It needs
 /// [[Settings.hands]], and cannot be used after [[Ctx.hold]]: a transaction would wait for it.
 pub fn Ctx.work(mut c: Ctx, name: str, input: str) -> Option<str> fails { Stop } {
-    if c.wants.len() > 0 { fail .Wait }
+    if c.wants.len() > 0 { fail c.wait() }
+    c.end_trip()
     if c.hold != .No { fail .No { status: 500, why: "work inside a transaction" } }
     let asked = c.put(.Work { name: name.clone(), input: input.clone() })
     c.need(asked)?
@@ -117,18 +140,20 @@ pub fn Ctx.work(mut c: Ctx, name: str, input: str) -> Option<str> fails { Stop }
 /// you. It counts in PostgreSQL, so for all your servers together. Use it before [[Ctx.hold]].
 pub fn Ctx.limit(mut c: Ctx, key: str, most: i64, seconds: i64) fails { Stop } {
     if seconds < 1 { fail .No { status: 500, why: "a limit needs at least a second" } }
+    if c.hold != .No { fail .No { status: 500, why: "a limit inside a transaction would be undone with it: call it before" } }
     let slot = c.now / seconds
     let hits = c.one<i64>(COUNT_HIT, [.Text(key.clone()), .Int(slot), .Int((slot + 1) * seconds)])?
     if hits > most { fail .Answer(http.Response.status(429).with_added_header("retry-after", "${(slot + 1) * seconds - c.now}")) }
 }
 
 /// Leaves `name` to be done by [[Site.work]] after this request, with its transaction: if that is undone, the job never was. It
-/// is tried again when it gives up, and may be done twice if the server dies in the middle.
+/// is tried again when it gives up, and may be done twice if the server, or its connection to PostgreSQL, ends in the middle.
 pub fn Ctx.later(mut c: Ctx, name: str, input: str) { let _ = c.ask(ADD_JOB, [.Text(name.clone()), .Text(input.clone())]) }
 
 const COUNT_HIT: str = """
     INSERT INTO dust_hit AS h (key, slot, hits, ends) VALUES ($$1, $$2, 1, to_timestamp($$3::bigint)) ON CONFLICT (key) DO UPDATE
-    SET hits = CASE WHEN h.slot = excluded.slot THEN h.hits + 1 ELSE 1 END, slot = excluded.slot, ends = excluded.ends RETURNING hits
+    SET hits = CASE WHEN h.slot >= excluded.slot THEN h.hits + 1 ELSE 1 END, slot = greatest(h.slot, excluded.slot), ends = greatest(h.ends, excluded.ends)
+    RETURNING hits
     """
 const ADD_JOB: str = "INSERT INTO dust_job (name, input) VALUES ($$1, $$2)"
 /// Whether PostgreSQL answers.

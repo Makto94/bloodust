@@ -13,6 +13,10 @@ layer Garden: Site {
         r.post("/eat/{name}") { c => try eat(mut c) }
         r.post("/both") { c => try both(mut c) }
         r.get("/bad") { c => try bad(mut c) }
+        r.post("/swallow") { c => try swallow(mut c) }
+        r.post("/taken") { c => try taken(mut c) }
+        r.post("/limited") { c => try limited(mut c) }
+        r.get("/words/{size}") { c => try words_of(mut c) }
     }
     fn statements() -> Vec<str> { [FRUIT.clone(), EAT.clone()] }
 }
@@ -35,6 +39,32 @@ fn both(mut c: Ctx) -> http.Response fails { Stop } {
     let _ = c.refusal(first)?
     let _ = c.run(EAT, [.Text("b")])?
     http.Response.text(200, "both")
+}
+
+/// Goes on with a made up number when the answer is not here yet, as `??` makes easy.
+fn swallow(mut c: Ctx) -> http.Response fails { Stop } {
+    let there = c.one<i64>(PING, []) ?? 0
+    let _ = c.run(EAT, [.Text("$there")])?
+    http.Response.text(200, "$there")
+}
+
+/// Asks two things, and has an answer ready for the refusal of the first.
+fn taken(mut c: Ctx) -> http.Response fails { Stop } {
+    let first = c.ask(EAT, [.Text("a")])
+    c.later("mail", "a")
+    if c.refusal(first)? is .Some(code) { return http.Response.text(200, "$code is known") }
+    http.Response.text(200, "eaten")
+}
+
+fn limited(mut c: Ctx) -> http.Response fails { Stop } {
+    c.hold()?
+    c.limit("pin", 3, 60)?
+    http.Response.text(200, "in")
+}
+
+fn words_of(mut c: Ctx) -> http.Response fails { Stop } {
+    c.remember("word", std.text.repeat("x", c.path<u64>("size")?))
+    http.Response.text(200, "kept")
 }
 
 fn bad(mut c: Ctx) -> http.Response fails { Stop } { http.Response.text(200, "${c.one<i64>("SELECT 1", [])?}") }
@@ -86,4 +116,48 @@ test "a password is known by its hash only" {
 test "addresses" {
     assert address_of("0.0.0.0") == .Some(0) && address_of("127.0.0.1") == .Some(2_130_706_433) && address_of("255.255.255.255") == .Some(std.u32.MAX)
     for text in ["", "1.2.3", "1.2.3.256", "1.2.3.4.5", "localhost"] { assert address_of(text) is .None }
+}
+
+test "an answer that is not here yet cannot be replaced by a made up one" {
+    provide { Garden } {
+        let end = Trial.post("/swallow", "").told(["n"], [[.Some("7")]]).changed(1).run()
+        assert end.status == 200 && end.body == "7" && end.asked.len() == 2
+        assert end.asked[1].values[0] is .Text(text) && text == "7"
+    }
+}
+
+test "whoever reads a refusal knows what went with it" {
+    provide { Garden } { assert Trial.post("/taken", "").refused("23505").run().body == "23505 is known" }
+}
+
+test "a limit that a transaction would undo is a mistake" {
+    provide { Garden } { assert Trial.post("/limited", "").run().status == 500 }
+}
+
+test "a cookie is kept from scripts and from plain HTTP, and one too large is not sent" {
+    provide { Garden } {
+        let end = Trial.get("/words/9").run()
+        assert end.status == 200 && end.headers.contains("Secure") && end.headers.contains("HttpOnly") && end.headers.contains("__Host-dust=")
+        let large = Trial.get("/words/3000").run()
+        assert large.status == 500 && !large.headers.contains("__Host-dust=") && large.why.contains("a browser keeps 4096")
+    }
+}
+
+test "only paths of this site" {
+    for (path, there) in [("/a?b=1", "/a?b=1"), ("//evil.example", "/"), ("https://evil.example", "/"), ("/\\evil.example", "/"), ("", "/")] {
+        assert to(path).header("location") == .Some(there.clone())
+    }
+}
+
+test "what begins with a dot is not served, and neither is a large file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("pub/.git")?
+        std.sys.Fs.write("pub/a.css", [65])?
+        std.sys.Fs.write("pub/.env", [66])?
+        std.sys.Fs.write("pub/.git/config", [67])?
+        let files = load_files("pub")?
+        assert files.len() == 1 && files[0].path == "a.css" && files[0].kind.starts_with("text/css")
+        std.sys.Fs.write("pub/film", Vec.filled<u8>(2_097_153, 0))?
+        assert (try load_files("pub")) is .Err(_)
+    }
 }

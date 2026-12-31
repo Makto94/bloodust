@@ -79,7 +79,7 @@ pub fn Trial.changed(move t: Trial, rows: u64) -> Trial {
     own
 }
 
-/// The next question is refused with this SQLSTATE.
+/// The next question is refused with this SQLSTATE, and with it whatever is asked in the same trip.
 pub fn Trial.refused(move t: Trial, code: str) -> Trial {
     let own = move t
     own.said.push(.Refused(.Refused { code: code.clone(), message: "refused in a trial" }))
@@ -127,6 +127,7 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
             for text in Site.statements() { known.push(text.clone()) }
             let marks: [u64; 8] = [0, t.now.to_u64(), 1, 2, 3, 4, 0, 0]
             let said: Vec<bloodust.Said> = []
+            let given: u64 = 0
             loop {
                 let r = Routes { want: .Some(req.route_id().to_u64()), at: 0, all: [], ended: .None,
                     ctx: .Some(new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)) }
@@ -147,7 +148,10 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
                     .Oops { status, why } => return end.with(why).takes(Site.oops(status)),
                     .Ask { wants, .. } => {
                         end.trips += 1
-                        let short = said.len() + wants.len() > t.said.len()
+                        let trip: Vec<bloodust.Said> = []
+                        // PostgreSQL refuses a trip as a whole.
+                        let no: Option<bloodust.Failure> = .None
+                        let many = wants.len()
                         for want in wants {
                             match want {
                                 .Ask { sql, values } => {
@@ -156,9 +160,15 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
                                 }
                                 .Work { name, input } => end.asked.push(Asked { sql: name.clone(), values: [.Text(input.clone())] }),
                             }
-                            if said.len() < t.said.len() { said.push(t.said[said.len()].clone()) }
+                            if no is .None && given < t.said.len() {
+                                if t.said[given] is .Refused(why) { no = .Some(why.clone()) }
+                                trip.push(t.said[given].clone())
+                                given += 1
+                            }
                         }
-                        if short || end.why.len() > 0 { return end }
+                        if no is .Some(why) { for _ in 0..many { said.push(.Refused(why.clone())) } }
+                        else if trip.len() < many { return end } else { for each in trip { said.push(each.clone()) } }
+                        if end.why.len() > 0 { return end }
                     }
                 }
             }

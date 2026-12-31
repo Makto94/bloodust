@@ -11,14 +11,17 @@ pub fn explain(e: pg.Error, asked: str) -> str {
         .Tls(what) => "TLS: $what",
         .Closed => "the connection is closed",
         .Server(said) => {
-            let text = "${said.message} (${said.code})"
-            if said.detail.len() > 0 { text.push(". ${said.detail}") }
-            if said.hint.len() > 0 { text.push(". ${said.hint}") }
+            let text = "${on_one_line(said.message)} (${said.code})"
+            if said.detail.len() > 0 { text.push(". ${on_one_line(said.detail)}") }
+            if said.hint.len() > 0 { text.push(". ${on_one_line(said.hint)}") }
             if asked.len() > 0 { text.push(", in: ${place(asked, said.position.to_u64())}") }
             text
         }
     }
 }
+
+/// A message may carry what somebody typed: it must not begin a line of its own in the log.
+pub fn on_one_line(text: str) -> str { text.replace("\n", " ").replace("\r", " ") }
 
 /// The part of `asked` around its character `position`, which counts from 1, on one line. From the start when there is none.
 fn place(asked: str, position: u64) -> str {

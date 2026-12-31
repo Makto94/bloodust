@@ -77,6 +77,8 @@ struct Link {
     later: std.bytes.Bytes,
     /// On a held link: the answer that waits for the `COMMIT`.
     kept: Option<http.Response>,
+    /// How the request on a held link wants its transaction, if it has to begin again.
+    hold: Hold,
     /// Why the last connection ended, and what the application was told about it.
     trouble: str,
     told: str,
@@ -86,7 +88,7 @@ fn Link.new(timeout_ms: u64, held: bool) -> Link {
     Link {
         timeout_ms, held, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
-        lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, trouble: "", told: "",
+        lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, hold: .No, trouble: "", told: "",
     }
 }
 

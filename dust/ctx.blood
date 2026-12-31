@@ -42,6 +42,11 @@ pub struct Ctx {
     hold: Hold,
     held_at: u64,
     slow: bool,
+    /// Something had to wait in this run: what the handler does after that, it does without an answer it asked for.
+    waiting: bool,
+    /// Where the questions begin that left in the last trip read so far, and those of the next one.
+    trip: u64,
+    next_trip: u64,
     /// Refused questions nobody has looked at.
     unread: Vec<u64>,
     seed: [u64; 4],
@@ -108,8 +113,20 @@ pub fn Ctx.cookie(c: Ctx, name: str) -> Option<str> {
     http.Cookie.get(header, name)
 }
 
-/// Sends the browser to another page with a GET, as after a form.
-pub fn to(path: str) -> http.Response { http.Response.empty(303).with_added_header("location", path) }
+/// Sends the browser to another page of this site with a GET, as after a form. What is not a path of this site, such as `//other.example`
+/// that came in a link, leads to `/`.
+pub fn to(path: str) -> http.Response {
+    let ours = path.starts_with("/") && !path.starts_with("//") && !path.contains("\\") && !path.contains("\t")
+    http.Response.empty(303).with_added_header("location", if ours { path.clone() } else { "/" })
+}
+
+/// The address of the visitor, as the proxy in front wrote it: the last one of `X-Forwarded-For`. Empty without a proxy, and then
+/// anybody can write there what they like.
+pub fn Ctx.address(c: Ctx) -> str {
+    let all = c.req.header("x-forwarded-for") ?? return ""
+    let parts = all.split(",")
+    parts[parts.len() - 1].trim().clone()
+}
 
 /// 32 random hexadecimal digits, new at each call.
 pub fn Ctx.token(mut c: Ctx) -> str {

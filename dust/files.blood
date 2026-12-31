@@ -2,6 +2,8 @@
 namespace dust
 
 priv const MOST: u64 = 67_108_864
+/// Each visitor who is reading a file holds a copy of it.
+priv const MOST_EACH: u64 = 2_097_152
 
 fn load_files(root: str) -> Vec<File> needs { std.sys.Fs } fails { Wrong } {
     let files: Vec<File> = []
@@ -20,6 +22,7 @@ priv fn load_folder(root: str, under: str, mut files: Vec<File>, mut left: u64) 
             .Dir => load_folder(root, path, mut files, mut left)?,
             .File => {
                 let body = std.sys.Fs.read("$root/$path") catch { _ => fail Wrong { what: "cannot read `$root/$path`" } }
+                if body.len() > MOST_EACH { fail Wrong { what: "`$root/$path` is larger than 2 MiB: let the proxy in front serve it" } }
                 if body.len() > left { fail Wrong { what: "`$root` holds more than $MOST bytes: serve large files from elsewhere" } }
                 left -= body.len()
                 let hash = std.hash.blake3(body)

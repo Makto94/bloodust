@@ -3,6 +3,10 @@ namespace dust
 
 bundle Dial = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 
+/// How a step begins that cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY IF NOT EXISTS`: one statement only, and one
+/// that may run twice if the server dies in the middle.
+priv const ALONE: str = "-- alone"
+
 priv const OWN: str = """
     CREATE TABLE IF NOT EXISTS dust_step (step int PRIMARY KEY, hash text NOT NULL, ran timestamptz NOT NULL DEFAULT now());
     CREATE UNLOGGED TABLE IF NOT EXISTS dust_hit (key text PRIMARY KEY, slot bigint NOT NULL, hits bigint NOT NULL, ends timestamptz NOT NULL);
@@ -38,8 +42,14 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { std
             if text_of(known[known.len() - 1].rows[i][1]) != hash { fail Wrong { what: "step ${i + 1} changed after it ran: put it back, and add a new one at the end" } }
             continue
         }
-        let _ = conn.simple_query("BEGIN; ${steps[i]}\n; INSERT INTO dust_step (step, hash) VALUES (${i + 1}, '$hash'); COMMIT") catch {
-            e => fail Wrong { what: "step ${i + 1}: ${bloodust.explain(e, "BEGIN; ${steps[i]}")}" }
+        let mark = "INSERT INTO dust_step (step, hash) VALUES (${i + 1}, '$hash')"
+        if steps[i].trim().starts_with(ALONE) {
+            let _ = conn.simple_query(steps[i]) catch { e => fail Wrong { what: "step ${i + 1}: ${bloodust.explain(e, steps[i])}" } }
+            let _ = conn.simple_query(mark) catch { e => fail told(e) }
+        } else {
+            let _ = conn.simple_query("BEGIN; ${steps[i]}\n; $mark; COMMIT") catch {
+                e => fail Wrong { what: "step ${i + 1}: ${bloodust.explain(e, "BEGIN; ${steps[i]}")}" }
+            }
         }
         ran += 1
     }

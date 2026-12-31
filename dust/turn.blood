@@ -47,7 +47,7 @@ enum Outcome {
 fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
     let bloodust.Kept { req, said, marks } = move kept
     Ctx {
-        req, said, at: 0, wants: [], hold: .No, held_at: 0, slow: false, unread: [], now: marks[WALL].to_i64(), drawn: 0,
+        req, said, at: 0, wants: [], hold: .No, held_at: 0, slow: false, waiting: false, trip: 0, next_trip: 0, unread: [], now: marks[WALL].to_i64(), drawn: 0,
         seed: [marks[SEED], marks[SEED + 1], marks[SEED + 2], marks[SEED + 3]], secret: rules.secret.clone(), safe_cookies: rules.safe_cookies,
         keep_s: rules.keep_s, session: Session { read: false, changed: false, words: [] },
     }
@@ -55,11 +55,17 @@ fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
 
 /// What the way a handler ended means.
 fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
+    // Also when the handler went on, as after `c.one(..) ?? 0`: it comes back here with the answer.
+    if c.waiting { return c.leave() }
     match move ended {
         .Ok(response) => {
             if c.wants.len() > 0 { return c.leave() }
             // A question whose answer nobody read was refused: what the handler believes it did, it did not.
             if c.unread.len() > 0 && c.said[c.unread[0]] is .Refused(why) { return failed(why) }
+            // A browser throws a larger one away without a word, and the visitor would be signed out.
+            if c.session_cookie() is .Some(cookie) && cookie.len() > 4096 {
+                return .Oops { status: 500, why: "the session takes ${cookie.len()} bytes, and a browser keeps 4096" }
+            }
             .Answer(move response)
         }
         .Err(.Wait) => c.leave(),
@@ -80,7 +86,7 @@ fn failed(why: bloodust.Failure) -> Outcome { .Oops { status: bloodust.plain_fai
 /// A failure for the log. The visitor never sees it.
 fn words(why: bloodust.Failure) -> str {
     match why {
-        .Refused { code, message } => "PostgreSQL refused: $code $message",
+        .Refused { code, message } => "PostgreSQL refused: ${bloodust.on_one_line(message)} ($code)",
         .Lost => "the connection to PostgreSQL ended before the answer",
         .TimedOut => "PostgreSQL did not answer in time",
         .Busy => "too many requests are waiting",

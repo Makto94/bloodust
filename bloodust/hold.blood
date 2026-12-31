@@ -87,6 +87,7 @@ fn Shard.free_held(s: Shard) -> Option<u64> {
 }
 
 fn Link.begin(mut l: Link, move held: Held, now: u64) {
+    l.hold = held.hold
     push_command(mut l.ask, if held.hold == .Serializable { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" })
     l.ask.push_bytes(held.bytes.view_of())
     let asked: Vec<u32> = [OPENING]
@@ -139,6 +140,8 @@ fn Shard.settle_held(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs {
             let outdated = s.links[at].answers.outdated
             let open = s.links[at].answers.open
             s.questions.kept = move kept
+            // What it asks again is a transaction too, also if it does not say so.
+            s.questions.held = s.links[at].hold
             let next: Option<Next> = if stage == UNDOING { .None } else { .Some(App.refused(call, failure, mut s.questions)) }
             s.links[at].answers.forget()
             // Nothing of this transaction is left. If it asks again, it begins from its first question.

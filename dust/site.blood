@@ -8,6 +8,8 @@ pub shareable service Site {
     /// Every statement the handlers use. They are prepared when the server starts, which stops if one is wrong.
     fn statements() -> Vec<str>;
     /// The steps that made the database what it is, oldest first. Add at the end and never change one that ran somewhere.
+    /// Each runs in a transaction, so do not write `COMMIT` in it. One that cannot, such as `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, begins
+    /// with the line `-- alone` and is a single statement. While servers of the version before still run, only add: they read the old columns.
     fn migrations() -> Vec<str> { [] }
     /// Does what [[Ctx.work]] and [[Ctx.later]] ask for, on another thread: it may block. `None` gives up; a job is then tried
     /// again. What it needs goes in the `needs` of your layer. Put a limit on whatever it waits for.

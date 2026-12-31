@@ -117,7 +117,8 @@ pub struct Options {
     pub max_conns: u64 = 20_000,
     /// The bytes one connection may hold of what PostgreSQL answered. A larger answer ends the connection.
     pub max_answer: u64 = 67_108_864,
-    /// How long a stop waits, at most, for the requests that are being answered: it ends as soon as nobody waits. Shorter than
+    /// How long a stop waits, at most, for the requests that are being answered: it ends as soon as nobody is connected, and
+    /// after 5 seconds in which no request was at work, whoever is still sending one or reading an answer. Shorter than
     /// `work_ms` and `timeout_ms` together, it can cut a request whose work is done and not yet written down.
     pub drain_ms: u64 = 16_000,
     /// Lets another copy of the program listen on the same port, so that a new version starts before the old one is told to
@@ -224,7 +225,7 @@ pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.Wa
 }
 
 /// Whether `host` is this machine: nobody else can listen on the way.
-fn is_local(host: str) -> bool { host.starts_with("/") || host.starts_with("127.") || host == "localhost" }
+fn is_local(host: str) -> bool { host.starts_with("/") || host == "localhost" || (host.starts_with("127.") && (try std.sys.Ipv4Addr.parse(host)) is .Ok(_)) }
 
 priv fn address_of(host: str) -> u32 needs { std.sys.Dns } fails { Stopped } {
     if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { return ip.bits() }
@@ -324,7 +325,8 @@ priv fn serve_http(move settings: http.ServerConfig, stop: std.sync.WaitFlag, ov
     let ended = std.sync.WaitFlag.new()
     defer ended.close()
     scope {
-        let watching = fork { stop_with(handle, stop, over, ended) }
+        let end = std.tasks.scope_token()
+        let watching = fork { stop_with(handle, stop, over, ended, end) }
         let reason = run_http(move server)
         ended.notify_all()
         watching.join_ok()
@@ -332,12 +334,25 @@ priv fn serve_http(move settings: http.ServerConfig, stop: std.sync.WaitFlag, ov
     }
 }
 
+/// A stop does not wait longer than this for clients while no request is at work: a browser opens connections that it never uses.
+const QUIET_MS: u64 = 5000
+
 /// Passes `stop`, or the end of another reactor, on to this one.
-priv fn stop_with(handle: http.ServerHandle, stop: std.sync.WaitFlag, over: std.sync.WaitFlag, ended: std.sync.WaitFlag) {
+priv fn stop_with(handle: http.ServerHandle, stop: std.sync.WaitFlag, over: std.sync.WaitFlag, ended: std.sync.WaitFlag, end: std.tasks.CancelToken)
+    needs { http.WorkerLane, std.sys.Clock, std.tasks.Tasks } {
+    let busy: Option<u64> = .None
     while !ended.wait_timeout(200_000_000) {
-        if stop.is_set() || over.is_set() {
+        let now = std.sys.Clock.now()
+        if busy is .Some(at) {
+            if http.WorkerLane.in_flight() > 0 { busy = .Some(now) } else if now - at > QUIET_MS * 1_000_000 {
+                // The loop of `pkg/http` ends by itself when its scope is cancelled.
+                end.cancel()
+                handle.wake()
+                return
+            }
+        } else if stop.is_set() || over.is_set() {
             handle.shutdown()
-            return
+            busy = .Some(now)
         }
     }
 }

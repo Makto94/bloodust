@@ -51,20 +51,38 @@ priv fn obey(settings: Settings, word: str) needs { Site, System } fails { Wrong
 priv fn database_of(settings: Settings) -> pg.Config needs { std.sys.Env } fails { Wrong } {
     let url = if settings.database.len() > 0 { settings.database.clone() } else { std.sys.Env.var("DATABASE_URL") ?? "" }
     if url.len() == 0 { fail Wrong { what: "DATABASE_URL is not set, such as postgres://me@127.0.0.1/me" } }
-    pg.Config.from_url(url) catch { e => fail Wrong { what: wrong_url(url, bloodust.explain(e, "")) } }
+    if wrong_url(url) is .Some(why) { fail Wrong { what: "DATABASE_URL is not valid: $why" } }
+    pg.Config.from_url(url) catch { _ => fail Wrong { what: "DATABASE_URL is not valid: it looks like postgres://me@127.0.0.1/me" } }
 }
 
-/// Why the address was refused. A password with a `?` or a `#` in it breaks the address there, and a piece of it would end in the log.
-fn wrong_url(url: str, why: str) -> str {
-    let broken = false
-    let ended = false
+/// What libpq knows and `pkg/pg` does not: a name that may be told.
+priv const NOT_HERE: [str; 9] = [
+    "channel_binding", "sslcert", "sslkey", "sslcrl", "options", "target_session_attrs", "gssencmode", "keepalives", "passfile",
+]
+
+/// Why the address is refused. The reason never repeats what is in it: a password with a `?` or a `#` breaks it there, and pieces
+/// of it end in what `pkg/pg` or the network say.
+fn wrong_url(url: str) -> Option<str> {
+    let signs = "write the signs ? # / @ of a password as %3F %23 %2F %40"
+    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") { return .Some("it begins with postgres://") }
+    let after = false
+    let named = false
+    let slashes: u64 = 0
     for c in url.chars() {
-        if c == '?' || c == '#' { ended = true }
-        if c == '@' && ended { broken = true }
+        if c == '/' { slashes += 1 }
+        if c == '#' || (c == '@' && (after || named)) { return .Some(signs) }
+        if c == '@' { named = true }
+        if c == '?' || slashes > 2 { after = true }
     }
-    if broken { return "DATABASE_URL is not valid: write the signs ? # / @ of a password as %3F %23 %2F %40" }
-    if why.contains("sslrootcert") { return "DATABASE_URL is not valid: instead of sslrootcert, give the certificate to `roots_pem` in bloodust.Options or to the system" }
-    "DATABASE_URL is not valid: $why"
+    let refused: Result<pg.Config, pg.Error> = try pg.Config.from_url(url)
+    let .Err(e) = refused else { return .None }
+    let why = bloodust.explain(e, "")
+    for text in ["missing user", "missing host"] { if why == text { return .Some("$text, or $signs") } }
+    if why.contains("'sslrootcert'") { return .Some("instead of sslrootcert, give the certificate to `roots_pem` in bloodust.Options or to the system") }
+    if why.contains("sslmode") { return .Some("sslmode is one of disable, prefer, require, verify-full") }
+    for name in NOT_HERE { if why.contains("'$name'") { return .Some("$name is not supported: take it away") } }
+    if why.contains("URL parameter") { return .Some("a parameter after ? is not known, or $signs") }
+    .Some("it looks like postgres://me@127.0.0.1/me, or $signs")
 }
 
 priv fn migrate_only(settings: Settings) needs { Site, System } fails { Wrong } {

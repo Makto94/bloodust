@@ -41,12 +41,11 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
         let .Some(kept) = q.take_kept() else { return .Reply(failed_page(call, failure, rules)) }
         if may_retry(failure) {
             // Back to where the transaction began, and once more.
-            kept.marks[TRIPS] = after_meeting(kept.marks[TRIPS])
-            let met = kept.marks[TRIPS] / MET
-            if met > MEETINGS {
-                let marks = kept.marks
-                return finish(new_ctx(move kept, rules), marks, call.route, .Oops { status: 503, why: "it met other transactions $met times" }, rules, mut q)
+            let marks = kept.marks
+            let .Some(trips) = after_meeting(marks[TRIPS]) else {
+                return finish(new_ctx(move kept, rules), marks, call.route, .Oops { status: 503, why: "it met other transactions ${MEETINGS + 1} times" }, rules, mut q)
             }
+            kept.marks[TRIPS] = trips
             if kept.marks[HELD] > 0 { while kept.said.len() > kept.marks[HELD] - 1 { let _ = kept.said.pop() ?? break } }
         } else {
             // The end of a transaction was refused: there is no question to pin it on.

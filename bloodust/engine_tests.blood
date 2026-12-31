@@ -11,7 +11,15 @@ test "only somebody else's row is a conflict" {
 
 test "only this machine needs no warning about encryption" {
     assert is_local("/var/run/postgresql") && is_local("127.0.0.1") && is_local("localhost")
-    assert !is_local("10.0.0.5") && !is_local("db.example.com")
+    assert !is_local("10.0.0.5") && !is_local("db.example.com") && !is_local("127.example.com")
+}
+
+test "migrations and jobs are encrypted like the reactors" {
+    for (host, mode, wanted) in [("127.0.0.1", "prefer", "Disable"), ("db.example.com", "prefer", "Prefer"), ("127.example.com", "prefer", "Prefer"),
+        ("127.0.0.1", "require", "Require"), ("db.example.com", "verify-full", "VerifyFull"), ("db.example.com", "disable", "Disable")] {
+        let config = pg.Config.from_url("postgres://me@$host/db?sslmode=$mode")?
+        assert std.text.show(like_reactors(config).sslmode).contains(wanted)
+    }
 }
 
 test "options that would stop the server later are refused at start" {

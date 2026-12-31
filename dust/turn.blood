@@ -104,7 +104,8 @@ fn words(why: bloodust.Failure) -> str {
 
 /// Whether the same questions may work in a moment: two transactions met, and this one gave way.
 /// One meeting more, and the trips counted from the start: their limit is for a handler, not for how often it was unlucky.
-fn after_meeting(trips: u64) -> u64 { (trips / MET + 1) * MET }
+/// `.None` when it has met too many.
+fn after_meeting(trips: u64) -> Option<u64> { if trips / MET >= MEETINGS { .None } else { .Some((trips / MET + 1) * MET) } }
 
 fn may_retry(why: bloodust.Failure) -> bool {
     match why {

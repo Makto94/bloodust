@@ -248,15 +248,22 @@ test "a long key is shortened, and what a visitor wrote stays out of the log" {
     }
 }
 
-test "a wrong address of the database says why, without the password" {
-    assert wrong_url("postgres://me@h/db?channel_binding=require", "unknown PostgreSQL URL parameter 'channel_binding'").contains("channel_binding")
-    assert wrong_url("postgres://me@h/db?sslrootcert=/ca.pem", "unsupported TLS URL parameter 'sslrootcert'").contains("roots_pem")
-    let broken = wrong_url("postgres://me:one?two=3@h/db", "unknown PostgreSQL URL parameter 'two'")
-    assert !broken.contains("two") && broken.contains("%3F")
+test "a wrong address of the database says why, and never repeats what is in it" {
+    assert wrong_url("postgres://me:one%3Ftwo@db.example/db?sslmode=verify-full") is .None && wrong_url("postgresql://me@127.0.0.1/me") is .None
+    for (url, why) in [("postgres://me@h/db?channel_binding=require", "channel_binding"), ("postgres://me@h/db?sslrootcert=/ca.pem", "roots_pem"),
+        ("postgres://me@h/db?sslmode=verify-ca", "verify-full"), ("mysql://me@h/db", "postgres://"), ("postgres://h/db", "missing user")] {
+        assert (wrong_url(url) ?? "").contains(why)
+    }
+    // Each has "Kiwi" in the password.
+    for url in ["postgres://me:Zebra@Quo#Kiwi@h/db", "postgres://me:Zebra@Kiwi@h/db", "postgres://me:one?Kiwi=3@h/db", "postgres://me:a@b?Kiwi", "postgres://me:x@Kiwi/c@h/db", "postgres://me:x/Kiwi@h/db",
+        "postgres://me@h/db?sslmode=disable;password=Kiwi", "Kiwi://me@h/db", "postgres://me:%Kiwi@h/db", "postgres://me:Kiwi b@h:x/db", "postgres://me@h/db?Kiwi=1"] {
+        let .Some(why) = wrong_url(url) else { assert false }
+        assert !why.contains("Kiwi") && !why.contains("kiwi")
+    }
 }
 
 test "a transaction that meets another has all its trips again, and not forever" {
-    assert after_meeting(55) == MET && after_meeting(MET + 100) == 2 * MET
+    assert after_meeting(55) == .Some(MET) && after_meeting(MET + 100) == .Some(2 * MET) && after_meeting(40 * MET + 1) is .None
 }
 
 test "a refusal is told without the value that somebody wrote" {

@@ -29,11 +29,17 @@ fn secure_for(config: pg.Config) -> Secure {
     }
 }
 
+/// `pkg/pg` tries TLS on this machine too, and refuses the certificate that Debian and Ubuntu make there.
+fn like_reactors(database: pg.Config) -> pg.Config {
+    let config = database.clone()
+    if secure_for(database) == .Never { config.sslmode = .Disable }
+    config
+}
+
 /// A connection of `pkg/pg`, encrypted when those of the reactors are, and trusting the same certificates: for migrations and jobs.
 pub fn connect(database: pg.Config, roots_pem: str) -> pg.Conn
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { pg.Error } {
-    let config = database.clone()
-    if secure_for(database) == .Never { config.sslmode = .Disable }
+    let config = like_reactors(database)
     if roots_pem.len() == 0 || config.sslmode == .Disable { return pg.connect(config)? }
     let roots = tls.TrustStore.from_pem(roots_pem) catch { e => fail pg.Error.Tls("cannot read the certificates to trust: ${std.text.show(e)}") }
     pg.connect_with_roots(config, move roots)?

@@ -172,6 +172,8 @@ struct Front {
     napping: bool,
     /// When serving ends whoever is left, once told to stop.
     until: Option<u64>,
+    /// The last moment after that in which a request was at work.
+    busy_ms: u64,
     now: http.Now,
     trouble: str,
 }
@@ -180,7 +182,7 @@ fn Front.new(move shard: Shard, move router: http.Router, listener: i32, now: ht
     Front {
         seats: Vec.new(), free: Vec.new(), open: 0, shard, router, spans: [http.ParamSpan { off: 0, len: 0 }; 16],
         catch_one: Catch { req: .None, close: false }, again: Vec.new(), cancels: Vec.new(), rooms: Vec.new(), spare: Vec.new(), listener, accepts: 0,
-        watched: false, napping: false, until: .None, now, trouble: "",
+        watched: false, napping: false, until: .None, busy_ms: 0, now, trouble: "",
     }
 }
 
@@ -236,7 +238,8 @@ fn Front.serve(mut f: Front, mut ring: std.sys.Uring, rules: Rules, dialer: Dial
                 close_raw(f.listener)
                 f.listener = -1
             }
-            if (f.open == 0 && f.accepts == 0) || f.now.ms >= limit { return .None }
+            if f.shard.waiting > 0 || f.shard.ready.len() > 0 { f.busy_ms = f.now.ms }
+            if (f.open == 0 && f.accepts == 0) || f.now.ms >= limit || f.now.ms > f.busy_ms + QUIET_MS { return .None }
         }
         if !moved && f.again.len() == 0 {
             // The nap is the kernel's: what was just written leaves first, and a client that speaks ends it.
@@ -576,6 +579,7 @@ priv fn Front.is_resting(f: Front, at: u64) -> bool {
 
 priv fn Front.stop_accepting(mut f: Front, mut ring: std.sys.Uring, rules: Rules) {
     f.until = .Some(f.now.ms + rules.drain_ms)
+    f.busy_ms = f.now.ms
     if f.accepts > 0 { http.uring.push_cancel(mut ring, mut f.cancels, http.uring.user_data(http.uring.TAG_ACCEPT, 0, ACCEPT_UD)) }
 }
 

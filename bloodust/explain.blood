@@ -23,6 +23,7 @@ pub fn explain(e: pg.Error, asked: str) -> str {
 /// A certificate that is refused is the first wall many people meet, and the error of TLS does not say the way out.
 fn with_advice(what: str) -> str {
     if !what.contains("Cert") { return what.clone() }
+    if what.contains("CaAsLeaf") { return "$what. A certificate that signs itself is refused when it says CA:TRUE: make it with CA:FALSE. On a network where nobody can listen, ?sslmode=disable does without" }
     "$what. The certificate is checked with every sslmode that encrypts: trust it with `roots_pem` in bloodust.Options or in the list of the system, and connect by the name written in it. On a network where nobody can listen, ?sslmode=disable does without"
 }
 

@@ -1,6 +1,6 @@
 """A stop while requests are at work, and a page that meets other transactions with most of its trips spent.
 stop.py PROGRAM "psql command": the database is emptied first."""
-import http.client, os, signal, subprocess, sys, threading, time
+import http.client, os, signal, socket, subprocess, sys, threading, time
 PROGRAM, PSQL = sys.argv[1], sys.argv[2].split(); bad = 0
 def sql(text): return subprocess.run([*PSQL, text], capture_output=True, text=True, check=True).stdout.strip()
 def must(what, ok, more=""):
@@ -27,6 +27,13 @@ for workers in ("0", "2"):
     must(f"a stop lets long work end and be written down (workers {workers})", got == [204, 204] and sql(f"select count(*) from moved where id > {base} and id < {base + 9}") == "2", f"{got} {took:.1f} s")
     must("and says nothing was cut", status == 0 and "the stop cut" not in said, f"{status}")
 p, log = start(); took, status, _ = stop(p, log, [], []); must("with nobody waiting it is quick", status == 0 and took < 1.5, f"{took:.2f} s")
+p, log = start(); mute = socket.create_connection(("127.0.0.1", 8080)); half = socket.create_connection(("127.0.0.1", 8080)); half.sendall(b"POST /tally HTTP/1.1\r\nHost: a\r\nContent-Le")
+took, status, _ = stop(p, log, [], []); must("a client that says nothing does not hold it for long", status == 0 and took < 7, f"{took:.2f} s"); mute.close(); half.close()
+p, log = start(); end = time.time() + 1.5; sql("truncate seat")
+def sitters(k):
+    while time.time() < end + .3: ask(f"/sit/{k}")
+ts = [threading.Thread(target=sitters, args=(k,)) for k in range(12)]; [t.start() for t in ts]; time.sleep(1); took, status, said = stop(p, log, [], ts)
+must("whoever has had an answer is not called cut", status == 0 and "the stop cut" not in said, said[-200:])
 p, log = start(DRAIN="1000"); got, ts = together(["/pay/99/5000"]); took, status, said = stop(p, log, got, ts)
 must("what a short stop cuts is in the log", got == [0] and "POST /pay/{id}/{ms}: the stop cut 1" in said, f"{got} {took:.1f} s {said[-200:]!r}")
 p, log = start(); end = time.time() + 6; met = []

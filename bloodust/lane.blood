@@ -258,7 +258,10 @@ fn Shard.unfinished(s: Shard) -> Vec<(u32, u64)> {
     for i in 0..s.line.len() { if s.line.get(i) is .Some(held) { routes.push(held.call.route) } }
     for link in s.links {
         // The first ones have already had their 504.
-        for i in link.given_up..link.entries.len() { if link.entries.get(i) is .Some(entry) { routes.push(entry.call.route) } }
+        for i in link.given_up..link.entries.len() { if link.entries.get(i) is .Some(entry) {
+            // Whoever is being undone has had an answer already.
+            if entry.asked.len() == 0 || entry.asked[0] != UNDOING { routes.push(entry.call.route) }
+        } }
     }
     routes.sort()
     let all: Vec<(u32, u64)> = []
@@ -336,10 +339,14 @@ priv fn put_back(wake: std.sync.Channel<http.OffloadWake>, move w: http.OffloadW
     }
 }
 
-/// The shard leaves its cell for the length of a call, so a handler never runs under the lock.
+/// The shard leaves its cell for the length of a call, so a handler never runs under the lock. Its count of requests stays behind for
+/// `in_flight`: under load the shard is nearly always out.
 priv fn take_shard(cell: std.sync.Shared<std.sync.Mutex<Shard>>) -> Shard {
     let mine = Shard.empty()
-    std.sync.Shared.with_mutex<Shard, ()>(cell, |mut s: Shard| { std.mem.swap(mut s, mut mine) })
+    std.sync.Shared.with_mutex<Shard, ()>(cell, |mut s: Shard| {
+        std.mem.swap(mut s, mut mine)
+        s.waiting = mine.waiting + mine.ready.len()
+    })
     mine
 }
 

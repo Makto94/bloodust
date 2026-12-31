@@ -1,10 +1,10 @@
 /// `/db?id=N` with the framework: the same question and the same answer as the one of `bench/server`.
 namespace cost
 
-@derive(http.Query)
+@derive(Copy, http.Query)
 struct Which { id: i64 }
 
-@derive(dust.Row, std.Json)
+@derive(Copy, dust.Row, std.Json)
 struct World { id: i64, randomnumber: i64 }
 
 layer Cost: dust.Site {

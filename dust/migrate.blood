@@ -7,16 +7,22 @@ bundle Dial = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.R
 /// that may run twice if the server dies in the middle.
 priv const ALONE: str = "-- alone"
 
-/// Those that `$$1` makes: `INDEX name ON`, with quotes or a schema or without.
+/// Before a step that runs alone: which indexes are unfinished already. A second try finds the list of the first.
+priv const REMEMBER: str = """
+    INSERT INTO dust_alone (step, broken) SELECT $$1::text::int, coalesce(array_agg(indexrelid), '{}') FROM pg_index WHERE NOT indisvalid
+    ON CONFLICT (step) DO NOTHING
+    """
+/// After it, on the tables that the step names: those that are new, and an old one that it names too.
 priv const BROKEN: str = """
-    SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid,
-        lower(regexp_replace($$1, '[[:space:]]+', ' ', 'g')) AS step, lower(replace(c.relname, '"', '""')) AS name
-    WHERE NOT i.indisvalid AND (position(' ' || name || ' on ' IN step) > 0 OR position('.' || name || ' on ' IN step) > 0
-        OR position('"' || name || '" on ' IN step) > 0)
+    SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
+    WHERE NOT i.indisvalid AND position(lower(t.relname) IN lower(replace($$2, '""', '"'))) > 0
+        AND (NOT EXISTS (SELECT 1 FROM dust_alone WHERE step = $$1::text::int AND i.indexrelid = ANY (broken))
+            OR position(lower(c.relname) IN lower(replace($$2, '""', '"'))) > 0)
     """
 
 priv const OWN: str = """
     CREATE TABLE IF NOT EXISTS dust_step (step int PRIMARY KEY, hash text NOT NULL, ran timestamptz NOT NULL DEFAULT now());
+    CREATE TABLE IF NOT EXISTS dust_alone (step int PRIMARY KEY, broken oid[] NOT NULL);
     CREATE UNLOGGED TABLE IF NOT EXISTS dust_hit (key text PRIMARY KEY, slot bigint NOT NULL, hits bigint NOT NULL, ends timestamptz NOT NULL);
     CREATE TABLE IF NOT EXISTS dust_job (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL, input text NOT NULL,
         tries int NOT NULL DEFAULT 0, due timestamptz NOT NULL DEFAULT now(), added timestamptz NOT NULL DEFAULT now());
@@ -58,7 +64,7 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { Dia
         }
         let mark = "INSERT INTO dust_step (step, hash) VALUES (${i + 1}, '$hash')"
         if steps[i].trim().starts_with(ALONE) {
-            no_broken_index(mut conn, i, steps[i])?
+            let _ = conn.query(REMEMBER, [pg.Param.text("${i + 1}")], 0, .Auto) catch { e => fail told(e) }
             let _ = conn.simple_query(steps[i]) catch { e => fail Wrong { what: "step ${i + 1}: ${bloodust.explain(e, steps[i])}" } }
             no_broken_index(mut conn, i, steps[i])?
             let _ = conn.simple_query(mark) catch { e => fail told(e) }
@@ -74,7 +80,7 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { Dia
 
 /// `CREATE INDEX CONCURRENTLY` that fails leaves an index that holds nothing back, and `IF NOT EXISTS` then takes it for a good one.
 priv fn no_broken_index(mut conn: pg.Conn, i: u64, step: str) needs { Dial } fails { Wrong } {
-    let found = conn.query(BROKEN, [pg.Param.text(step)], 0, .Auto) catch { e => fail told(e) }
+    let found = conn.query(BROKEN, [pg.Param.text("${i + 1}"), pg.Param.text(step)], 0, .Auto) catch { e => fail told(e) }
     if found.rows.len() == 0 { return }
     let name = text_of(found.rows[0][0])
     fail Wrong { what: "step ${i + 1}: an earlier try left the index `$name` unfinished. Run `DROP INDEX CONCURRENTLY $name`, put right what stopped it, such as two equal rows, and start again" }

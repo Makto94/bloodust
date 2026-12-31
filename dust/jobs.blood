@@ -103,14 +103,15 @@ priv fn work_through(mut conn: pg.Conn, rules: Rules, watch: std.sync.Shared<std
                 did = true
                 let name = cell(taken, 0)
                 let tries = cell(taken, 2)
+                let shown = bloodust.on_one_line(name)
                 // One that ends the process leaves no other trace.
-                if tries != "1" { std.sys.Stdio.eprintln("dust: job $id `$name`: try $tries of $TRIES") }
+                if tries != "1" { std.sys.Stdio.eprintln("dust: job $id `$shown`: try $tries of $TRIES") }
                 let gave_up: Option<str> = if handled.contains(name) { run_job(mut conn, id, name, cell(taken, 1), rules, watch)? }
                     else if Site.work(name, cell(taken, 1)) is .Some(_) {
                         delete(mut conn, id, watch)?
                         .None
                     } else { .Some("`work` returned nothing") }
-                if gave_up is .Some(why) { std.sys.Stdio.eprintln("dust: job $id `$name` gave up, try $tries of $TRIES: $why") }
+                if gave_up is .Some(why) { std.sys.Stdio.eprintln("dust: job $id `$shown` gave up, try $tries of $TRIES: $why") }
             }
             let _ = say(mut conn, UNLOCK, id, 6, watch)?
         }

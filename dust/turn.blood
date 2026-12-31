@@ -92,7 +92,7 @@ fn why_of(why: bloodust.Failure) -> (u16, str) { (bloodust.plain_failure(why).st
 /// A failure for the log. The visitor never sees it.
 fn words(why: bloodust.Failure) -> str {
     match why {
-        .Refused { code, message } => "PostgreSQL refused: ${bloodust.on_one_line(message)} ($code)",
+        .Refused { code, message } => "PostgreSQL refused: ${refusal_words(code, message)}",
         .Lost => "the connection to PostgreSQL ended before the answer",
         .TimedOut => "PostgreSQL did not answer in time",
         .Busy => "too many requests are waiting",
@@ -122,4 +122,17 @@ fn dress(move response: http.Response, rules: Rules) -> http.Response {
         if plain || dressed.header(name) is .None { dressed = (move dressed).with_added_header(name, value) }
     }
     dressed
+}
+
+/// What the log says of a refusal. In class 22 the message quotes the value, and a visitor may have written it: it stays out.
+fn refusal_words(code: str, message: str) -> str {
+    if !code.starts_with("22") { return "${bloodust.on_one_line(message)} ($code)" }
+    match code {
+        "22P02" | "22007" => "a value is not written as its type wants ($code)",
+        "22003" | "22008" => "a value is out of range ($code)",
+        "22001" => "a value is too long ($code)",
+        "22012" => "division by zero ($code)",
+        "22021" => "a text holds a byte that is not allowed ($code)",
+        _ => "a value does not fit ($code)",
+    }
 }

@@ -69,7 +69,14 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
                     let params: Vec<pg.Param> = []
                     for value in values { params.push(param_of(value)) }
                     match try tell(mut conn, sql, params, watch) {
-                        .Ok(found) => said.push(.Rows(bloodust.Answers.of(found))),
+                        .Ok(found) => {
+                            // Written by hand, it would swallow the next job too.
+                            if ["BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK"].any({ tag => found.command_tag == tag }) {
+                                let _ = tell(mut conn, "ROLLBACK", [], watch)?
+                                return .Some("`$sql`: a transaction begins with `c.hold()?`, a `return` saves it and `fail` undoes it")
+                            }
+                            said.push(.Rows(bloodust.Answers.of(found)))
+                        }
                         .Err(.Server(e)) => {
                             no = .Some(e.clone())
                             break
@@ -102,7 +109,7 @@ fn run_job(mut conn: pg.Conn, id: str, name: str, input: str, rules: Rules, watc
 priv fn refusal_of(move ended: Result<pg.QueryResult, pg.Error>) -> Option<str> fails { pg.Error } {
     match ended {
         .Ok(_) => .None,
-        .Err(.Server(e)) => .Some("${bloodust.on_one_line(e.message)} (${e.code})"),
+        .Err(.Server(e)) => .Some(refusal_words(e.code, e.message)),
         .Err(e) => fail e.clone(),
     }
 }

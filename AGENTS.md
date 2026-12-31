@@ -50,7 +50,7 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 | visitor's address | `c.address()`: what the proxy in front wrote; use it in the key of `c.limit`, with the name: a limit by name alone lets a stranger keep its owner out |
 | passwords | `c.hash_password(p)?`, `c.check_password(p, saved)?` with `None` when nobody has that name |
 | later | `c.later("remind", "7")` or `c.later_in(3600, "remind", "7")`, and in `routes` `r.job("remind") { c => try remind(mut c) }`: a handler like the others, where `c.input` is `"7"` and the end is `dust.done()`. `fail` has it tried again. Without a handler it goes to `Site.work` |
-| a job that repeats | the handler ends with `c.later_in(86400, "sweep", "")`; a migration step leaves the first: `INSERT INTO dust_job (name, input) VALUES ('sweep', '')` |
+| a job that repeats | the last thing the handler asks is `c.later_in(86400, "sweep", "")`, or it begins with `c.hold()?`: then it never becomes two; a migration step leaves the first: `INSERT INTO dust_job (name, input) VALUES ('sweep', '')` |
 | call another service | `c.work("pay", text)?`, done by `Site.work` away from the page: `None` when it gave up |
 
 ## Rules that keep data right

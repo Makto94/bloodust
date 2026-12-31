@@ -247,3 +247,8 @@ test "a long key is shortened, and what a visitor wrote stays out of the log" {
         assert bad.status == 400 && bad.why == "the field 'count' does not fit its type"
     }
 }
+
+test "a refusal is told without the value that somebody wrote" {
+    assert !words(.Refused { code: "22007", message: "invalid input syntax for type date: \"4111\"" }).contains("4111")
+    assert words(.Refused { code: "42P01", message: "relation \"a\"\u{1b}\ndoes not exist" }) == "PostgreSQL refused: relation \"a\"  does not exist (42P01)"
+}

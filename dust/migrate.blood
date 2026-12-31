@@ -13,21 +13,24 @@ priv const OWN: str = """
 
 fn told(e: pg.Error) -> Wrong { Wrong { what: bloodust.explain(e, "") } }
 
-/// Runs the steps that have not run yet, each in a transaction with its own mark. Two servers that start together take turns.
-fn migrate(database: pg.Config, steps: Vec<str>) -> u64 needs { Dial } fails { Wrong } {
+/// Runs the steps that have not run yet, each in a transaction with its own mark, and tells it. Two servers that start together take turns.
+/// A program older than the database goes on, so that a release can be taken back: its statements are checked at the start anyway.
+fn migrate(database: pg.Config, steps: Vec<str>) needs { Dial, std.sys.Stdio } fails { Wrong } {
     let conn = pg.connect(database) catch { e => fail told(e) }
     let ran = try migrate_on(mut conn, steps)
     conn.close()
-    ran?
+    let (new, there) = ran?
+    if new > 0 { std.sys.Stdio.eprintln("dust: $new new steps in the database") }
+    if there > steps.len() { std.sys.Stdio.eprintln("dust: the database has $there steps and this program knows ${steps.len()}: it is older") }
 }
 
-priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Wrong } {
+/// How many steps it ran, and how many the database had before.
+priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Wrong } {
     // The lock goes with the connection.
     let _ = conn.simple_query("SET client_min_messages = warning; SELECT pg_advisory_lock(4918402)") catch { e => fail told(e) }
     let _ = conn.simple_query("BEGIN; $OWN COMMIT") catch { e => fail told(e) }
     let known = conn.simple_query("SELECT step, hash FROM dust_step ORDER BY step") catch { e => fail told(e) }
     let rows = known[known.len() - 1].rows.len()
-    if rows > steps.len() { fail Wrong { what: "the database has $rows steps and this program ${steps.len()}: it is older" } }
     let ran: u64 = 0
     for i in 0..steps.len() {
         let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(steps[i])))
@@ -40,7 +43,7 @@ priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> u64 needs { std.sys.Ne
         }
         ran += 1
     }
-    ran
+    (ran, rows)
 }
 
 /// A cell of `pg`, empty when it is NULL.

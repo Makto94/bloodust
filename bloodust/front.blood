@@ -587,8 +587,8 @@ fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options
     if (try App.routes(mut b)) is .Err(_) { return .Some(.Some("two routes answer the same request")) }
     let router = (move b).compile() catch { e => return .Some(.Some("two routes answer the same request: ${std.text.show(e)}")) }
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), options.port)
-    let listening = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_port: options.reactors > 1 || options.workers > 0, backlog: 1024 }) catch {
-        e => return .Some(.Some("cannot listen: ${std.text.show(e.kind)}"))
+    let listening = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_port: options.shares(), backlog: 1024 }) catch {
+        e => return .Some(.Some("cannot listen on port ${options.port}: ${std.text.show(e.kind)}"))
     }
     let (opened, made): (Option<std.sys.Uring>, Option<std.sys.UringWake>) = match std.sys.Net.native_fd(listening) {
         .Some(native) => (std.sys.Uring.open(native), std.sys.UringWake.open(native)),

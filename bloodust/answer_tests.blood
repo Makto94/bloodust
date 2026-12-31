@@ -121,12 +121,12 @@ test "a wrong statement or a wrong count asks nothing" {
     let q = Questions.new(known())
     q.ask(9, [])
     q.ask(0, [])
-    assert q.misasked() && q.bytes.len() == 0
+    assert q.mistake() is .Some(_) && q.bytes.len() == 0
     q.reset()
     q.ask(0, [.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)])
-    assert q.misasked() && q.bytes.len() == 0
+    assert q.mistake() is .Some(_) && q.bytes.len() == 0
     q.reset()
-    assert !q.misasked() && q.count() == 0
+    assert q.mistake() is .None && q.count() == 0
 }
 
 test "an open transaction ends the connection" {
@@ -217,9 +217,9 @@ test "a boolean is read only from a boolean" {
 test "bytes are asked only where they stay bytes" {
     let q = Questions.new([Statement { params: [OID_INT4], columns: [] }, Statement { params: [OID_BYTEA], columns: [.Bytes] }])
     q.ask(1, [.Bytes([1, 2])])
-    assert !q.misasked()
+    assert q.mistake() is .None
     q.ask(0, [.Bytes([1, 2])])
-    assert q.misasked()
+    assert q.mistake() is .Some(_)
     assert takes_bytes(25) && takes_bytes(20_000) && !takes_bytes(1082) && !takes_bytes(16)
     assert kind_of(OID_BYTEA) == .Bytes
 }

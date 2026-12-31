@@ -66,6 +66,10 @@ struct Link {
     /// How many of the oldest entries were asked on a connection that is gone, and why.
     lost: u64,
     timed_out: bool,
+    /// How many of the oldest entries were told 504 already: PostgreSQL still owes their replies.
+    given_up: u64,
+    /// When PostgreSQL has taken too long for the oldest entry, counted from when its turn came.
+    head_by: u64,
     /// A table changed under this connection: it reads what it is still owed, for its `owed` oldest entries, and
     /// then connects again. Whoever comes meanwhile waits in `later` for the new connection.
     leaving: bool,
@@ -82,7 +86,7 @@ fn Link.new(timeout_ms: u64, held: bool) -> Link {
     Link {
         timeout_ms, held, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
-        lost: 0, timed_out: false, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, trouble: "", told: "",
+        lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, trouble: "", told: "",
     }
 }
 
@@ -281,7 +285,7 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
         l.hang_up(now)
         return true
     }
-    if l.phase == .Ready && l.oldest_is_late(now) {
+    if l.phase == .Ready && (if l.held { l.oldest_is_late(now) } else { l.entries.len() > 0 && l.head_by <= now }) {
         l.trouble = "PostgreSQL did not answer within ${l.timeout_ms} ms"
         l.hang_up(now)
         l.timed_out = true
@@ -319,6 +323,12 @@ fn Link.goes_before(l: Link, other: Link) -> bool {
 fn Link.oldest_is_late(l: Link, now: u64) -> bool {
     let .Some(oldest) = l.entries.front() else { return false }
     oldest.due <= now
+}
+
+/// The oldest entry has its turn from now: `statement_timeout` holds for each of its statements.
+fn Link.mind_head(mut l: Link, now: u64) {
+    let .Some(oldest) = l.entries.front() else { return }
+    l.head_by = now + (l.timeout_ms * std.num.max<u64>(oldest.asked.len(), 1) + GRACE_MS) * 1_000_000
 }
 
 fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
@@ -473,6 +483,8 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
         l.ask.consume(l.ask_at)
         l.ask_at = 0
     }
+    let more = std.num.max<u64>(q.asked.len(), 1) - 1
+    if l.entries.len() == 0 { l.head_by = due + l.timeout_ms * more * 1_000_000 }
     if l.leaving {
         l.later.push_bytes(q.bytes.view_of())
         l.later.push_str("S\0\0\0\x04")

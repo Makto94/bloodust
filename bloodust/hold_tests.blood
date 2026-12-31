@@ -129,7 +129,7 @@ test "the line for a held link is not endless" {
 
 test "a request can be held only where there are links for it" {
     provide { Mute } {
-        let s = Shard.new(Options { links: 1 })
+        let s = Shard.new(Options { held_links: 0, links: 1 })
         s.questions = asking(1)
         s.questions.hold()
         s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1)

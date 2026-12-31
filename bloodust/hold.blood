@@ -67,7 +67,7 @@ fn Shard.start_held(mut s: Shard, now: u64) -> bool needs { App, std.sys.Net } {
         moved = true
         if free is .Some(at) { s.links[at].begin(move held, now) } else {
             s.waiting -= 1
-            s.reply(held.conn, App.failed(held.call, .Busy))
+            s.fail_to(held.conn, held.call, .Busy, "", now)
         }
     }
     moved
@@ -134,7 +134,7 @@ fn Shard.settle_held(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs {
         if gone {
             s.links[at].lost -= 1
             // Who undoes was answered already, and a connection that ends undoes by itself.
-            if stage != UNDOING { s.reply(conn, App.failed(call, if s.links[at].timed_out { .TimedOut } else { .Lost })) }
+            if stage != UNDOING { s.fail_to(conn, call, if s.links[at].timed_out { .TimedOut } else { .Lost }, "", now) }
         } else if s.links[at].answers.refused is .Some(failure) {
             let outdated = s.links[at].answers.outdated
             let open = s.links[at].answers.open
@@ -184,13 +184,15 @@ priv fn Shard.follow_held(mut s: Shard, at: u64, conn: http.ConnId, route: u32, 
             s.undo(at, conn, move call, now)
         }
         .Wait => {
+            let wrong = if s.questions.job is .Some(_) { "`work` was asked inside a transaction, which would wait for it" }
+                else if s.questions.mistake() is .Some(what) { what } else if s.questions.count() == 0 { NOTHING_ASKED.clone() } else { "" }
             let trouble: Option<Failure> =
-                if s.questions.count() == 0 || s.questions.misasked() || s.questions.job is .Some(_) { .Some(.Misasked) }
+                if wrong.len() > 0 { .Some(.Misasked) }
                 // Written for tables that changed after this transaction began.
                 else if s.questions.edition != s.links[at].edition { .Some(.Busy) }
                 else { .None }
             if trouble is .Some(failure) {
-                s.reply(conn, App.failed(call, failure))
+                s.fail_to(conn, call, failure, wrong, now)
                 s.undo(at, conn, move call, now)
             } else {
                 s.links[at].ask.push_bytes(s.questions.bytes.view_of())

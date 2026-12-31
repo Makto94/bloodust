@@ -27,6 +27,8 @@ struct Shard {
     /// Answers that needed no database, waiting for the end of the turn.
     ready: Vec<http.OffloadResult<http.Outcome>>,
     waiting: u64,
+    /// Not before this moment is it told again that there are too many.
+    crowded_at: u64,
     /// Turns in a row in which nothing arrived.
     idle: u64,
 }
@@ -38,12 +40,12 @@ fn Shard.new(options: Options) -> Shard {
     let held_from = all.len()
     for _ in 0..options.held_links { all.push(Link.new(options.timeout_ms, true)) }
     Shard { links: all, held_from, line: std.VecDeque.new<Held>(), questions: Questions.new([]), jobs: Vec.new(), errands: std.VecDeque.new<Job>(), jobs_given: 0,
-        has_hands: options.hands > 0, ready: Vec.new(), waiting: 0, idle: 0 }
+        has_hands: options.hands > 0, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 }
 }
 
 /// A stand-in that owns nothing.
 fn Shard.empty() -> Shard { Shard { links: Vec.new(), held_from: 0, line: std.VecDeque.new<Held>(), questions: Questions.empty(), jobs: Vec.new(),
-        errands: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, ready: Vec.new(), waiting: 0, idle: 0 } }
+        errands: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 } }
 
 /// A connection that rested may be dead, or hold a reply nobody asked for: only reading tells.
 fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
@@ -72,10 +74,32 @@ fn Shard.shortest(s: Shard, quick: u64, slow: bool) -> u64 {
     best
 }
 
-/// Whether the application returned `.Wait` without asking anything that can be done.
-priv fn Shard.is_misasked(s: Shard) -> bool {
-    if s.questions.job is .Some(_) { return !s.has_hands }
-    s.questions.count() == 0 || s.questions.misasked() || (s.questions.held != .No && s.held_from == s.links.len())
+/// Why nothing of what the application asked can be done; empty when it can.
+priv fn Shard.mistake(s: Shard) -> str {
+    if s.questions.job is .Some(_) { return if s.has_hands { "" } else { "`work` needs `Options.hands`" } }
+    if s.questions.mistake() is .Some(wrong) { return wrong }
+    if s.questions.count() == 0 { return NOTHING_ASKED.clone() }
+    if s.questions.held != .No && s.held_from == s.links.len() { "`hold` needs `Options.held_links`" } else { "" }
+}
+
+const NOTHING_ASKED: str = "`.Wait` was returned and nothing was asked"
+
+/// Answers a request that PostgreSQL did not answer, and tells it. `why` is the mistake of [[Failure.Misasked]].
+fn Shard.fail_to(mut s: Shard, conn: http.ConnId, call: Call, failure: Failure, why: str, now: u64) needs { App } {
+    let route = call.route
+    match failure {
+        .Misasked => App.trouble("route $route: $why"),
+        .TimedOut => App.trouble("route $route: no answer in time"),
+        .Lost => App.trouble("route $route: the connection to PostgreSQL ended before the answer"),
+        .Busy => {
+            if now >= s.crowded_at {
+                s.crowded_at = now + 1_000_000_000
+                App.trouble("route $route: too many requests are waiting, or PostgreSQL is away: 503")
+            }
+        }
+        .Refused { .. } => {}
+    }
+    s.reply(conn, App.failed(call, failure))
 }
 
 /// Settles a request, or puts it in line. `link` is the line it already stood in, if any.
@@ -83,13 +107,14 @@ fn Shard.follow(mut s: Shard, conn: http.ConnId, route: u32, link: Option<u64>, 
     match move next {
         .Reply(response) | .Undo(response) => s.reply(conn, move response),
         .Wait => {
+            let wrong = s.mistake()
             let trouble: Option<Failure> =
-                if s.is_misasked() { .Some(.Misasked) }
+                if wrong.len() > 0 { .Some(.Misasked) }
                 else if s.waiting >= pace.max_waiting { .Some(.Busy) }
                 else { .None }
             if trouble is .Some(failure) {
                 let call = Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) }
-                s.reply(conn, App.failed(call, failure))
+                s.fail_to(conn, call, failure, wrong, now)
             } else if s.questions.job.take() is .Some(job) { s.line_up_work(conn, route, move job, pace, now) }
             else if s.questions.held != .No { s.line_up(conn, route, now) } else {
                 let at = link ?? s.shortest(pace.quick, s.questions.slow)
@@ -121,13 +146,19 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
         }
         let .Some(entry) = s.links[at].entries.pop_front() else { break }
         let Entry { conn, call, kept, .. } = move entry
-        s.waiting -= 1
+        let told = s.links[at].given_up > 0
+        if told { s.links[at].given_up -= 1 } else { s.waiting -= 1 }
+        s.links[at].mind_head(now)
         settled += 1
         if s.links[at].leaving { s.links[at].owed -= 1 }
         if gone {
             s.links[at].lost -= 1
             let failure: Failure = if s.links[at].timed_out { .TimedOut } else { .Lost }
-            s.reply(conn, App.failed(call, failure))
+            if !told { s.fail_to(conn, call, failure, "", now) }
+        } else if told {
+            let outdated = s.links[at].answers.outdated
+            s.links[at].answers.forget()
+            if outdated { s.links[at].leave("a table changed: its statements are prepared again", now) }
         } else if s.links[at].answers.refused is .Some(failure) {
             s.questions.kept = move kept
             let next = App.refused(call, failure, mut s.questions)
@@ -148,6 +179,20 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
         s.links[at].hang_up(now)
     }
     settled
+}
+
+/// Tells 504 to whoever waited too long. The connection goes on, and the replies still to come are thrown away: the
+/// requests behind have done nothing wrong.
+fn Shard.give_up_late(mut s: Shard, at: u64, now: u64) needs { App } {
+    if s.is_held(at) || s.links[at].phase != .Ready { return }
+    while s.links[at].entries.get(s.links[at].given_up) is .Some(entry) {
+        if entry.due > now { return }
+        let conn = entry.conn
+        let call = entry.call.clone()
+        s.links[at].given_up += 1
+        s.waiting -= 1
+        s.fail_to(conn, call, .TimedOut, "", now)
+    }
 }
 
 /// Links that learned the statements before a table changed would read the new questions wrong.
@@ -184,8 +229,12 @@ fn Shard.turn(mut s: Shard, target: Target, dialer: Dialer, pace: Pace, now: u64
         if !s.needs_turn(at) { continue }
         let was_ready = s.links[at].phase == .Ready
         if s.links[at].turn(at, target, dialer, mut s.questions, now) { moved = true }
-        if !was_ready && s.links[at].phase == .Ready { s.leave_outdated(now) }
+        if !was_ready && s.links[at].phase == .Ready {
+            s.links[at].mind_head(now)
+            s.leave_outdated(now)
+        }
         if (if s.is_held(at) { s.settle_held(at, pace, now) } else { s.settle(at, pace, now) }) > 0 { moved = true }
+        s.give_up_late(at, now)
         s.tell(at)
     }
     moved
@@ -199,7 +248,7 @@ fn Shard.needs_turn(s: Shard, at: u64) -> bool {
 
 fn Shard.has_work(s: Shard) -> bool {
     if s.waiting > 0 { return true }
-    for at in 0..s.links.len() { if s.links[at].is_connecting() { return true } }
+    for at in 0..s.links.len() { if s.links[at].is_connecting() || s.links[at].entries.len() > 0 { return true } }
     false
 }
 

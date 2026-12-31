@@ -19,7 +19,7 @@ pub struct Settings {
     /// A folder served under `/static/`. It is read once, at the start. Empty: none.
     pub files: str = "",
     /// How the engine runs. `port`, `addr` and `workers` also come from the variables `PORT`, `HOST` and `WORKERS`.
-    pub engine: bloodust.Options = bloodust.Options { held_links: 2, hands: 1 },
+    pub engine: bloodust.Options = bloodust.Options {},
 }
 
 pub bundle System = { bloodust.System, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls }
@@ -54,8 +54,8 @@ priv fn database_of(settings: Settings) -> pg.Config needs { std.sys.Env } fails
 }
 
 priv fn migrate_only(settings: Settings) needs { Site, System } fails { Wrong } {
-    let ran = migrate(database_of(settings)?, Site.migrations())?
-    std.sys.Stdio.eprintln("dust: $ran new steps, ${Site.migrations().len()} in all")
+    migrate(database_of(settings)?, Site.migrations())?
+    std.sys.Stdio.eprintln("dust: the database is ready")
 }
 
 priv fn number(name: str, usual: u64, most: u64) -> u64 needs { std.sys.Env } fails { Wrong } {
@@ -106,8 +106,7 @@ pub fn serve(settings: Settings) needs { Site, System } fails { Wrong } {
     }
     let files = if settings.files.len() > 0 { load_files(settings.files)? } else { [] }
     if !bloodust.is_worker() {
-        let ran = migrate(database, Site.migrations())?
-        if ran > 0 { std.sys.Stdio.eprintln("dust: $ran new steps in the database") }
+        migrate(database, Site.migrations())?
         std.sys.Stdio.eprintln("dust: http://localhost:${options.port}")
     }
     provide { Bridge(rules_of(settings, secret), files, database.clone()) } {

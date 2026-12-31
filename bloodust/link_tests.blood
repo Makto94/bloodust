@@ -404,3 +404,35 @@ test "a changed table costs nothing to the requests around it" {
         assert s.shortest(2, false) == 1
     }
 }
+
+test "who waited too long is told, and those behind go on" {
+    let s = Shard.new(Options { links: 1 })
+    provide { std.sys.Net.Live, Mute } {
+        s.links[0].phase = .Ready
+        s.links[0].edition = 1
+        for due in [100u64, 200] {
+            s.questions = asking(7)
+            s.links[0].owe(http.RequestMeta {}.conn_id, 1, due, mut s.questions)
+            s.waiting += 1
+        }
+        s.give_up_late(0, 150)
+        assert s.waiting == 1 && s.last_status() == 504 && s.links[0].entries.len() == 2 && s.links[0].phase == .Ready
+        s.give_up_late(0, 150)
+        assert s.ready.len() == 1 && s.has_work()
+        // The late reply comes and is thrown away, the next one is for who is still there.
+        s.links[0].answers.data.push_bytes(b"E\0\0\0\x0cC22003\0\0Z\0\0\0\x05I")
+        assert s.settle(0, PACE, 160) == 1 && s.ready.len() == 1 && s.links[0].given_up == 0
+        assert s.links[0].head_by > 5_000_000_000
+        s.links[0].answers.data.push_bytes(b"E\0\0\0\x0cC22003\0\0Z\0\0\0\x05I")
+        assert s.settle(0, PACE, 170) == 1 && s.ready.len() == 2 && s.last_status() == 400 && s.waiting == 0 && !s.has_work()
+        // A connection that ends after somebody was told answers only the others.
+        for due in [300u64, 900] {
+            s.questions = asking(7)
+            s.links[0].owe(http.RequestMeta {}.conn_id, 1, due, mut s.questions)
+            s.waiting += 1
+        }
+        s.give_up_late(0, 400)
+        s.links[0].lose_all()
+        assert s.settle(0, PACE, 410) == 2 && s.ready.len() == 4 && s.last_status() == 503 && s.waiting == 0 && s.links[0].given_up == 0
+    }
+}

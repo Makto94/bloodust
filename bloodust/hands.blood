@@ -64,7 +64,7 @@ fn Shard.turn_work(mut s: Shard, hands: Hands, pace: Pace, now: u64) -> bool nee
             moved = true
             let Busy { conn, call, .. } = s.jobs.swap_remove(at) ?? break
             s.waiting -= 1
-            s.reply(conn, App.failed(call, .TimedOut))
+            s.fail_to(conn, call, .TimedOut, "", now)
         }
     }
     while s.errands.pop_front() is .Some(job) {

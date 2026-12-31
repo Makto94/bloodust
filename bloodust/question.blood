@@ -52,10 +52,12 @@ pub struct Questions {
     kept: Option<Kept>,
     /// The words of the statements, for [[Questions.find]].
     texts: Vec<str>,
+    /// What is wrong with a question that could not be asked.
+    wrong: str,
 }
 
 pub fn Questions.new(known: Vec<Statement>) -> Questions {
-    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new() }
+    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new(), wrong: "" }
 }
 
 /// How many questions have been asked since the last request.
@@ -93,7 +95,9 @@ pub fn Questions.find(q: Questions, text: str) -> Option<u64> {
 /// Asks statement `index` of [[App.statements]]. A wrong index, a wrong number of values, or bytes for a parameter
 /// that is not `bytea` or text ask nothing, and the request ends with [[Failure.Misasked]].
 pub fn Questions.ask(mut q: Questions, index: u64, values: [Value]) {
-    if index >= q.known.len() || !fit_all(q.known[index].params, values) {
+    let wrong = q.misfit(index, values)
+    if wrong.len() > 0 {
+        if q.wrong.len() == 0 { q.wrong = move wrong }
         q.asked.push(MISASKED)
         return
     }
@@ -113,10 +117,13 @@ pub fn Questions.ask(mut q: Questions, index: u64, values: [Value]) {
     q.asked.push(index.to_u32())
 }
 
-priv fn fit_all(params: [u32], values: [Value]) -> bool {
-    if params.len() != values.len() { return false }
-    for i in 0..values.len() { if values[i] is .Bytes(_) && !takes_bytes(params[i]) { return false } }
-    true
+/// Why statement `index` cannot be asked with `values`; empty when it can.
+priv fn Questions.misfit(q: Questions, index: u64, values: [Value]) -> str {
+    if index >= q.known.len() { return "statement $index was asked, and `statements` has ${q.known.len()} of them, from 0" }
+    let params = q.known[index].params.view_of()
+    if params.len() != values.len() { return "statement $index takes ${params.len()} values and got ${values.len()}" }
+    for i in 0..values.len() { if values[i] is .Bytes(_) && !takes_bytes(params[i]) { return "statement $index got `Bytes` for $$${i + 1}, which is not a bytea" } }
+    ""
 }
 
 /// Bytes travel as they are. Another built-in type would read them as its own binary form: four letters sent to an
@@ -130,7 +137,8 @@ fn takes_bytes(oid: u32) -> bool {
 
 priv const MISASKED: u32 = 0xffff_ffff
 
-fn Questions.misasked(q: Questions) -> bool { q.asked.contains(MISASKED) }
+/// What is wrong with what was asked, if anything: the request would end with [[Failure.Misasked]]. For the tests of an application.
+pub fn Questions.mistake(q: Questions) -> Option<str> { if q.wrong.len() > 0 { .Some(q.wrong.clone()) } else { .None } }
 
 /// Takes what a link has just learned, and returns its edition.
 fn Questions.learn(mut q: Questions, known: Vec<Statement>) -> u64 {
@@ -150,6 +158,7 @@ fn Questions.reset(mut q: Questions) {
     q.held = .No
     q.job = .None
     q.kept = .None
+    q.wrong = ""
 }
 
 priv fn in_binary(oid: u32, value: Value) -> bool {
@@ -216,5 +225,5 @@ priv fn close_frame(mut out: std.bytes.Bytes, at: u64) {
 
 /// A stand-in that owns no memory.
 fn Questions.empty() -> Questions {
-    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new() }
+    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new(), wrong: "" }
 }

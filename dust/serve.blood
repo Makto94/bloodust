@@ -73,9 +73,8 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config): bloodust.App 
     fn beside() { do_jobs(database) }
 }
 
-fn failed_page(call: bloodust.Call, failure: bloodust.Failure, rules: Rules) -> http.Response needs { Site, std.sys.Stdio } {
+fn failed_page(call: bloodust.Call, failure: bloodust.Failure, rules: Rules) -> http.Response needs { Site } {
     let status = bloodust.plain_failure(failure).status
-    if rules.log != .Nothing { std.sys.Stdio.eprintln("dust: route ${call.route} $status: ${words(failure)}") }
     dress(Site.oops(status), rules)
 }
 

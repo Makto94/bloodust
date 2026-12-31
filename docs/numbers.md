@@ -99,6 +99,9 @@ how it treats one kind of database error. This is its longest run, 17,393 reads:
 | Median time | 6.3 ms | 4.9 ms |
 | Slowest 1% | 101 ms | 91 ms |
 
+**Again with 0.2.2**, on 31 December: 20,631 reads, none different, none failed. In the longer run, 18,346 reads, BlooDust used 26% less
+processor time (1.8 ms a read against 2.4) and 4.0 MB against 5.5; the median was 4.8 ms against 5.9, the slowest 1% 86 ms against 77.
+
 The time to answer is mostly the database's. The engine of today is built with Blood 0.0.23 and BlooDust with 0.0.28, so
 part of the saving may come from the compiler. It was a mirror: no visitor has been served by BlooDust yet.
 The site is private, so its raw data is not here: take this section as our word, not as proof.

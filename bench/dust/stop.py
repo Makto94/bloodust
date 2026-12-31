@@ -23,9 +23,11 @@ def stop(p, log, got, ts):
 sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
 for workers in ("0", "2"):
     p, log = start(WORKERS=workers); base = 10 * int(workers)
+    # Beside one who never finishes to ask: the count of the requests at work, and not that one, decides how long it goes on.
+    half = socket.create_connection(("127.0.0.1", 8080)); half.sendall(b"POST /tally HTTP/1.1\r\nHost: a\r\nContent-Le")
     got, ts = together([f"/pay/{base + 1}/7500", f"/pay/{base + 2}/7500"]); took, status, said = stop(p, log, got, ts)
     must(f"a stop lets long work end and be written down (workers {workers})", got == [204, 204] and sql(f"select count(*) from moved where id > {base} and id < {base + 9}") == "2", f"{got} {took:.1f} s")
-    must("and says nothing was cut", status == 0 and "the stop cut" not in said, f"{status}")
+    half.close(); must("and says nothing was cut", status == 0 and "the stop cut" not in said, f"{status}")
 p, log = start(); took, status, _ = stop(p, log, [], []); must("with nobody waiting it is quick", status == 0 and took < 1.5, f"{took:.2f} s")
 p, log = start(); mute = socket.create_connection(("127.0.0.1", 8080)); half = socket.create_connection(("127.0.0.1", 8080)); half.sendall(b"POST /tally HTTP/1.1\r\nHost: a\r\nContent-Le")
 took, status, _ = stop(p, log, [], []); must("a client that says nothing does not hold it for long", status == 0 and took < 7, f"{took:.2f} s"); mute.close(); half.close()

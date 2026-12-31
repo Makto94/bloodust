@@ -249,13 +249,14 @@ test "a long key is shortened, and what a visitor wrote stays out of the log" {
 }
 
 test "a wrong address of the database says why, and never repeats what is in it" {
-    assert wrong_url("postgres://me:one%3Ftwo@db.example/db?sslmode=verify-full") is .None && wrong_url("postgresql://me@127.0.0.1/me") is .None
+    assert wrong_url("postgres://me:one%3Ftwo@db.example/db?sslmode=verify-full") is .None && wrong_url("POSTGRESQL://me@127.0.0.1/me") is .None
     for (url, why) in [("postgres://me@h/db?channel_binding=require", "channel_binding"), ("postgres://me@h/db?sslrootcert=/ca.pem", "roots_pem"),
-        ("postgres://me@h/db?sslmode=verify-ca", "verify-full"), ("mysql://me@h/db", "postgres://"), ("postgres://h/db", "missing user")] {
+        ("postgres://me@h/db?sslmode=verify-ca", "verify-full"), ("mysql://me@h/db", "postgres://"), ("postgres://h/db", "missing user"),
+        ("postgres://me@h/db?connect_timeout=soon", "seconds"), ("postgres://me@h:0/db", "65535")] {
         assert (wrong_url(url) ?? "").contains(why)
     }
     // Each has "Kiwi" in the password.
-    for url in ["postgres://me:Zebra@Quo#Kiwi@h/db", "postgres://me:Zebra@Kiwi@h/db", "postgres://me:one?Kiwi=3@h/db", "postgres://me:a@b?Kiwi", "postgres://me:x@Kiwi/c@h/db", "postgres://me:x/Kiwi@h/db",
+    for url in ["postgres://me:Zebra@Quo#Kiwi@h/db", "postgres://me:Zebra@Kiwi@h/db", "postgres://me:one?Kiwi=3@h/db", "postgres://me:a@b?Kiwi", "postgres://me:x@Kiwi/c@h/db", "postgres://me:x/Kiwi@h/db", "postgres://me@h/x@Kiwi",
         "postgres://me@h/db?sslmode=disable;password=Kiwi", "Kiwi://me@h/db", "postgres://me:%Kiwi@h/db", "postgres://me:Kiwi b@h:x/db", "postgres://me@h/db?Kiwi=1"] {
         let .Some(why) = wrong_url(url) else { assert false }
         assert !why.contains("Kiwi") && !why.contains("kiwi")

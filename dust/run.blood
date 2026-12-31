@@ -64,7 +64,8 @@ priv const NOT_HERE: [str; 9] = [
 /// of it end in what `pkg/pg` or the network say.
 fn wrong_url(url: str) -> Option<str> {
     let signs = "write the signs ? # / @ of a password as %3F %23 %2F %40"
-    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") { return .Some("it begins with postgres://") }
+    let small = std.text.lower(url)
+    if !small.starts_with("postgres://") && !small.starts_with("postgresql://") { return .Some("it begins with postgres://") }
     let after = false
     let named = false
     let slashes: u64 = 0
@@ -80,6 +81,8 @@ fn wrong_url(url: str) -> Option<str> {
     for text in ["missing user", "missing host"] { if why == text { return .Some("$text, or $signs") } }
     if why.contains("'sslrootcert'") { return .Some("instead of sslrootcert, give the certificate to `roots_pem` in bloodust.Options or to the system") }
     if why.contains("sslmode") { return .Some("sslmode is one of disable, prefer, require, verify-full") }
+    if why.contains("connect_timeout") { return .Some("connect_timeout is a number of seconds") }
+    if why.contains("invalid port") { return .Some("the port is a number from 1 to 65535") }
     for name in NOT_HERE { if why.contains("'$name'") { return .Some("$name is not supported: take it away") } }
     if why.contains("URL parameter") { return .Some("a parameter after ? is not known, or $signs") }
     .Some("it looks like postgres://me@127.0.0.1/me, or $signs")

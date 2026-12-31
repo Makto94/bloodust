@@ -47,7 +47,10 @@ fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, std.sys.Env, st
 fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, Clubs } {
         let ended = try start()
-        if ended is .Err(e) { std.sys.Stdio.eprintln("clubs: ${e.reason}") }
-        1
+        if ended is .Err(e) {
+            std.sys.Stdio.eprintln("clubs: ${e.reason}")
+            return 1
+        }
+        0
     }
 }

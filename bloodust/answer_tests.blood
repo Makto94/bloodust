@@ -123,6 +123,9 @@ test "a wrong statement or a wrong count asks nothing" {
     q.ask(0, [])
     assert q.misasked() && q.bytes.len() == 0
     q.reset()
+    q.ask(0, [.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)])
+    assert q.misasked() && q.bytes.len() == 0
+    q.reset()
     assert !q.misasked() && q.count() == 0
 }
 
@@ -151,4 +154,72 @@ test "a table that changed is recognised in any language, other refusals are not
     frame(mut a.data, 'E', b"C0A000\0Mcached plan\0RExecInitNode\0\0")
     frame(mut a.data, 'Z', b"I")
     assert a.read_on([0]) == .Whole && !a.outdated
+}
+
+test "a reply that has begun does not keep the delivered ones in memory" {
+    let a = fresh()
+    let one = two_questions()
+    let half = one.len() / 2
+    a.data.push_bytes(one.view_of()[0..half])
+    // The next reply has always begun, as under a steady load.
+    for _ in 0..500 {
+        assert a.read_on([0, 1]) == .NotYet
+        a.compact()
+        // The rows already read move with their bytes.
+        assert a.rows.len() == 2 && a.int(0, 0, 0) == .Some(7)
+        a.data.push_bytes(one.view_of()[half..one.len()])
+        a.data.push_bytes(one.view_of()[0..half])
+        assert a.read_on([0, 1]) == .Whole
+        expect_two_questions(a)
+        a.forget()
+        assert a.held() == half
+    }
+    assert a.data.len() < 4 * one.len()
+}
+
+test "a large answer gives its memory back" {
+    let a = fresh()
+    a.data.reserve(4_000_000)
+    let one = two_questions()
+    a.data.push_bytes(one.view_of())
+    assert a.read_on([0, 1]) == .Whole
+    a.forget()
+    assert a.data.cap() <= 1_048_576
+}
+
+test "a row that lies about its lengths is refused" {
+    for body in ["", "\0", "\0\x01\x7f\0\0\0", "\0\x01\0\0\0\x02a", "\0\x01\0\0\0\x01ab", "\0\x02\0\0\0\x01a"] {
+        let a = fresh()
+        frame(mut a.data, '2', b"")
+        frame(mut a.data, 'D', body)
+        assert a.read_on([0]) == .Broken
+    }
+}
+
+test "a boolean is read only from a boolean" {
+    let a = fresh()
+    a.known = [Statement { params: [], columns: [.Text, .Int] }]
+    for (cell, wanted) in [("t", Option<bool>.Some(true)), ("f", .Some(false)), ("true", .None), ("x", .None)] {
+        frame(mut a.data, '2', b"")
+        let body = std.bytes.Bytes.new()
+        body.push_u16_be(2)
+        body.push_u32_be(cell.len().to_u32())
+        body.push_str(cell)
+        body.push_u32_be(1)
+        body.push_str("t")
+        frame(mut a.data, 'D', body.view_of())
+        frame(mut a.data, 'Z', b"I")
+        assert a.read_on([0]) == .Whole && a.bool(0, 0, 0) == wanted && a.bool(0, 0, 1) == .None
+        a.forget()
+    }
+}
+
+test "bytes are asked only where they stay bytes" {
+    let q = Questions.new([Statement { params: [OID_INT4], columns: [] }, Statement { params: [OID_BYTEA], columns: [.Bytes] }])
+    q.ask(1, [.Bytes([1, 2])])
+    assert !q.misasked()
+    q.ask(0, [.Bytes([1, 2])])
+    assert q.misasked()
+    assert takes_bytes(25) && takes_bytes(20_000) && !takes_bytes(1082) && !takes_bytes(16)
+    assert kind_of(OID_BYTEA) == .Bytes
 }

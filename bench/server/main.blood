@@ -172,10 +172,27 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let options = bloodust.Options {
         addr: http.ANY_ADDR, port: env_u64("PORT", 8080).to_u16(), reactors: env_u64("REACTORS", 1), links: env_u64("LINKS", 1),
         timeout_ms: env_u64("TIMEOUT_MS", 5000), nap_step_ns: env_u64("NAP_STEP_NS", 8_000), nap_max_ns: env_u64("NAP_MAX_NS", 200_000),
+        front: if env_u64("LEAN", 0) == 1 { .Lean } else { .Standard },
     }
     let seed = std.sync.Shared.new_atomic<u64>(std.sys.Clock.now())
     defer seed.release_atomic()
-    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, Bench(seed) } { try bloodust.serve(move database, options) }
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    // A build that records a profile writes it when it ends: STOP_AFTER_MS ends it.
+    let lasts = env_u64("STOP_AFTER_MS", 0)
+    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, Bench(seed) } {
+        scope {
+            let clock = fork {
+                if lasts > 0 {
+                    std.sys.Clock.sleep(std.time.nanos(lasts * 1_000_000))
+                    stop.notify_all()
+                }
+            }
+            let ended = try bloodust.serve_until(move database, options, stop)
+            clock.join_ok()
+            ended
+        }
+    }
     if ended is .Err(e) {
         std.sys.Stdio.eprintln("bench: ${e.reason}")
         return 1

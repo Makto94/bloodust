@@ -80,7 +80,8 @@ fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, std.sys.Env, st
     let database = pg.Config.from_url(std.sys.Env.var("DATABASE_URL") ?? "postgres://postgres@127.0.0.1/postgres") catch {
         _ => fail bloodust.Stopped { reason: "DATABASE_URL is not valid" }
     }
-    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 0
+    if port == 0 || port > 65_535 { fail bloodust.Stopped { reason: "PORT must be from 1 to 65535" } }
     std.sys.Stdio.eprintln("booking: starting on http://localhost:$port")
     bloodust.serve(move database, bloodust.Options { port: port.to_u16() })?
 }
@@ -88,7 +89,10 @@ fn start() needs { bloodust.App, bloodust.System, crypto.Crypto, std.sys.Env, st
 fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, Booking } {
         let ended = try start()
-        if ended is .Err(e) { std.sys.Stdio.eprintln("booking: ${e.reason}") }
-        1
+        if ended is .Err(e) {
+            std.sys.Stdio.eprintln("booking: ${e.reason}")
+            return 1
+        }
+        0
     }
 }

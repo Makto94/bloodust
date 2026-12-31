@@ -33,6 +33,30 @@ test "a reply without a request is noticed, a notice is not" {
     l.answers.wipe()
     l.answers.data.push_bytes(b"2\0\0\0\x04")
     assert l.has_stray_reply()
+    l.answers.wipe()
+    l.answers.data.push_bytes(b"N\0\0\0\x04S\0\0\0\x052\0\0\0\x042\0\0\0\x04")
+    assert l.has_stray_reply()
+}
+
+test "a server that skips its proof of the password is refused" {
+    let l = Link.new(1000)
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let (client, _) = pg.ScramClient.client_first("nonce")?
+        l.scram = .Some(move client)
+        l.answers.data.push_bytes(b"Z\0\0\0\x05I")
+        let q = asking(1)
+        assert (try l.shake_hands(here(), mut q)) is .Err(_)
+    }
+}
+
+test "a page too large to leave becomes an error the client can read" {
+    let s = Shard.new(Options { links: 1 })
+    provide { Mute } {
+        s.reply(http.RequestMeta {}.conn_id, http.Response.bytes(200, Vec.filled<u8>(17_000_000, 0)))
+        assert s.last_status() == 500
+        s.reply(http.RequestMeta {}.conn_id, http.Response.bytes(200, Vec.filled<u8>(16_000_000, 0)))
+        assert s.last_status() == 200
+    }
 }
 
 test "a link that is down does not attract requests, and slow ones stay apart" {
@@ -313,4 +337,55 @@ layer Mute: App {
     fn failed(_call: Call, failure: Failure) -> http.Response { plain_failure(failure) }
     fn trouble(_what: str) {}
     fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+test "who comes after a lost connection is not lost with it" {
+    let s = Shard.new(Options { links: 2, timeout_ms: 700 })
+    s.questions = asking(1)
+    provide { std.sys.Net.Live, Mute } {
+        s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 1_000_000)
+        // The limit is the link's own, with a little grace.
+        assert !s.links[0].oldest_is_late(701_000_000) && s.links[0].oldest_is_late(1_000_000_000)
+        s.links[0].lose_all()
+        assert s.settle(0, PACE, 1) == 1 && s.last_status() == 503
+        s.links[0].phase = .Ready
+        s.links[0].edition = 1
+        s.questions = asking(2)
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        s.waiting = 1
+        assert s.settle(0, PACE, 1) == 0 && s.waiting == 1
+    }
+}
+
+test "a changed table costs nothing to the requests around it" {
+    let s = Shard.new(Options { links: 2 })
+    provide { std.sys.Net.Live, Mute } {
+        s.links[0].phase = .Ready
+        s.links[0].edition = 1
+        for id in 1..=2 {
+            s.questions = asking(id.to_i64())
+            s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+            s.waiting += 1
+        }
+        let gone = s.links[0].ask.len()
+        s.links[0].leave("changed", 0)
+        // It still reads for those two; the third waits for the new connection, with its question.
+        assert s.links[0].phase == .Ready && s.links[0].owed == 2
+        s.questions = asking(3)
+        s.links[0].owe(http.RequestMeta {}.conn_id, 1, 50, mut s.questions)
+        s.waiting += 1
+        assert s.links[0].ask.len() == gone && s.links[0].later.len() == gone / 2
+        for _ in 0..2 {
+            s.links[0].answers.data.push_bytes(b"E\0\0\0\x0cC22003\0\0Z\0\0\0\x05I")
+            assert s.settle(0, PACE, 1) == 1 && s.last_status() != 503
+        }
+        assert s.links[0].phase == .Down && s.links[0].entries.len() == 1 && s.links[0].lost == 0
+        assert s.links[0].ask.len() == gone / 2 && !s.links[0].leaving && s.waiting == 1
+        // Another link that works is chosen before one that is leaving.
+        s.links[0].phase = .Ready
+        s.links[0].leaving = true
+        s.links[1].phase = .Ready
+        s.links[1].entries = std.VecDeque.new<Entry>()
+        assert s.shortest(2, false) == 1
+    }
 }

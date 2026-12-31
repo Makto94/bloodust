@@ -65,10 +65,10 @@ pub fn Questions.remember(mut q: Questions, step: u32, move carry: str) {
 /// quick ones. It counts on the first ask only; what [[App.answer]] asks stays on the same link.
 pub fn Questions.take_your_time(mut q: Questions) { q.slow = true }
 
-/// Asks statement `index` of [[App.statements]]. A wrong index or a wrong number of values asks nothing, and the
-/// request ends with [[Failure.Misasked]].
+/// Asks statement `index` of [[App.statements]]. A wrong index, a wrong number of values, or bytes for a parameter
+/// that is not `bytea` or text ask nothing, and the request ends with [[Failure.Misasked]].
 pub fn Questions.ask(mut q: Questions, index: u64, values: [Value]) {
-    if index >= q.known.len() || q.known[index].params.len() != values.len() {
+    if index >= q.known.len() || !fit_all(q.known[index].params, values) {
         q.asked.push(MISASKED)
         return
     }
@@ -86,6 +86,21 @@ pub fn Questions.ask(mut q: Questions, index: u64, values: [Value]) {
     close_frame(mut q.bytes, start + 1)
     q.bytes.push_str("E\0\0\0\t\0\0\0\0\0")
     q.asked.push(index.to_u32())
+}
+
+priv fn fit_all(params: [u32], values: [Value]) -> bool {
+    if params.len() != values.len() { return false }
+    for i in 0..values.len() { if values[i] is .Bytes(_) && !takes_bytes(params[i]) { return false } }
+    true
+}
+
+/// Bytes travel as they are. Another built-in type would read them as its own binary form: four letters sent to an
+/// `int` would be saved as some number. Types made by the user may be domains over `bytea`, and are trusted.
+fn takes_bytes(oid: u32) -> bool {
+    match oid {
+        OID_BYTEA | 25 | 1042 | 1043 => true,
+        _ => oid >= 16_384,
+    }
 }
 
 priv const MISASKED: u32 = 0xffff_ffff

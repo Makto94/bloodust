@@ -59,6 +59,11 @@ struct Link {
     /// How many of the oldest entries were asked on a connection that is gone, and why.
     lost: u64,
     timed_out: bool,
+    /// A table changed under this connection: it reads what it is still owed, for its `owed` oldest entries, and
+    /// then connects again. Whoever comes meanwhile waits in `later` for the new connection.
+    leaving: bool,
+    owed: u64,
+    later: std.bytes.Bytes,
     /// Why the last connection ended, and what the application was told about it.
     trouble: str,
     told: str,
@@ -68,7 +73,7 @@ fn Link.new(timeout_ms: u64) -> Link {
     Link {
         timeout_ms, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
-        lost: 0, timed_out: false, trouble: "", told: "",
+        lost: 0, timed_out: false, leaving: false, owed: 0, later: std.bytes.Bytes.new(), trouble: "", told: "",
     }
 }
 
@@ -78,14 +83,39 @@ fn Link.lose_all(mut l: Link) {
     l.timed_out = false
     l.ask.clear()
     l.ask_at = 0
+    l.leaving = false
+    l.later.clear()
+}
+
+/// Connects again as soon as everything on its way has been read: a question that left may have written something.
+fn Link.leave(mut l: Link, why: str, now: u64) needs { std.sys.Net } {
+    if l.leaving { return }
+    l.trouble = why.clone()
+    l.leaving = true
+    l.owed = l.entries.len()
+    l.leave_if_done(now)
+}
+
+fn Link.leave_if_done(mut l: Link, now: u64) needs { std.sys.Net } {
+    if !l.leaving || l.owed > 0 { return }
+    let later = std.mem.replace(mut l.later, std.bytes.Bytes.new())
+    l.hang_up(now)
+    // They never left: the new connection takes them.
+    l.lost = 0
+    l.ask = move later
 }
 
 /// Whether PostgreSQL sent a reply nobody asked for. Notices and settings may come at any time.
 fn Link.has_stray_reply(l: Link) -> bool {
     let data = l.answers.data.view_of()
-    if l.phase != .Ready || l.entries.len() > 0 || data.len() <= l.answers.next { return false }
-    let tag = data[l.answers.next]
-    tag != 'N' && tag != 'S' && tag != 'A'
+    if l.phase != .Ready || l.entries.len() > 0 { return false }
+    loop (at: u64 = l.answers.next) {
+        if at >= data.len() { return false }
+        if data[at] != 'N' && data[at] != 'S' && data[at] != 'A' { return true }
+        // A notice cut half way: the rest is looked at when it is here.
+        if data.len() < at + 5 { return false }
+        continue(at + 1 + std.num.max<u64>(u32_at(data, at + 1), 4))
+    }
 }
 
 /// The connection is gone: every entry is lost, in order.
@@ -268,7 +298,8 @@ fn Link.holds_older_edition(l: Link) -> bool {
 }
 
 fn Link.goes_before(l: Link, other: Link) -> bool {
-    if (l.phase == .Ready) != (other.phase == .Ready) { return l.phase == .Ready }
+    let ready = l.phase == .Ready && !l.leaving
+    if ready != (other.phase == .Ready && !other.leaving) { return ready }
     l.entries.len() < other.entries.len()
 }
 
@@ -302,7 +333,7 @@ fn Link.exchange(mut l: Link, fd: std.os.Fd, target: Target, mut questions: Ques
         e => { if would_block(e) { return moved } else { fail of_io(e) } }
     }
     if got == 0 { fail Trouble { text: "PostgreSQL closed the connection" } }
-    if l.answers.data.len() > target.max_answer { fail Trouble { text: "an answer is larger than Options.max_answer" } }
+    if l.answers.held() > target.max_answer { fail Trouble { text: "an answer is larger than Options.max_answer" } }
     if l.phase != .Ready { l.shake_hands(target, mut questions) catch { e => fail of_pg(e) } }
     true
 }
@@ -378,11 +409,13 @@ fn Link.shake_hands(mut l: Link, target: Target, mut questions: Questions) needs
             }
             .ErrorResponse(e) => fail pg.Error.Server(move e),
             .ReadyForQuery { .. } => {
+                if l.scram is .Some(_) { fail pg.Error.Auth("the server skipped its half of SCRAM") }
                 if l.phase == .Learning || target.statements.len() == 0 {
                     if l.answers.known.len() != target.statements.len() { fail pg.Error.Protocol("statements without a description") }
                     l.edition = questions.learn(l.answers.known)
                     if l.holds_older_edition() { l.lose_all() }
                     l.phase = .Ready
+                    l.answers.forget()
                     return
                 }
                 l.phase = .Learning
@@ -418,8 +451,13 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
         l.ask.consume(l.ask_at)
         l.ask_at = 0
     }
-    l.ask.push_bytes(q.bytes.view_of())
-    l.ask.push_str("S\0\0\0\x04")
+    if l.leaving {
+        l.later.push_bytes(q.bytes.view_of())
+        l.later.push_str("S\0\0\0\x04")
+    } else {
+        l.ask.push_bytes(q.bytes.view_of())
+        l.ask.push_str("S\0\0\0\x04")
+    }
     l.entries.push_back(Entry {
         conn, due, edition: q.edition, asked: std.mem.take(mut q.asked),
         call: Call { route, step: q.step, carry: std.mem.take(mut q.carry) },

@@ -50,6 +50,16 @@ pub fn on(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32)
     b.add(method, pattern, id, http.RoutePolicy { body_plan: .Worker {} })?
 }
 
+/// The two HTTP loops.
+@derive(Copy, Eq, Show)
+pub enum Front.Kind {
+    /// `pkg/http`'s own, on every system.
+    Standard,
+    /// Ours, lighter, for Linux with io_uring; where there is none, the standard one runs instead. It ignores
+    /// `queue_at_cap`, `max_requests` and `read_progress_ms` of [[http.Config]].
+    Lean,
+}
+
 pub struct Options {
     pub addr: u32 = http.LOOPBACK,
     pub port: u16 = 8080,
@@ -72,20 +82,51 @@ pub struct Options {
     pub max_answer: u64 = 67_108_864,
     pub drain_ms: u64 = 2000,
     pub http: http.Config = http.Config {},
+    /// Which HTTP loop runs under the application.
+    pub front: Front.Kind = .Standard,
     pub nap_step_ns: u64 = 8_000,
     pub nap_max_ns: u64 = 200_000,
+}
+
+/// What is wrong with these options, if anything: found at start, not by the first request that meets it.
+fn Options.problem(o: Options) -> Option<str> {
+    if o.reactors == 0 || o.links == 0 { return .Some("reactors and links must be at least 1") }
+    if o.reactors > 1024 || o.links > 1024 || o.slow_links > 1024 { return .Some("reactors, links and slow_links must be at most 1024") }
+    // PostgreSQL's own limit for `statement_timeout`, where 0 would mean no limit at all.
+    for ms in [o.timeout_ms, o.slow_timeout_ms, o.connect_ms] {
+        if ms == 0 || ms > 2_147_483_647 { return .Some("timeout_ms, slow_timeout_ms and connect_ms must be from 1 to 2147483647") }
+    }
+    if o.nap_step_ns > 1_000_000_000 || o.nap_max_ns > 1_000_000_000 { return .Some("nap_step_ns and nap_max_ns must be at most a second") }
+    if o.drain_ms > 2_147_483_647 { return .Some("drain_ms must be at most 2147483647") }
+    .None
 }
 
 /// The server could not start, or a reactor stopped.
 pub struct Stopped { pub reason: str }
 
-pub bundle System = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+pub bundle System = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix }
 
-/// [[serve_until]] with nothing to stop it.
+/// Serves until the process is told to stop (SIGTERM, as a deploy or `docker stop` sends, or Ctrl-C), then ends like
+/// [[serve_until]]. Call it before anything that starts threads: they would take the signal first.
 pub fn serve(move database: pg.Config, options: Options) needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
-    let never = std.sync.WaitFlag.new()
-    defer never.close()
-    serve_until(move database, options, never)?
+    let watcher = std.sys.Signals.open([.Term, .Int]) catch { e => fail Stopped { reason: "cannot watch signals: ${std.text.show(e.kind)}" } }
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    let ended = std.sync.WaitFlag.new()
+    defer ended.close()
+    let outcome = scope {
+        let serving = fork {
+            defer ended.notify_all()
+            try serve_until(database.clone(), options, stop)
+        }
+        while !ended.is_set() {
+            let told = std.sys.Signals.wait(watcher, .Some(200_000_000)) ?? .None
+            if told is .Some(_) { stop.notify_all() }
+        }
+        serving.join_ok()
+    }
+    watcher.close() ?? ()
+    outcome?
 }
 
 /// Serves until `stop` is set, then stops accepting, answers who is waiting within `options.drain_ms`, and returns.
@@ -96,7 +137,7 @@ pub fn serve(move database: pg.Config, options: Options) needs { App, System, st
 pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.WaitFlag)
     needs { App, System, std.tasks.Tasks, crypto.Crypto } fails { Stopped } {
     if database.sslmode is .Require || database.sslmode is .VerifyFull { fail Stopped { reason: "TLS to PostgreSQL is not supported" } }
-    if options.reactors == 0 || options.links == 0 { fail Stopped { reason: "reactors and links must be at least 1" } }
+    if options.problem() is .Some(reason) { fail Stopped { reason } }
     if database.sslmode != .Disable && !is_local(database.host) {
         App.trouble("the connection to ${database.host} is not encrypted: add sslmode=disable to say you know")
     }
@@ -140,8 +181,6 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     let dialer = Dialer.new(shard.links.len())
     defer dialer.close()
     shard.links[0].open_first(target, dialer, mut shard.questions)?
-    let cell = std.sync.Shared.new_mutex<Shard>(move shard)
-    defer cell.release_mutex()
     let settings = http.ServerConfig {
         addr: options.addr, port: options.port, reuseport: options.reactors > 1, max_conns: options.max_conns, config: options.http,
         drain_ms: options.drain_ms,
@@ -149,6 +188,21 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     let pace = Pace {
         quick: options.links, max_waiting: options.max_waiting, nap_step_ns: options.nap_step_ns, nap_max_ns: options.nap_max_ns,
     }
+    if options.front == .Lean {
+        let served = scope {
+            let dialing = fork { dial_for(target.path, dialer) }
+            let served = serve_lean(mut shard, target, dialer, options, pace, stop, over)
+            std.tasks.Task.cancel(move dialing)
+            served
+        }
+        if served is .Some(ended) {
+            if ended is .Some(reason) { fail Stopped { reason } }
+            return
+        }
+        App.trouble("no io_uring here: the standard loop serves instead")
+    }
+    let cell = std.sync.Shared.new_mutex<Shard>(move shard)
+    defer cell.release_mutex()
     let wake: std.sync.Channel<http.OffloadWake> = std.sync.Channel.new(1)
     defer wake.close_drain(|move w| w.release())
     let ended: Option<str> = provide { http.SseHub.None, Lane(target.clone(), dialer, pace, cell, wake), http.Ticker.None, http.PipeLane.None, Gate } {
@@ -203,22 +257,29 @@ priv fn run_http(move server: http.BoundServer)
     }
 }
 
+fn Target.place(t: Target) -> str { if t.path.len() > 0 { t.path.clone() } else { "${t.config.host}:${t.config.port}" } }
+
 /// Connects before serving, and waits for it.
 fn Link.open_first(mut l: Link, target: Target, dialer: Dialer, mut questions: Questions)
     needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Stopped } {
     let start = std.sys.Clock.now()
     l.dial(target, start)
     while l.phase != .Ready {
-        if l.phase == .Down { fail Stopped { reason: "PostgreSQL: ${l.trouble}" } }
+        if l.phase == .Down { fail Stopped { reason: "PostgreSQL at ${target.place()}: ${l.trouble}" } }
         // The socket is open already: nothing here asks the dialer.
         if !l.turn(0, target, dialer, mut questions, std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.nanos(500_000)) }
     }
+}
+
+/// The answer to a request that matches no route.
+fn not_served(status: u16, allow: str) -> http.Response {
+    if status == 405 { http.Response.wrong_method(allow) } else { http.Response.status(404) }
 }
 
 layer Gate: http.Exchange needs { App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { App.routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.match_status == 200 { return .Reply(App.inline(req)) }
-        .Reply(http.Response.status(if meta.match_status == 0 { 404 } else { meta.match_status }))
+        .Reply(not_served(meta.match_status, req.allow))
     }
 }

@@ -25,6 +25,8 @@ struct Part { statement: u32, first: u64, changed: u64 }
 pub struct Answers {
     known: Vec<Statement>,
     data: std.bytes.Bytes,
+    /// The reply being read starts here: every byte before it has been delivered.
+    from: u64,
     /// Everything before `next` has been read.
     next: u64,
     rows: Vec<Span>,
@@ -34,8 +36,12 @@ pub struct Answers {
     outdated: bool,
 }
 
+/// The room a buffer starts with, and what it keeps after an answer that needed more.
+priv const ROOM: u64 = 65_536
+priv const ROOM_MAX: u64 = 1_048_576
+
 fn Answers.new() -> Answers {
-    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(65_536), next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
+    Answers { known: Vec.new(), data: std.bytes.Bytes.with_capacity(ROOM), from: 0, next: 0, rows: Vec.new(), parts: Vec.new(), refused: .None, outdated: false }
 }
 
 /// How many questions were answered: as many as were asked.
@@ -91,9 +97,15 @@ pub fn Answers.text(a: Answers, part: u64, row: u64, column: u64) -> Option<str>
     .Some(text)
 }
 
+/// A boolean column. `None` also for a column of another type.
 pub fn Answers.bool(a: Answers, part: u64, row: u64, column: u64) -> Option<bool> {
     let .Some(cell) = a.cell(part, row, column) else { return .None }
-    .Some(cell.len() == 1 && cell[0] == 't')
+    if a.kind(part, column) != .Text || cell.len() != 1 { return .None }
+    match cell[0] {
+        't' => .Some(true),
+        'f' => .Some(false),
+        _ => .None,
+    }
 }
 
 pub fn Answers.float(a: Answers, part: u64, row: u64, column: u64) -> Option<f64> {
@@ -118,7 +130,10 @@ fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
         let end = start + 1 + size
         if have < end { return .NotYet }
         match data[start] {
-            'D' => a.rows.push(Span { at: start + 5, size: size - 4 }),
+            'D' => {
+                if !is_whole_row(data[start + 5..end]) { return .Broken }
+                a.rows.push(Span { at: start + 5, size: size - 4 })
+            }
             '2' => {
                 if a.parts.len() >= asked.len() { return .Broken }
                 a.parts.push(Part { statement: asked[a.parts.len()], first: a.rows.len(), changed: 0 })
@@ -147,30 +162,51 @@ fn Answers.read_on(mut a: Answers, asked: [u32]) -> Reading {
     }
 }
 
+/// Whether the columns of a `DataRow` fill it exactly. A row that lies about its lengths must not read as NULLs.
+priv fn is_whole_row(row: [u8]) -> bool {
+    if row.len() < 2 { return false }
+    let at: u64 = 2
+    for _ in 0..u16_at(row, 0) {
+        if at + 4 > row.len() { return false }
+        let size = u32_at(row, at)
+        at += if size == 0xffff_ffff { 4 } else { 4 + size }
+        if at > row.len() { return false }
+    }
+    at == row.len()
+}
+
 /// Forgets the reply just read and gives its bytes back.
 fn Answers.forget(mut a: Answers) {
     a.rows.clear()
     a.parts.clear()
     a.refused = .None
     a.outdated = false
-    if a.next == a.data.len() {
-        a.data.clear()
-        a.next = 0
-    }
+    a.from = a.next
+    if a.next == a.data.len() { a.empty() }
 }
 
-/// Drops the bytes already read when more are about to come. Only between replies: rows hold positions.
-fn Answers.compact(mut a: Answers) {
-    if a.next > 0 && a.parts.len() == 0 && a.rows.len() == 0 {
-        a.data.consume(a.next)
-        a.next = 0
-    }
+priv fn Answers.empty(mut a: Answers) {
+    if a.data.cap() > ROOM_MAX { a.data = std.bytes.Bytes.with_capacity(ROOM) } else { a.data.clear() }
+    a.from = 0
+    a.next = 0
 }
+
+/// Drops the replies already delivered when more bytes are about to come. Under a steady load the next reply has
+/// always begun, so its rows move with it. Waiting until half the buffer can go keeps the moving cheap.
+fn Answers.compact(mut a: Answers) {
+    if a.from == 0 || a.from < a.data.len() / 2 { return }
+    a.data.consume(a.from)
+    a.next -= a.from
+    for i in 0..a.rows.len() { a.rows[i].at -= a.from }
+    a.from = 0
+}
+
+/// How many bytes are held for replies not delivered yet.
+fn Answers.held(a: Answers) -> u64 { a.data.len() - a.from }
 
 fn Answers.wipe(mut a: Answers) {
     a.forget()
-    a.data.clear()
-    a.next = 0
+    a.empty()
 }
 
 fn u16_at(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }

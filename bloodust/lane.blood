@@ -7,8 +7,9 @@ namespace bloodust
 @derive(Copy)
 struct Pace { quick: u64, max_waiting: u64, nap_step_ns: u64, nap_max_ns: u64 }
 
-/// A pause after which the connections are looked at before they are used.
-const REST_NS: u64 = 50_000_000
+/// The largest page. `pkg/http` closes the connection without a word when a page and its head pass this.
+const MAX_PAGE: u64 = 16_777_216
+const HEAD_ROOM: u64 = 65_536
 const GRACE_MS: u64 = 250
 
 /// Everything one reactor owns.
@@ -20,21 +21,32 @@ struct Shard {
     waiting: u64,
     /// Turns in a row in which nothing arrived.
     idle: u64,
-    /// When the last request came.
-    asked_at: u64,
 }
 
 fn Shard.new(options: Options) -> Shard {
     let all: Vec<Link> = Vec.with_capacity(options.links + options.slow_links)
     for _ in 0..options.links { all.push(Link.new(options.timeout_ms)) }
     for _ in 0..options.slow_links { all.push(Link.new(options.slow_timeout_ms)) }
-    Shard { links: all, questions: Questions.new([]), ready: Vec.new(), waiting: 0, idle: 0, asked_at: 0 }
+    Shard { links: all, questions: Questions.new([]), ready: Vec.new(), waiting: 0, idle: 0 }
 }
 
-/// After a pause the connections may be dead: a restart of PostgreSQL is only seen by reading.
+/// A stand-in that owns nothing.
+fn Shard.empty() -> Shard { Shard { links: Vec.new(), questions: Questions.empty(), ready: Vec.new(), waiting: 0, idle: 0 } }
+
+/// A connection that rested may be dead, or hold a reply nobody asked for: only reading tells.
 fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
-    if s.waiting == 0 && now - s.asked_at > REST_NS { for at in 0..s.links.len() { s.links[at].look_alive(now) } }
-    s.asked_at = now
+    if s.waiting == 0 { for at in 0..s.links.len() { s.links[at].look_alive(now) } }
+}
+
+/// Hands an answer over, unless it is too large to leave.
+fn Shard.reply(mut s: Shard, conn: http.ConnId, move response: http.Response) needs { App } {
+    let size = response.body.len() + response.headers.len()
+    if size > MAX_PAGE - HEAD_ROOM {
+        App.trouble("an answer of $size bytes is larger than a page may be")
+        s.ready.push(http.OffloadResult { conn, value: .Reply(http.Response.status(500)) })
+        return
+    }
+    s.ready.push(http.OffloadResult { conn, value: .Reply(move response) })
 }
 
 /// The link with the shortest line of its kind (the first `quick` links are the quick ones), among those that work.
@@ -51,7 +63,7 @@ fn Shard.shortest(s: Shard, quick: u64, slow: bool) -> u64 {
 /// Settles a request, or puts it in line. `link` is the line it already stood in, if any.
 fn Shard.follow(mut s: Shard, conn: http.ConnId, route: u32, link: Option<u64>, move next: Next, pace: Pace, now: u64) needs { App } {
     match move next {
-        .Reply(response) => s.ready.push(http.OffloadResult { conn, value: .Reply(move response) }),
+        .Reply(response) => s.reply(conn, move response),
         .Wait => {
             let trouble: Option<Failure> =
                 if s.questions.count() == 0 || s.questions.misasked() { .Some(.Misasked) }
@@ -59,7 +71,7 @@ fn Shard.follow(mut s: Shard, conn: http.ConnId, route: u32, link: Option<u64>, 
                 else { .None }
             if trouble is .Some(failure) {
                 let call = Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) }
-                s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+                s.reply(conn, App.failed(call, failure))
             } else {
                 let at = link ?? s.shortest(pace.quick, s.questions.slow)
                 // PostgreSQL stops a slow query by itself. Only if it does not is the connection given up, with whoever is behind.
@@ -92,23 +104,22 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
         let Entry { conn, call, .. } = move entry
         s.waiting -= 1
         settled += 1
+        if s.links[at].leaving { s.links[at].owed -= 1 }
         if gone {
             s.links[at].lost -= 1
             let failure: Failure = if s.links[at].timed_out { .TimedOut } else { .Lost }
-            s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+            s.reply(conn, App.failed(call, failure))
         } else if s.links[at].answers.refused is .Some(failure) {
-            s.ready.push(http.OffloadResult { conn, value: .Reply(App.failed(call, failure)) })
+            s.reply(conn, App.failed(call, failure))
             let outdated = s.links[at].answers.outdated
             s.links[at].answers.forget()
-            if outdated {
-                s.links[at].trouble = "a table changed: its statements are prepared again"
-                s.links[at].hang_up(now)
-            }
+            if outdated { s.links[at].leave("a table changed: its statements are prepared again", now) }
         } else {
             let next = App.answer(call, s.links[at].answers, mut s.questions)
             s.links[at].answers.forget()
             s.follow(conn, call.route, .Some(at), move next, pace, now)
         }
+        s.links[at].leave_if_done(now)
     }
     if s.links[at].has_stray_reply() {
         s.links[at].trouble = "PostgreSQL answered out of turn"
@@ -120,7 +131,7 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
 /// Links that learned the statements before a table changed would read the new questions wrong.
 fn Shard.leave_outdated(mut s: Shard, now: u64) needs { std.sys.Net } {
     for at in 0..s.links.len() {
-        if s.links[at].phase == .Ready && s.links[at].edition != s.questions.edition { s.links[at].hang_up(now) }
+        if s.links[at].phase == .Ready && s.links[at].edition != s.questions.edition { s.links[at].leave("", now) }
     }
 }
 
@@ -177,7 +188,7 @@ layer Lane(target: Target, dialer: Dialer, pace: Pace, shard: std.sync.Shared<st
     http.WorkerLane needs { App, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { false }
-    fn max_response_bytes() -> u64 { 16_777_216 }
+    fn max_response_bytes() -> u64 { MAX_PAGE }
     fn claim_reactor(_reactor_id: u64, move w: http.OffloadWake) -> bool { put_back(wake, move w) }
     fn release_reactor(_reactor_id: u64) {
         let mine = take_shard(shard)
@@ -230,7 +241,7 @@ priv fn put_back(wake: std.sync.Channel<http.OffloadWake>, move w: http.OffloadW
 
 /// The shard leaves its cell for the length of a call, so a handler never runs under the lock.
 priv fn take_shard(cell: std.sync.Shared<std.sync.Mutex<Shard>>) -> Shard {
-    let mine = Shard { links: Vec.new(), questions: Questions.empty(), ready: Vec.new(), waiting: 0, idle: 0, asked_at: 0 }
+    let mine = Shard.empty()
     std.sync.Shared.with_mutex<Shard, ()>(cell, |mut s: Shard| { std.mem.swap(mut s, mut mine) })
     mine
 }

@@ -13,3 +13,17 @@ test "only this machine needs no warning about encryption" {
     assert is_local("/var/run/postgresql") && is_local("127.0.0.1") && is_local("localhost")
     assert !is_local("10.0.0.5") && !is_local("db.example.com")
 }
+
+test "options that would stop the server later are refused at start" {
+    assert (Options {}).problem() is .None
+    let wrong: Vec<Options> = [
+        Options { links: 0 }, Options { links: std.u64.MAX }, Options { timeout_ms: 0 }, Options { slow_timeout_ms: 2_147_483_648 },
+        Options { connect_ms: std.u64.MAX }, Options { nap_max_ns: std.u64.MAX }, Options { drain_ms: std.u64.MAX },
+    ]
+    for o in wrong { assert o.problem() is .Some(_) }
+}
+
+test "a wrong method says which ones are right" {
+    assert not_served(405, "GET, HEAD").header("Allow") == .Some("GET, HEAD")
+    assert not_served(404, "").status == 404 && not_served(0, "").status == 404
+}

@@ -55,12 +55,21 @@ address. There is no login: whoever reaches the port can call every route.
    409, and an impossible value or a missing reference into 400.
 3. **Compare and write in one statement** when a decision depends on a row:
    `UPDATE account SET cents = cents - $$2 WHERE id = $$1 AND cents >= $$2`, then look at `rows.changed(0)`.
-4. **Moving between two rows** is one `ask` with two questions: first `SELECT ... WHERE ... ORDER BY id FOR UPDATE` on both
-   rows, so that two moves in opposite directions cannot block each other, then `WITH t AS (UPDATE ... AND qty >= $$3
-   RETURNING ...) UPDATE ...`. It worked if `rows.changed(1) == 1`.
+4. **Moving between two rows** is one `ask` with two questions. First `SELECT id FROM account WHERE id IN ($$1, $$2) ORDER BY id
+   FOR UPDATE`, so that two moves in opposite directions cannot block each other. Then, in one statement, take and give:
+   `WITH t AS (UPDATE account SET qty = qty - $$3 WHERE id = $$1 AND $$1 <> $$2 AND qty >= $$3 AND EXISTS (SELECT 1 FROM account
+   WHERE id = $$2) RETURNING qty) UPDATE account SET qty = account.qty + $$3 FROM t WHERE account.id = $$2`. It worked if
+   `rows.changed(1) == 1`; if not, nothing was taken. Without the `EXISTS`, a missing destination loses the quantity.
 5. `Lost` and `TimedOut` mean a write **may** have happened. Do not repeat it blindly.
 6. An index out of bounds or an overflow in a handler ends the whole process. Use `get_cloned`, `??` and `parse_*`, and run it
    under something that restarts it.
+
+7. `req.param` gives the raw bytes of the path: `a%20b` stays `a%20b`. Escape text that goes into a page with
+   `html.escape_text` (`Dep { name: "html", source: .Blood }`).
+8. Ask **or** reply: a question asked before returning `.Reply` is thrown away and never reaches PostgreSQL.
+9. After a column changes type, the first request on each connection that touches it gets a 500 (`Refused`, code `0A000`) and
+   changed nothing. The next ones work.
+10. A page may be up to 16 MiB: a larger one becomes a 500. `Options.max_answer` limits what PostgreSQL may send.
 
 ## Check your work
 

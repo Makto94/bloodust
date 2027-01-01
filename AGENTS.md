@@ -81,7 +81,8 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 
 ## Check your work
 
-A `Trial` with status 0 has no answer for a question: `end.why` says which. `Trial.job("remind", "7")` tries a job.
+A `Trial` with status 0 has no answer for a question: `end.why` says which. `Trial.job("remind", "7")` tries a job. After `.refused("40001")` the transaction begins again, as on
+the server: give the answers again.
 
 Write `dust.Trial` tests as in [`library_tests.blood`](examples/library/library_tests.blood), run `blood test`, `blood check` and `blood lint`. Then
 start it and try with `curl`: a good request, a malformed one, a missing row, and the same write many times at once.

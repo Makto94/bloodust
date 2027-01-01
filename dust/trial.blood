@@ -86,7 +86,8 @@ pub fn Trial.changed(move t: Trial, rows: u64) -> Trial {
     own
 }
 
-/// The next question is refused with this SQLSTATE, and with it whatever is asked in the same trip.
+/// The next question is refused with this SQLSTATE, and with it whatever is asked in the same trip. After `40001` and `40P01` the transaction begins
+/// again by itself, as on the server: what follows answers the questions that it asks again.
 pub fn Trial.refused(move t: Trial, code: str) -> Trial {
     let own = move t
     own.said.push(.Refused(.Refused { code: code.clone(), message: "refused in a trial" }))
@@ -139,6 +140,11 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
             let marks: [u64; 8] = [0, t.now.to_u64(), 1, 2, 3, 4, 0, 0]
             let said: Vec<bloodust.Said> = []
             let given: u64 = 0
+            // How often it met another transaction, and its trips since then: `end.trips` counts them all.
+            let met: u64 = 0
+            let trips: u64 = 0
+            // The last of the 100 runs of a job has to end it.
+            let most = if t.job is .Some(_) { MAX_TRIPS - 1 } else { MAX_TRIPS }
             loop {
                 let ctx = new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)
                 ctx.open_session()
@@ -153,6 +159,7 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
                 let .Some(told) = move ended else { return end.with("no handler") }
                 let .Some(back) = move ctx else { return end.with("no handler") }
                 let c = move back
+                let last = told is .Ok(_) && !c.waiting
                 let outcome = c.settle(move told)
                 end.held = c.hold != .No
                 if c.session.changed { end.words = c.session.words.clone() }
@@ -163,7 +170,9 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
                     }
                     .Undo(response) => return end.takes(c.dress(move response, rules)),
                     .Oops { status, why } => return end.with(why).takes(Site.oops(status)),
-                    .Ask { wants, .. } => {
+                    .Ask { wants, hold } => {
+                        if trips == most { return end.with(too_many_trips()).takes(Site.oops(500)) }
+                        trips += 1
                         end.trips += 1
                         let trip: Vec<bloodust.Said> = []
                         // PostgreSQL refuses a trip as a whole.
@@ -183,12 +192,22 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
                                 given += 1
                             }
                         }
-                        if no is .Some(why) { for _ in 0..many { said.push(.Refused(why.clone())) } }
-                        else if trip.len() < many {
-                            if end.why.len() == 0 { end.why = "the trial has no answer for: ${end.asked[end.asked.len() - many + trip.len()].sql}" }
+                        if end.why.len() > 0 { return end }
+                        if no is .Some(why) {
+                            // A job tries again only what it asks in a transaction, and its last questions are in one.
+                            let again = may_retry(why) && (t.job is .None || hold != .No || last)
+                            if again && met < MEETINGS {
+                                met += 1
+                                trips = 0
+                                if hold != .No { while said.len() > c.held_at { let _ = said.pop() ?? break } }
+                                continue
+                            }
+                            if again && t.job is .None { return end.with(met_too_often()).takes(Site.oops(503)) }
+                            for _ in 0..many { said.push(.Refused(why.clone())) }
+                        } else if trip.len() < many {
+                            end.why = "the trial has no answer for: ${end.asked[end.asked.len() - many + trip.len()].sql}"
                             return end
                         } else { for each in trip { said.push(each.clone()) } }
-                        if end.why.len() > 0 { return end }
                     }
                 }
             }

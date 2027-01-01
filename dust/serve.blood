@@ -44,7 +44,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
             // Back to where the transaction began, and once more.
             let marks = kept.marks
             let .Some(trips) = after_meeting(marks[TRIPS]) else {
-                return finish(new_ctx(move kept, rules), marks, call.route, .Oops { status: 503, why: "it met other transactions ${MEETINGS + 1} times" }, rules, mut q)
+                return finish(new_ctx(move kept, rules), marks, call.route, .Oops { status: 503, why: met_too_often() }, rules, mut q)
             }
             kept.marks[TRIPS] = trips
             if kept.marks[HELD] > 0 { while kept.said.len() > kept.marks[HELD] - 1 { let _ = kept.said.pop() ?? break } }
@@ -138,7 +138,7 @@ fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules
             let next = marks
             next[TRIPS] += 1
             if next[TRIPS] % MET > MAX_TRIPS {
-                return finish(move c, marks, route, .Oops { status: 500, why: "more than $MAX_TRIPS trips to PostgreSQL: ask together what can go together" }, rules, mut q)
+                return finish(move c, marks, route, .Oops { status: 500, why: too_many_trips() }, rules, mut q)
             }
             let asked: u32 = 0
             for want in wants {

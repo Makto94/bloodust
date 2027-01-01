@@ -23,6 +23,10 @@ layer Garden: Site {
         r.get("/address") { c => .Ok(http.Response.text(200, c.address())) }
         r.job("eat") { c => try eat_later(mut c) }
         r.get("/words/{size}") { c => try words_of(mut c) }
+        r.post("/trips/{many}") { c => try ask_often(mut c) }
+        r.job("trips") { c => try ask_often_later(mut c) }
+        r.post("/two") { c => try eat_two(mut c) }
+        r.job("loose") { c => try eat_loose(mut c) }
         r.get("/who") { c => .Ok(http.Response.text(200, c.recall("who") ?? "nobody")) }
     }
     fn statements() -> Vec<str> { [FRUIT.clone(), EAT.clone()] }
@@ -103,6 +107,32 @@ fn limited(mut c: Ctx) -> http.Response fails { Stop } {
 fn words_of(mut c: Ctx) -> http.Response fails { Stop } {
     c.remember("word", std.text.repeat("x", c.path<u64>("size")?))
     http.Response.text(200, "kept")
+}
+
+fn ask_often(mut c: Ctx) -> http.Response fails { Stop } {
+    for _ in 0..c.path<i64>("many")? { let _ = c.run(EAT, [.Text("a")])? }
+    http.Response.text(200, "enough")
+}
+
+fn ask_often_later(mut c: Ctx) -> http.Response fails { Stop } {
+    for _ in 0..std.num.parse_i64(c.input) ?? 0 { let _ = c.run(EAT, [.Text("a")])? }
+    done()
+}
+
+/// One question before its transaction, two in it.
+fn eat_two(mut c: Ctx) -> http.Response fails { Stop } {
+    let before = c.run(EAT, [.Text("a")])?
+    c.hold_serializable()?
+    let first = c.run(EAT, [.Text("b")])?
+    let second = c.ask(EAT, [.Text("c")])
+    if c.refusal(second)? is .Some(code) { return http.Response.text(200, code) }
+    http.Response.text(200, "$before $first ${c.changed(second)?}")
+}
+
+fn eat_loose(mut c: Ctx) -> http.Response fails { Stop } {
+    let _ = c.run(EAT, [.Text("a")])?
+    let _ = c.run(EAT, [.Text("b")])?
+    done()
 }
 
 fn bad(mut c: Ctx) -> http.Response fails { Stop } { http.Response.text(200, "${c.one<i64>("SELECT 1", [])?}") }
@@ -243,6 +273,11 @@ test "addresses" {
     for text in ["", "1.2.3", "1.2.3.256", "1.2.3.4.5", "localhost"] { assert address_of(text) is .None }
 }
 
+test "a command takes nothing after it" {
+    assert command_of([])? == "serve" && command_of(["migrate"])? == "migrate"
+    for args in [["migrate", "--dry-run"], ["serve", "--help"], ["routes", ""]] { assert (try command_of(args)) is .Err(_) }
+}
+
 test "an answer that is not here yet cannot be replaced by a made up one" {
     provide { Garden } {
         // Refused, late or not what was expected: there is no number to go on with.
@@ -273,11 +308,6 @@ test "a cookie is kept from scripts and from plain HTTP, and one too large is no
         assert large.status == 500 && !large.headers.contains("__Host-dust=") && large.why.contains("a browser keeps 4096")
     }
 }
-test "a command takes nothing after it" {
-    assert command_of([])? == "serve" && command_of(["migrate"])? == "migrate"
-    for args in [["migrate", "--dry-run"], ["serve", "--help"], ["routes", ""]] { assert (try command_of(args)) is .Err(_) }
-}
-
 
 test "only paths of this site" {
     for (path, there) in [("/a?b=1", "/a?b=1"), ("//evil.example", "/"), ("https://evil.example", "/"), ("/\\evil.example", "/"), ("", "/"), ("/a\r\nset-cookie: b", "/"), ("/a\0", "/"), ("/a\u{7f}", "/"), ("/perché", "/perché")] {
@@ -360,6 +390,45 @@ test "a transaction that meets another has all its trips again, and not forever"
     assert after_meeting(55) == .Some(MET) && after_meeting(MET + 100) == .Some(2 * MET) && after_meeting(40 * MET + 1) is .None
 }
 
+test "a trial stops after 100 trips, as the server does" {
+    provide { Garden } {
+        let cases: [(bool, u64, u16)] = [(false, 100, 200), (false, 101, 500), (false, 150, 500), (true, 99, 204), (true, 100, 500)]
+        for (job, many, status) in cases {
+            let t = if job { Trial.job("trips", "$many") } else { Trial.post("/trips/$many", "") }
+            for _ in 0..many { t = (move t).changed(1) }
+            let end = (move t).run()
+            assert end.status == status && end.saved == (status < 500)
+            if status == 500 { assert end.why.contains("more than 100 trips") && end.trips < 101 }
+        }
+    }
+}
+
+test "a trial begins the transaction again when it meets another, as the server does" {
+    provide { Garden } {
+        for code in ["40001", "40P01"] {
+            assert Trial.post("/eat/fig", "").refused(code).changed(1).run().status == 200
+            // What came before the transaction is not asked again, what came in it is.
+            let end = Trial.post("/two", "").changed(5).changed(1).refused(code).changed(2).changed(3).run()
+            assert end.status == 200 && end.body == "5 2 3" && end.saved && end.trips == 5
+            assert Trial.job("eat", "fig").changed(1).refused(code).changed(1).changed(1).run().status == 204
+            // Outside a transaction a job fails, and all of it is done again later.
+            assert Trial.job("loose", "").changed(1).refused(code).changed(1).run().status == 503
+        }
+        let cases: [(u64, u16)] = [(40, 200), (41, 503)]
+        for (meetings, status) in cases {
+            let t = Trial.post("/eat/fig", "")
+            for _ in 0..meetings { t = (move t).refused("40001") }
+            let end = (move t).changed(1).run()
+            assert end.status == status
+        }
+        // Its trips are counted from the start.
+        let late = Trial.post("/trips/100", "")
+        for _ in 0..99 { late = (move late).changed(1) }
+        late = (move late).refused("40001").changed(1)
+        assert (move late).run().status == 200
+    }
+}
+
 test "a refusal is told without the value that somebody wrote" {
     assert !words(.Refused { code: "22007", message: "invalid input syntax for type date: \"4111\"" }).contains("4111")
     assert words(.Refused { code: "42P01", message: "relation \"a\"\u{1b}\ndoes not exist" }) == "PostgreSQL refused: relation \"a\"  does not exist (42P01)"
@@ -396,25 +465,6 @@ test "a form with more fields than any form has is refused before its handler" {
     }
 }
 
-layer Shop: Site {
-    fn routes(mut r: Routes) { r.post("/eat/{name}") { c => try eat(mut c) } }
-    fn statements() -> Vec<str> { [EAT.clone()] }
-    fn oops(status: u16) -> http.Response { http.Response.text(status, "our page for $status") }
-}
-
-test "a wrong address gets the page of the site too" {
-    provide { Shop } {
-        let lost = Trial.get("/nowhere").run()
-        assert lost.status == 404 && lost.body == "our page for 404"
-        let wrong = Trial.get("/eat/fig").run()
-        assert wrong.status == 405 && wrong.body == "our page for 405" && (wrong.header("allow") ?? "").contains("POST")
-    }
-}
-
-test "a file that the browser has is not sent again, also when a proxy has marked its tag" {
-    for sent in ["\"a1\"", "W/\"a1\"", "\"zz\", W/\"a1\"", "*"] { assert knows_tag(sent, "\"a1\"") }
-    for sent in ["", "\"a2\"", "W/\"a2\""] { assert !knows_tag(sent, "\"a1\"") }
-}
 test "a form that is not UTF-8 is refused before its handler, and a lone percent sign is not" {
     provide { Garden } {
         // Its handler does not look at the form, and would ask.
@@ -435,3 +485,22 @@ test "a byte that is not UTF-8 is refused as it travels too" {
     assert !is_text(b"name=Jos\xe9&note=ok") && !is_text(b"\xc3%B2") && is_text(b"name=Jos\xc3\xa9&note=100%") && is_text(b"")
 }
 
+layer Shop: Site {
+    fn routes(mut r: Routes) { r.post("/eat/{name}") { c => try eat(mut c) } }
+    fn statements() -> Vec<str> { [EAT.clone()] }
+    fn oops(status: u16) -> http.Response { http.Response.text(status, "our page for $status") }
+}
+
+test "a wrong address gets the page of the site too" {
+    provide { Shop } {
+        let lost = Trial.get("/nowhere").run()
+        assert lost.status == 404 && lost.body == "our page for 404"
+        let wrong = Trial.get("/eat/fig").run()
+        assert wrong.status == 405 && wrong.body == "our page for 405" && (wrong.header("allow") ?? "").contains("POST")
+    }
+}
+
+test "a file that the browser has is not sent again, also when a proxy has marked its tag" {
+    for sent in ["\"a1\"", "W/\"a1\"", "\"zz\", W/\"a1\"", "*"] { assert knows_tag(sent, "\"a1\"") }
+    for sent in ["", "\"a2\"", "W/\"a2\""] { assert !knows_tag(sent, "\"a1\"") }
+}

@@ -34,6 +34,7 @@ const MET: u64 = 1_000_000
 const HELD: u64 = 7
 
 const MAX_TRIPS: u64 = 100
+fn too_many_trips() -> str { "more than $MAX_TRIPS trips to PostgreSQL: ask together what can go together" }
 priv const UNSIGNED: str = "the session could not be signed"
 const SLOW_NS: u64 = 500_000_000
 
@@ -111,6 +112,8 @@ fn words(why: bloodust.Failure) -> str {
 /// One meeting more, and the trips counted from the start: their limit is for a handler, not for how often it was unlucky.
 /// `.None` when it has met too many.
 fn after_meeting(trips: u64) -> Option<u64> { if trips / MET >= MEETINGS { .None } else { .Some((trips / MET + 1) * MET) } }
+
+fn met_too_often() -> str { "it met other transactions ${MEETINGS + 1} times" }
 
 fn may_retry(why: bloodust.Failure) -> bool {
     match why {

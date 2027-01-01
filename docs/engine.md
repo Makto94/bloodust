@@ -112,7 +112,8 @@ PostgreSQL restarted, frozen for 4 seconds, a column that changes type under a p
 several requests at once, TLS servers that lie or stop talking. No request got somebody else's answer. The programs are in
 [`bench/twins`](../bench/twins).
 
-- While PostgreSQL is away requests get 503. After `timeout_ms` a request gets 504; those behind it on the same connection go on, until the
+- When PostgreSQL goes away, what was already sent to it gets 503. Who comes next waits up to 3 seconds for it to come back, or `timeout_ms`
+  if that is less, so a restart is a slower page and not an error; past that, requests get 503 at once until it is back. Nothing is ever sent twice. After `timeout_ms` a request gets 504; those behind it on the same connection go on, until the
   line is a whole `timeout_ms` behind: then the connection is closed and begun again, or PostgreSQL would work for people who left. After a 503 or a 504 a write **may** have happened, except in
   a held transaction that never came to its `COMMIT`.
 - **After changing the type of a column, restart the application.** A column you *read* is noticed: the

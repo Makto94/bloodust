@@ -25,6 +25,28 @@ test "requests given up while PostgreSQL is away take their questions with them"
     assert l.lost == 1 && l.ask.len() == 0
 }
 
+test "only what was asked after the connection ended waits for the next one" {
+    let l = Link.new(1000, false)
+    l.phase = .Ready
+    let q = asking(1)
+    l.owe(http.RequestMeta {}.conn_id, 1, std.u64.MAX, mut q)
+    // It may have left: PostgreSQL may have done it.
+    l.drop_all(10)
+    assert l.lost == 1 && l.ask.len() == 0
+    let _ = l.entries.pop_front()
+    l.lost = 0
+    q.ask(0, [.Int(2)])
+    let one = q.bytes.len() + 5
+    l.owe(http.RequestMeta {}.conn_id, 2, std.u64.MAX, mut q)
+    l.phase = .Greeting
+    l.drop_all(20)
+    assert l.lost == 0 && l.ask.len() == one && l.entries.len() == 1
+    // No longer than a request may wait on this link, which is less than `PATIENCE_NS` here.
+    l.phase = .Greeting
+    l.drop_all(10 + 1_000_000_000)
+    assert l.lost == 1 && l.ask.len() == 0
+}
+
 test "a reply without a request is noticed, a notice is not" {
     let l = Link.new(1000, false)
     l.phase = .Ready
@@ -289,14 +311,20 @@ test "a handshake outlives the requests that gave up on it" {
             if s.links[0].phase == .Down { break }
         }
         assert s.links[0].phase == .Down
-        // Who comes while it is away was not late.
+        // Who comes while it is away waits for it, because nothing of theirs has left.
         s.questions.ask(0, [.Int(1)])
+        let one = s.questions.bytes.len() + 5
         s.links[0].owe(http.RequestMeta {}.conn_id, 1, std.u64.MAX, mut s.questions)
         s.waiting = 1
-        s.links[0].retry_at = 500
-        let _ = s.turn(target, dialer, PACE, 400)
-        assert s.ready.len() == 2 && s.last_status() == 503
         shut(peer.listener)
+        for now in 400..404 { let _ = s.turn(target, dialer, PACE, now) }
+        s.links[0].hang_up(500)
+        let _ = s.turn(target, dialer, PACE, 501)
+        assert s.ready.len() == 1 && s.waiting == 1 && s.links[0].ask.len() == one
+        // Not for ever, and when the time is over it was not their fault.
+        s.links[0].retry_at = std.u64.MAX
+        let _ = s.turn(target, dialer, PACE, 300 + PATIENCE_NS)
+        assert s.ready.len() == 2 && s.last_status() == 503 && s.links[0].ask.len() == 0
     }
 }
 

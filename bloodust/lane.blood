@@ -73,7 +73,7 @@ fn Shard.reply(mut s: Shard, conn: http.ConnId, move response: http.Response) ne
 }
 
 /// The link with the shortest line of its kind (the first `quick` links are the quick ones), among those that work.
-/// One that is down loses its line at once, so by length alone it would look the best and swallow every request.
+/// One that is down has no line, or one that stands still: by length alone it would look the best and swallow every request.
 fn Shard.shortest(s: Shard, quick: u64, slow: bool) -> u64 {
     let apart: bool = slow && s.held_from > quick
     let first: u64 = if apart { quick } else { 0 }

@@ -222,3 +222,17 @@ test "a transaction asked again after a refusal is a transaction" {
         assert s.line.len() == 1 && s.line.front() is .Some(held) && held.hold == .Serializable
     }
 }
+
+test "who waits for a transaction waits for PostgreSQL to come back too, but not for ever" {
+    provide { std.sys.Host, Quick } {
+        let s = holding(1)
+        s.links[1].hang_up(10)
+        assert s.settle_held(1, PACE, 10) == 1 && s.last_status() == 503
+        s.questions.ask(0, [.Int(2)])
+        s.questions.hold()
+        s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, PACE, 11)
+        s.links[1].retry_at = std.u64.MAX
+        assert !s.start_held(12) && s.line.len() == 1 && s.ready.len() == 1
+        assert s.start_held(10 + PATIENCE_NS) && s.line.len() == 0 && s.waiting == 0 && s.last_status() == 503
+    }
+}

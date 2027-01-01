@@ -73,9 +73,9 @@ fn Shard.start_held(mut s: Shard, now: u64) -> bool needs { App, std.sys.Net } {
     moved
 }
 
-/// Whether PostgreSQL has just refused every held link: like on the other links, nobody waits for the next try.
+/// Whether PostgreSQL has just refused every held link, and was not here a moment ago: like on the other links, nobody waits for the next try.
 priv fn Shard.held_are_away(s: Shard, now: u64) -> bool {
-    for at in s.held_from..s.links.len() { if s.links[at].phase != .Down || now >= s.links[at].retry_at { return false } }
+    for at in s.held_from..s.links.len() { if s.links[at].phase != .Down || now >= s.links[at].retry_at || now < s.links[at].patient_until { return false } }
     true
 }
 

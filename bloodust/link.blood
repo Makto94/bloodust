@@ -6,6 +6,8 @@ namespace bloodust
 
 priv const READ_MAX: u64 = 262_144
 priv const RETRY_NS: u64 = 100_000_000
+/// How long who comes waits for a PostgreSQL that was here a moment ago: enough for a restart.
+const PATIENCE_NS: u64 = 3_000_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
 /// A firewall on the way may have forgotten a connection that rested longer, and it says nothing: the request would wait in vain.
 priv const REST_NS: u64 = 60_000_000_000
@@ -54,6 +56,8 @@ struct Link {
     socket: Socket,
     phase: Phase,
     retry_at: u64,
+    /// Until when its line waits for a new connection, counted from when the last one that worked ended.
+    patient_until: u64,
     /// When a handshake that is still running has failed.
     give_up_at: u64,
     hello: std.bytes.Bytes,
@@ -91,7 +95,7 @@ struct Link {
 
 fn Link.new(timeout_ms: u64, held: bool) -> Link {
     Link {
-        timeout_ms, held, socket: Socket {}, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
+        timeout_ms, held, socket: Socket {}, phase: .Down, retry_at: 0, patient_until: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
         lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, hold: .No, used_at: 0, far: false, trouble: "", told: "",
     }
@@ -139,15 +143,17 @@ fn Link.has_stray_reply(l: Link) -> bool {
     }
 }
 
-/// The connection is gone: every entry is lost, in order.
+/// The connection is gone, and every entry with it, in order: PostgreSQL may have done what it was asked. But on a connection that
+/// never came to work nothing has left, so for a while the line keeps its place.
 fn Link.drop_all(mut l: Link, now: u64) {
-    if l.phase != .Ready { l.retry_at = now + RETRY_NS }
+    let worked: bool = l.phase == .Ready
+    if worked { l.patient_until = now + std.num.min<u64>(PATIENCE_NS, l.timeout_ms * 1_000_000) } else { l.retry_at = now + RETRY_NS }
     l.phase = .Down
     l.hello.zeroize()
     l.hello.clear()
     l.hello_at = 0
     l.scram = .None
-    l.lose_all()
+    if worked || now >= l.patient_until { l.lose_all() }
     l.answers.wipe()
 }
 
@@ -274,7 +280,7 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
     -> bool needs { std.sys.Net, std.sys.Random, crypto.Crypto } {
     if l.phase == .Down {
         if now < l.retry_at {
-            l.lose_all()
+            if now >= l.patient_until { l.lose_all() }
             return false
         }
         if !target.is_dialed() { l.dial(target, now) } else {

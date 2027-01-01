@@ -13,6 +13,7 @@ check that a client cannot tell which one it met.
   a table changes type and PostgreSQL drops its connections. Then the server is stopped at full load. Every answer must
   belong to its request and every confirmed write must be in the table.
 - `fds.py PROGRAM`, with `TWINS_URL`: thousands of clients come, break off half way or are refused, and no socket may be left open.
+- `away.py PROGRAM "psql command" "restart command"`: PostgreSQL restarts under numbered writes. Only who was already on the way may hear 503.
 - `hold.py`, `crew.py PROGRAM ...`, `stale.py PROGRAM ...`, `tail.py`, `drain.py`, `stop.sh` and `tls.sh PROGRAM`: transactions held open while
   connections die, workers that fall, connections that died at rest, a slow query in front of quick ones, stopping under load, and TLS with
   real certificates. The first lines of each say what it wants.

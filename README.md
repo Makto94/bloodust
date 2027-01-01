@@ -107,7 +107,7 @@ It is not always first. On a page that asks PostgreSQL nothing, [vortex](https:/
 - The machine is shared and was noisy, so each ratio is the median of the rounds, not the first number divided by the second.
 - The framework on top takes 7 to 16 µs more of a processor for each request: between a sixth and a third fewer requests on the smallest
   page there is.
-- They were taken with version 0.2.0 and Blood's own cryptography. 0.2.5 was not measured again.
+- They were taken with version 0.2.0 and Blood's own cryptography. 0.2.6 was not measured again.
 
 </details>
 

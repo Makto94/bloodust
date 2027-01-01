@@ -65,7 +65,7 @@ Package {
     deps: [
         Dep {
             name: "bloodust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.5", path: "bloodust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.6", path: "bloodust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "crypto", source: .Blood }

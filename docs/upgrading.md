@@ -2,6 +2,22 @@
 
 # Upgrading
 
+## From 0.2.5 to 0.2.6
+
+Change the tag in `package.blood` to `v0.2.6`, then `BLOOD_TOOLCHAIN=local blood pkg update`, `blood check && blood test`. The database stays as it is, and so does the way back. What
+you may notice:
+
+- **A form that is not UTF-8 gets 400 before its handler.** Before, one byte such as a raw `é` of Latin-1 emptied all its fields, and `%F2` was saved as it is written. A page or a
+  script in Latin-1 that sends forms here must send UTF-8 (`accept-charset="utf-8"` on its `<form>`).
+- **A word after the command is refused**: `your-program migrate --dry-run` ends with 1 and touches nothing. Before, it ran the steps. Look at how your units and scripts start it.
+- **`dust.Trial` does what the server does.** It stops with 500 after 100 trips, 99 for a job, and after `.refused("40001")` or `.refused("40P01")` it begins the transaction again
+  instead of ending with 503: a trial of that gives the answers again after the refusal, and one that wants the 503 refuses 41 times.
+- While a table is locked, a new connection waits for it up to `timeout_ms` more, instead of being left behind for another: the program stays near the number of connections that
+  [production](production.md) promises, where it had gone to twice as many and more. A start during the lock waits too, instead of ending after 2 seconds.
+- The example limits who enters in all, not only by address and by name. If you copied it, copy that line too.
+
+Worth a look in [production](production.md), where the advice was not enough: the lines for systemd, the permissions of the user that serves, `$http_host` in nginx, and how large a request may be.
+
 ## From 0.2.4 to 0.2.5
 
 Change the tag in `package.blood` to `v0.2.5`, then `BLOOD_TOOLCHAIN=local blood pkg update`, `blood check && blood test`. Nothing else, and nothing to undo if

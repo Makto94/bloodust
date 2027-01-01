@@ -1,7 +1,7 @@
 /// Pages, forms, sessions, transactions, migrations and jobs for web applications on PostgreSQL. It runs on `bloodust`.
 Package {
     name: "dust"
-    version: "0.2.5"
+    version: "0.2.6"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bloodust", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -120,6 +120,7 @@ pub struct Options {
     pub connect_ms: u64 = 2000,
     /// Requests that may wait at once on one reactor; past this they get 503.
     pub max_waiting: u64 = 4096,
+    /// With `front: .Lean` the reactors of a process hold 60,000 together, whatever this says.
     pub max_conns: u64 = 20_000,
     /// The bytes one connection may hold of what PostgreSQL answered. A larger answer ends the connection.
     pub max_answer: u64 = 67_108_864,
@@ -152,6 +153,10 @@ fn Options.problem(o: Options) -> Option<str> {
     if o.drain_ms > 2_147_483_647 { return .Some("drain_ms must be at most 2147483647") }
     .None
 }
+
+/// How many clients one reactor of the lean front takes. Each socket has a box of `std.hot`, which has 65,536 for the whole
+/// process: some must be left for PostgreSQL.
+fn Options.seats(o: Options) -> u64 { std.num.min<u64>(o.max_conns, 60_000 / std.num.max<u64>(o.reactors, 1)) }
 
 /// Several reactors listen on the same port, each with a socket of its own.
 fn Options.shares(o: Options) -> bool { o.share_port || o.reactors > 1 || o.workers > 0 }

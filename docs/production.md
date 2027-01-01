@@ -11,6 +11,7 @@
   the start, the program ends.
 - Leave room in `max_connections`: it keeps `workers × (reactors × (links + slow_links + held_links) + 1)` connections, with `workers` at
   least 1. By default that is 7, and 14 with `WORKERS=2`.
+- On `front: .Lean` a process takes 60,000 clients at most, all reactors together, even if `max_conns` says more. For more, add workers.
 - A process holds 4 transactions at once (`held_links`); the others wait, also those that touch other rows, and get 503 when it takes too long.
   Raise it if yours wait for each other often.
 - The user of PostgreSQL that serves need not own the tables: let the owner run `your-program migrate`, and give the other

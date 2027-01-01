@@ -31,6 +31,11 @@ test "options that would stop the server later are refused at start" {
     for o in wrong { assert o.problem() is .Some(_) }
 }
 
+test "clients never take the places of PostgreSQL" {
+    assert (Options {}).seats() == 20_000 && Options { max_conns: 100_000 }.seats() == 60_000
+    for reactors in [1u64, 3, 4, 64, 1024] { assert Options { reactors, max_conns: 100_000 }.seats() * reactors <= 60_000 }
+}
+
 test "a wrong method says which ones are right" {
     assert not_served(405, "GET, HEAD").header("Allow") == .Some("GET, HEAD")
     assert not_served(404, "").status == 404 && not_served(0, "").status == 404

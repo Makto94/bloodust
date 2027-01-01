@@ -629,7 +629,7 @@ fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options
     let mine = std.mem.replace(mut shard, Shard.empty())
     let first = http.DateCache.new()
     let f = Front.new(move mine, move router, listener, first.now())
-    let rules = Rules { target: target.clone(), pace, config: options.http, max_conns: options.max_conns, drain_ms: options.drain_ms }
+    let rules = Rules { target: target.clone(), pace, config: options.http, max_conns: options.seats(), drain_ms: options.drain_ms }
     let quiet = std.sync.WaitFlag.new()
     let reason = scope {
         let ringing = fork { while !quiet.wait_timeout(TICK_MS * 1_000_000) { bell.signal() } }

@@ -2,6 +2,12 @@
 
 # Upgrading
 
+## From 0.2.4 to 0.2.5
+
+Change the tag in `package.blood` to `v0.2.5`, then `BLOOD_TOOLCHAIN=local blood pkg update`, `blood check && blood test`. Nothing else, and nothing to undo if
+you go back. While PostgreSQL restarts, who comes now waits up to 3 seconds instead of getting 503: see
+[what happens when something breaks](engine.md#what-happens-when-something-breaks).
+
 ## From 0.2.3 to 0.2.4
 
 0.2.4 is for Blood 0.0.30, which by itself refuses a project pinned to an older version.

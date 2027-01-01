@@ -64,7 +64,7 @@ Package {
     deps: [
         Dep {
             name: "bloodust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.4", path: "bloodust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.5", path: "bloodust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "crypto", source: .Blood }
@@ -113,7 +113,9 @@ several requests at once, TLS servers that lie or stop talking. No request got s
 [`bench/twins`](../bench/twins).
 
 - When PostgreSQL goes away, what was already sent to it gets 503. Who comes next waits up to 3 seconds for it to come back, or `timeout_ms`
-  if that is less, so a restart is a slower page and not an error; past that, requests get 503 at once until it is back. Nothing is ever sent twice. After `timeout_ms` a request gets 504; those behind it on the same connection go on, until the
+  if that is less, so a restart is a slower page and not an error; past that, requests get 503 at once while it refuses connections, or 504 if it accepts them and says
+  nothing. Nothing is ever sent twice. **A write that waits is done even if its client has left**: who gives up and tries again may write twice,
+  unless a unique key forbids it. After `timeout_ms` a request gets 504; those behind it on the same connection go on, until the
   line is a whole `timeout_ms` behind: then the connection is closed and begun again, or PostgreSQL would work for people who left. After a 503 or a 504 a write **may** have happened, except in
   a held transaction that never came to its `COMMIT`.
 - **After changing the type of a column, restart the application.** A column you *read* is noticed: the

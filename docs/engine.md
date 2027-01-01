@@ -49,7 +49,8 @@ layer Clubs: bloodust.App needs { std.sys.Stdio } {
   transaction: the first round is already saved.** Two writes that belong together go in the same round, or in one statement:
   `WITH c AS (INSERT INTO club ... RETURNING id) INSERT INTO player SELECT id, $$2 FROM c`.
 - **Slow queries** can have connections of their own: set `Options.slow_links` and call `q.take_your_time()`.
-- **Statements are prepared at start.** A wrong one stops the start with PostgreSQL's reason, not the first visitor.
+- **Statements are prepared at start.** A wrong one stops the start with PostgreSQL's reason, not the first visitor. A missing permission does not: PostgreSQL looks at it
+  when the statement runs.
 
 
 ## Its `package.blood`
@@ -121,7 +122,10 @@ several requests at once, TLS servers that lie or stop talking. No request got s
 - **After changing the type of a column, restart the application.** A column you *read* is noticed: the
   first request on each connection gets 500, and the next ones work. One you *compare or write* is not: the route may answer errors (`42883`, `42804`), refuse values that only fit the new type, or pass
   them through the old one, until the application restarts. While the connections begin again, other requests may get 503 too.
-- A table locked for longer than `timeout_ms`, as by a long `ALTER TABLE`, can stop the pages that do not use it too: set `lock_timeout` in your migrations.
+- A table locked for longer than `timeout_ms`, as by a long `ALTER TABLE`, can stop the pages that do not use it too: set `lock_timeout` in your migrations. A connection that
+  opens meanwhile waits for it as well, because it prepares every statement; `statement_timeout` ends that, and the log says which statement waited.
+- A request over the limits of `Options.http` (8 KiB of head in 32 lines, 1 MiB of body) gets 431, 414 or 413 from `pkg/http`, before the application: only the lean front counts them
+  in `App.trouble`.
 - A connection to another machine that rested for a minute is opened again before it is used, because a firewall may have forgotten it.
 - An answer must leave within 30 seconds (`Options.http.write_ms`): who downloads more slowly gets it cut. A proxy in front takes it at once.
 - If a statement can no longer be prepared after a reconnection, every route answers 503 until it can.

@@ -4,24 +4,54 @@
 
 - Build with `blood build --release -o out/notes`, then `out/notes migrate` and `out/notes`. `blood run` is for trying: it is much slower.
 - Put a proxy with HTTPS in front, and let it pass the `Host` header, against which forms are checked, and add the address of the visitor. In nginx:
-  `proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. Whoever reaches the program without the proxy
-  can write any address, and pass the limits that count by address.
+  `proxy_set_header Host $http_host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. `$host` leaves the port out, and on a port of its own
+  a site then refuses its own forms with 403. Whoever reaches the program without the proxy can write any address, and pass the limits that count by address.
+- A request may have 8 KiB of head, cookies included, in 32 lines at most (431, or 414 for a long address), and 1 MiB of body (413). Cookies of an old site on the same
+  name, and the lines that a CDN adds, can go past that. Raise it in `main`, with the `Dep` of [`bloodust`](your-project.md):
+  `dust.Settings { engine: bloodust.Options { http: http.Config { max_head: 32_768, max_headers: 100, max_body: 5_242_880 } } }`. nginx has limits of its own:
+  `large_client_header_buffers 4 32k;` for a line over 8 KiB, which it refuses with 400, and `client_max_body_size 5m;`. **The program's log does not show these refusals**: Blood's HTTP loop gives
+  them by itself. Look for 413, 414 and 431 in the log of the proxy. Only with `front: .Lean` the log counts them, in a line a minute at most for each reactor.
 - Set `WORKERS=2` or more. In Blood a bug such as an index out of bounds ends its process: the others then go on while a new one
-  starts. The requests it was serving are cut. Keep a supervisor too, such as systemd with `Restart=always`: when PostgreSQL is away at
-  the start, the program ends.
+  starts. The requests it was serving are cut. Keep a supervisor too: when PostgreSQL is away at the start, the program ends. In systemd `Restart=always`
+  alone is not enough: it gives up after 5 tries, here within a second, and the site stays down when PostgreSQL is back. Write
+
+  ```ini
+  [Unit]
+  StartLimitIntervalSec=0
+
+  [Service]
+  Restart=always
+  RestartSec=2
+  ```
 - Leave room in `max_connections`: it keeps `workers × (reactors × (links + slow_links + held_links) + 1)` connections, with `workers` at
-  least 1. By default that is 7, and 14 with `WORKERS=2`.
+  least 1. By default that is 7, and 14 with `WORKERS=2`. Keep a few more free: while a table stays locked for longer than twice `timeout_ms`, the program closes the
+  connections that stand still and opens others, and PostgreSQL takes up to `timeout_ms` to let the old ones go. We saw 9 and 18.
 - On `front: .Lean` a process takes 60,000 clients at most, all reactors together, even if `max_conns` says more. For more, add workers.
 - A process holds 4 transactions at once (`held_links`); the others wait, also those that touch other rows, and get 503 when it takes too long.
   Raise it if yours wait for each other often.
-- The user of PostgreSQL that serves need not own the tables: let the owner run `your-program migrate`, and give the other
-  `SELECT` on `dust_step`, and `SELECT, INSERT, UPDATE, DELETE` on `dust_hit`, `dust_job` and your own. Connect directly: PgBouncer in its usual configuration refuses it.
+- The user of PostgreSQL that serves need not own the tables. Let the owner run `your-program migrate`, and then, once, as the same owner and with the names of your
+  user and tables in place of `web` and `note`:
+
+  ```sql
+  GRANT SELECT ON dust_step TO web;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON dust_hit, dust_job, note TO web;
+  GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO web;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO web;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO web;
+  ```
+
+  A `serial` column needs the sequences. The last two lines are for the tables that this owner will make in later migrations: without them those work for the owner, and
+  for the site they are a 500. Neither the start nor `/up` notices a missing permission: PostgreSQL looks at it when the statement runs, and then the log names it.
+- Connect directly: PgBouncer in its usual configuration refuses it.
 - A release: `your-program migrate`, then stop the old one and start the new one. With `share_port` in `bloodust.Options` the new one may start
   first: about one request in a thousand was cut in our trial, those that reached the old one as it closed. A stop answers whoever is waiting, for up to 16 seconds (`drain_ms`), and the log says what it had to cut. Docker kills after 10 seconds: give it `--stop-timeout 20`. A stop begins no other job and lets
   the one at hand end. With workers it is cut 19 seconds after the stop, and done again later; without them the stop waits for it, however long.
 - The version before can be started again after a migration, as long as its statements still work.
+- While one program is at the steps of the database, the others that start wait for it, and do not serve yet: after 3 seconds their log says so. Do not restart the site during a long
+  migration. One that starts while a table is locked waits up to `timeout_ms` for it, then ends and says which statement waited.
 - A password costs about 50 ms of a processor. One thread checks them, about 20 a second (`sum_hands`): more are 504, for everybody. Limit who enters **and** who joins, by
-  address and in all, as the example does.
+  address and in all, as the example does. The limit in all is a trade: whoever has the addresses to reach it keeps everybody else out, so it must be more than one address
+  may use, and for entering it lasts 10 seconds and not a minute.
 - `c.work` has one thread too (`hands`): calls of 3 seconds pass one at a time. Work that has begun is finished also when its visitor has had a 504,
   so let the other service refuse the same payment twice.
 - A job with a bug ends its process at each try, and the log says its number: `DELETE FROM dust_job WHERE id = ...`.

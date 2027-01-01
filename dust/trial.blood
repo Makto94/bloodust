@@ -132,7 +132,7 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
     match move sent {
         .Err(refused) => end.takes(if refused.status < 400 { refused } else { own_page(refused.status, refused.header("allow") ?? "", rules) }),
         .Ok(req) => {
-            if is_stuffed(req) { return end.takes(Site.oops(413)) }
+            if refusal_of_form(req) is .Some(status) { return end.takes(Site.oops(status)) }
             if !is_ours(req, []) { return end.with("sent by another site").takes(Site.oops(403)) }
             let known = own_statements()
             for text in Site.statements() { known.push(text.clone()) }

@@ -42,7 +42,7 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 
 | To | Write |
 |---|---|
-| read the path, query, form, JSON | `c.path<i64>("id")?`, `c.query<T>()?` and `c.form<T>()?` with `@derive(http.Query)`, `c.field("title")`, `c.json<T>()?` with `@derive(std.Json)`; also `c.req`. A checkbox for a `bool` needs `value="true"`, and a field of type `Option<bool>`: a browser sends nothing when it is not checked. A form with more than 1000 fields gets 413 |
+| read the path, query, form, JSON | `c.path<i64>("id")?`, `c.query<T>()?` and `c.form<T>()?` with `@derive(http.Query)`, `c.field("title")`, `c.json<T>()?` with `@derive(std.Json)`; also `c.req`. A checkbox for a `bool` needs `value="true"`, and a field of type `Option<bool>`: a browser sends nothing when it is not checked. A form with more than 1000 fields gets 413, one that is not UTF-8 400 |
 | ask | `c.one<T>` (404 without a row), `c.maybe<T>`, `c.all<T>`, `c.run` (how many rows changed), each with `(SQL, [values])?` |
 | ask several at once | `let a = c.ask(SQL, [..])`, `let b = c.ask(..)`, then `c.rows<T>(a)?`, `c.changed(b)?` |
 | values | `.Int(i64)`, `.Text(str)`, `.Bool(bool)`, `.Bytes(Vec<u8>)`, `.Null`; dates, numerics and enums go as `.Text` |

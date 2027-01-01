@@ -114,10 +114,31 @@ priv fn has_too_many(body: [u8]) -> bool {
     false
 }
 
-/// Whether it is a form with more than 1000 fields: it gets 413 before its handler runs.
-fn is_stuffed(req: http.Request) -> bool {
+/// Whether a form is UTF-8, also in the bytes that it writes as `%F2`. A `%` that begins no byte is an ordinary sign, as for a browser.
+priv fn is_text(body: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(body) { return false }
+    let plain: Vec<u8> = Vec.with_capacity(body.len())
+    let beyond_ascii = false
+    let at: u64 = 0
+    while at < body.len() {
+        let byte = body[at]
+        at += 1
+        if byte == '%' && at + 1 < body.len() && std.enc.hex_nibble(body[at]) is .Some(high) && std.enc.hex_nibble(body[at + 1]) is .Some(low) {
+            byte = high * 16 + low
+            at += 2
+            if byte > 127 { beyond_ascii = true }
+        }
+        plain.push(byte)
+    }
+    !beyond_ascii || std.bytes.is_valid_utf8(plain)
+}
+
+/// The status of a form that is refused before its handler runs: 413 with more than 1000 fields, 400 when it is not UTF-8. Read all the same,
+/// that one would lose its fields, or keep `%F2` where somebody wrote a letter.
+fn refusal_of_form(req: http.Request) -> Option<u16> {
     let kind = (req.header("content-type") ?? "").trim().lower()
-    kind.starts_with("application/x-www-form-urlencoded") && has_too_many(req.body_bytes())
+    if !kind.starts_with("application/x-www-form-urlencoded") { return .None }
+    if has_too_many(req.body_bytes()) { .Some(413) } else if is_text(req.body_bytes()) { .None } else { .Some(400) }
 }
 
 /// The fields of an HTML form, in order. None when there are more than 1000.

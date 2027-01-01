@@ -26,7 +26,7 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
     fn ask(req: http.Request, mut q: bloodust.Questions) -> bloodust.Next {
         let marks = new_marks() ?? return .Reply(dress(Site.oops(503), rules))
         let route = req.route_id()
-        if is_stuffed(req) { return .Reply(dress(Site.oops(413), rules)) }
+        if refusal_of_form(req) is .Some(status) { return .Reply(dress(Site.oops(status), rules)) }
         if !is_ours(req, rules.friends) {
             let kept = bloodust.Kept { req: req.clone(), said: [], marks }
             return finish(new_ctx(move kept, rules), marks, route, .Oops { status: 403, why: "sent by another site" }, rules, mut q)

@@ -410,3 +410,23 @@ test "a file that the browser has is not sent again, also when a proxy has marke
     for sent in ["\"a1\"", "W/\"a1\"", "\"zz\", W/\"a1\"", "*"] { assert knows_tag(sent, "\"a1\"") }
     for sent in ["", "\"a2\"", "W/\"a2\""] { assert !knows_tag(sent, "\"a1\"") }
 }
+test "a form that is not UTF-8 is refused before its handler, and a lone percent sign is not" {
+    provide { Garden } {
+        // Its handler does not look at the form, and would ask.
+        for sent in ["name=Niccol%F2&note=ok", "note=citt%e0+bella", "%FF=1", "a=%C3&b=%B2", "a=%C3%26%B2", "a=%ED%A0%80", "100%&a=%F2"] {
+            let end = Trial.post("/eat/fig", sent).changed(1).run()
+            assert end.status == 400 && end.asked.len() == 0
+        }
+        for (sent, read) in [("100%25", "100%"), ("100%", "100%"), ("%zz", "%zz"), ("%F", "%F"), ("Niccol%C3%B2", "Niccolò"), ("Niccolò", "Niccolò"), ("%F0%9F%8D%87", "🍇"), ("a%00b", "a\0b"), ("", "")] {
+            let end = Trial.post("/form", "fruit=$sent&count=1").run()
+            assert end.status == 200 && end.body == read
+        }
+        // Under another name it may be anything.
+        assert Trial.new("POST", "/eat/fig").header("content-type", "text/plain").body("%F2").changed(1).run().status == 200
+    }
+}
+
+test "a byte that is not UTF-8 is refused as it travels too" {
+    assert !is_text(b"name=Jos\xe9&note=ok") && !is_text(b"\xc3%B2") && is_text(b"name=Jos\xc3\xa9&note=100%") && is_text(b"")
+}
+

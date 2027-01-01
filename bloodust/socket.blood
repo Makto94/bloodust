@@ -1,0 +1,49 @@
+/// A socket the engine owns, kept where a link, a seat or a message between two tasks can name it.
+///
+/// `std.os.Fd` must be consumed exactly once, so whatever holds one must be too. The engine keeps each in a box of
+/// `std.hot` instead and passes its key around: a key that was closed opens nothing, and never somebody else's socket.
+namespace bloodust
+
+priv const BOX: std.hot.BoxKey<std.os.Fd> = std.hot.box_key<std.os.Fd>()
+
+/// The key of a socket. 0 is none.
+@derive(Copy)
+struct Socket { at: u64 = 0 }
+
+/// Out of its box for a moment: [[Lifted.back]] must follow.
+linear struct Lifted { lease: std.hot.BoxLease<std.os.Fd>, fd: std.os.Fd }
+
+/// Keeps `fd`. Without memory for the box it is closed, and the key is none.
+fn Socket.keep(move fd: std.os.Fd) -> Socket needs { std.sys.Net } {
+    match std.hot.try_box_new_shared_with_key<std.os.Fd>(move fd, BOX) {
+        .Ok(at) => Socket { at },
+        .Err(back) => {
+            std.sys.Net.close_quiet(move back)
+            Socket {}
+        }
+    }
+}
+
+fn Socket.is_open(s: Socket) -> bool { s.at != 0 }
+
+fn Socket.lift(s: Socket) -> Option<Lifted> {
+    if s.at == 0 { return .None }
+    match std.hot.try_box_lease<std.os.Fd>(s.at, BOX) {
+        .Claimed((lease, fd)) => .Some(Lifted { lease, fd }),
+        .Busy | .Invalid => .None,
+    }
+}
+
+fn Lifted.back(move l: Lifted) {
+    let Lifted { lease, fd } = move l
+    std.hot.box_restore<std.os.Fd>(move lease, move fd)
+}
+
+/// Closes it. A second time does nothing.
+fn Socket.close(mut s: Socket) needs { std.sys.Net } {
+    let .Some(held) = s.lift() else { return }
+    s.at = 0
+    let Lifted { lease, fd } = move held
+    std.hot.box_retire<std.os.Fd>(move lease)
+    std.sys.Net.close_quiet(move fd)
+}

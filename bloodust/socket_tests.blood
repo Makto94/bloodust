@@ -1,0 +1,24 @@
+/// The key of a socket opens that socket, and after its end nothing.
+namespace bloodust
+
+test "a key that was closed never opens the next socket" {
+    provide { std.sys.Host } {
+        let ends = try std.sys.Unix.pair_nonblocking()
+        let .Ok((ours, theirs)) = move ends else { assert false; return }
+        let first = Socket.keep(move ours)
+        let copy = first
+        first.close()
+        assert !first.is_open() && copy.is_open()
+        // The number of the closed socket, and its box, are free for these.
+        let more = try std.sys.Unix.pair_nonblocking()
+        let .Ok((near, far)) = move more else { std.sys.Net.close_quiet(move theirs); assert false; return }
+        let second = Socket.keep(move near)
+        let stale = if copy.lift() is .Some(held) { held.back(); true } else { false }
+        copy.close()
+        let alive = if second.lift() is .Some(held) { held.back(); true } else { false }
+        second.close()
+        std.sys.Net.close_quiet(move far)
+        std.sys.Net.close_quiet(move theirs)
+        assert !stale && alive
+    }
+}

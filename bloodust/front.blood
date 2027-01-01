@@ -24,7 +24,7 @@ struct Owed { close: bool, head_only: bool }
 
 /// One client.
 struct Seat {
-    fd: i32,
+    socket: Socket,
     /// Tells this client from the ones that sat here before.
     gen: u32,
     conn: http.Conn,
@@ -164,7 +164,7 @@ struct Front {
     /// Empty buffers, for the next request and the next answer.
     rooms: Vec<std.bytes.Bytes>,
     spare: Vec<std.bytes.Bytes>,
-    listener: i32,
+    listener: Socket,
     accepts: u32,
     /// The kernel is watching the clock's bell.
     watched: bool,
@@ -178,7 +178,7 @@ struct Front {
     trouble: str,
 }
 
-fn Front.new(move shard: Shard, move router: http.Router, listener: i32, now: http.Now) -> Front {
+fn Front.new(move shard: Shard, move router: http.Router, listener: Socket, now: http.Now) -> Front {
     Front {
         seats: Vec.new(), free: Vec.new(), open: 0, shard, router, spans: [http.ParamSpan { off: 0, len: 0 }; 16],
         catch_one: Catch { req: .None, close: false }, again: Vec.new(), cancels: Vec.new(), rooms: Vec.new(), spare: Vec.new(), listener, accepts: 0,
@@ -234,10 +234,7 @@ fn Front.serve(mut f: Front, mut ring: std.sys.Uring, rules: Rules, dialer: Dial
         }
         while f.shard.ready.try_pop() is .Some(done) { f.deliver(mut ring, rules, move done) }
         if f.until is .Some(limit) {
-            if f.listener >= 0 && f.accepts == 0 {
-                close_raw(f.listener)
-                f.listener = -1
-            }
+            if f.accepts == 0 { f.listener.close() }
             if f.shard.waiting > 0 || f.shard.ready.len() > 0 { f.busy_ms = f.now.ms }
             if (f.open == 0 && f.accepts == 0) || f.now.ms >= limit || f.now.ms > f.busy_ms + QUIET_MS { return .None }
         }
@@ -254,14 +251,16 @@ priv fn is_passing(code: i32) -> bool {
     code == -std.os.EINTR || code == -std.os.EAGAIN || code == -std.os.EBUSY || code == -std.os.ENOMEM
 }
 
-fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
-
 priv fn Front.event(mut f: Front, mut ring: std.sys.Uring, rules: Rules, e: std.sys.UringCqe) needs { App, std.sys.Net, std.sys.Clock } {
     let at = http.uring.slot(e.user_data)
     match http.uring.tag(e.user_data) {
-        http.uring.TAG_ACCEPT => f.accepted(mut ring, rules, e.res),
+        http.uring.TAG_ACCEPT => {
+            // The ring closes, at the next event, a socket nobody claimed.
+            let client = if ring.take_accepted_fd() is .Some(fd) { Socket.keep(move fd) } else { Socket {} }
+            f.accepted(mut ring, rules, client, e.res)
+        }
         http.uring.TAG_POLL => {
-            if at >= f.seats.len() || f.seats[at].fd < 0 || f.word(http.uring.TAG_POLL, at) != e.user_data { return }
+            if at >= f.seats.len() || !f.seats[at].socket.is_open() || f.word(http.uring.TAG_POLL, at) != e.user_data { return }
             f.seats[at].polling = (e.flags & std.sys.URING_CQE_F_MORE) != 0
             f.seats[at].ready = true
             if e.res < 0 || (e.res.to_u32() & HUNG) != 0 { f.seats[at].hung = true }
@@ -269,7 +268,7 @@ priv fn Front.event(mut f: Front, mut ring: std.sys.Uring, rules: Rules, e: std.
         }
         http.uring.TAG_SEND => {
             let tx = ring.take_send_buf()
-            if at >= f.seats.len() || f.seats[at].fd < 0 || f.word(http.uring.TAG_SEND, at) != e.user_data { return }
+            if at >= f.seats.len() || !f.seats[at].socket.is_open() || f.word(http.uring.TAG_SEND, at) != e.user_data { return }
             f.seats[at].sending = false
             f.sent(mut ring, rules, at, move tx, e.res)
         }
@@ -281,39 +280,42 @@ priv fn Front.event(mut f: Front, mut ring: std.sys.Uring, rules: Rules, e: std.
 fn Front.accept_more(mut f: Front, mut ring: std.sys.Uring) needs { std.sys.Net } {
     if f.until is .Some(_) { return }
     while f.accepts < ACCEPTS {
-        let fd: std.os.Fd = std.os.from_raw(f.listener)
-        let pushed = if std.sys.Net.native_fd(fd) is .Some(native) {
+        let .Some(held) = f.listener.lift() else { return }
+        let pushed = if std.sys.Net.native_fd(held.fd) is .Some(native) {
             ring.push_accept(native, http.uring.user_data(http.uring.TAG_ACCEPT, 0, ACCEPT_UD))
         } else { false }
-        let _ = std.os.into_raw(move fd)
+        held.back()
         // No room now: the next tick tries again.
         if !pushed { return }
         f.accepts += 1
     }
 }
 
-priv fn Front.accepted(mut f: Front, mut ring: std.sys.Uring, rules: Rules, fd: i32) needs { App, std.sys.Net, std.sys.Clock } {
+priv fn Front.accepted(mut f: Front, mut ring: std.sys.Uring, rules: Rules, client: Socket, code: i32) needs { App, std.sys.Net, std.sys.Clock } {
     f.accepts -= 1
-    if fd < 0 {
-        if http.uring.accept_is_fatal(fd, true) && f.until is .None { f.trouble = "cannot accept: error ${-fd}" }
+    if code < 0 {
+        if http.uring.accept_is_fatal(code, true) && f.until is .None { f.trouble = "cannot accept: error ${-code}" }
         // Out of descriptors or memory: the next tick tries again, not this very moment.
-        if http.uring.is_transient_cqe(fd) { f.accept_more(mut ring) }
+        if http.uring.is_transient_cqe(code) { f.accept_more(mut ring) }
         return
     }
     f.accept_more(mut ring)
     if f.until is .Some(_) || f.open >= rules.max_conns {
-        close_raw(fd)
+        let unwanted = client
+        unwanted.close()
         return
     }
-    http.uring.tune_tcp(ring, fd)
+    let .Some(held) = client.lift() else { return }
+    http.uring.tune_tcp(ring, held.fd.borrow())
+    held.back()
     let at = f.free.try_pop() ?? f.seats.len()
     if at == f.seats.len() {
         f.seats.push(Seat {
-            fd: -1, gen: 1, conn: http.Conn.open(rules.config, f.now.ms), polling: false, sending: false, ready: false, hung: false, owed: .None,
+            socket: Socket {}, gen: 1, conn: http.Conn.open(rules.config, f.now.ms), polling: false, sending: false, ready: false, hung: false, owed: .None,
             leaving: false, again: false,
         })
     }
-    f.seats[at].fd = fd
+    f.seats[at].socket = client
     f.seats[at].conn = http.Conn.open(rules.config, f.now.ms)
     f.seats[at].ready = true
     f.seats[at].hung = false
@@ -323,10 +325,13 @@ priv fn Front.accepted(mut f: Front, mut ring: std.sys.Uring, rules: Rules, fd: 
 
 /// Goes on with one client as far as it can go without waiting.
 priv fn Front.pump(mut f: Front, mut ring: std.sys.Uring, rules: Rules, at: u64) needs { App, std.sys.Net, std.sys.Clock } {
-    if f.seats[at].fd < 0 || f.seats[at].leaving { return }
+    if !f.seats[at].socket.is_open() || f.seats[at].leaving { return }
     if !f.seats[at].polling {
         let word = f.word(http.uring.TAG_POLL, at)
-        f.seats[at].polling = http.uring.push_poll(mut ring, f.seats[at].fd, word)
+        if f.seats[at].socket.lift() is .Some(held) {
+            f.seats[at].polling = http.uring.push_poll(mut ring, held.fd.borrow(), word)
+            held.back()
+        }
         if !f.seats[at].polling { f.once_more(at) }
     }
     for _ in 0..FAIR {
@@ -360,9 +365,9 @@ priv fn Front.once_more(mut f: Front, at: u64) {
 /// Reads what is there. Returns whether to go on.
 priv fn Front.read(mut f: Front, mut ring: std.sys.Uring, rules: Rules, at: u64) -> bool needs { std.sys.Net } {
     if f.seats[at].conn.rx.cap() == 0 { f.seats[at].conn.rx = f.rooms.try_pop() ?? std.bytes.Bytes.new() }
-    let fd: std.os.Fd = std.os.from_raw(f.seats[at].fd)
-    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut f.seats[at].conn.rx, READ)
-    let _ = std.os.into_raw(move fd)
+    let .Some(held) = f.seats[at].socket.lift() else { return false }
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(held.fd, mut f.seats[at].conn.rx, READ)
+    held.back()
     match got {
         .Ok(n) if n > 0 => {
             // A short read took everything: the kernel speaks again when there is more.
@@ -482,10 +487,13 @@ priv fn Front.deliver(mut f: Front, mut ring: std.sys.Uring, rules: Rules, move 
 /// Gives the answer to the kernel, which owns the buffer until it has left.
 priv fn Front.send(mut f: Front, mut ring: std.sys.Uring, at: u64) needs { std.sys.Net } {
     if f.seats[at].sending { return }
+    let .Some(held) = f.seats[at].socket.lift() else { return }
     let from = f.seats[at].conn.sent
     let tx = http.uring.take_bytes(mut f.seats[at].conn.tx)
     let word = f.word(http.uring.TAG_SEND, at)
-    match http.uring.push_send_retry(mut ring, f.seats[at].fd, move tx, from, word) {
+    let pushed = http.uring.push_send_retry(mut ring, held.fd.borrow(), move tx, from, word)
+    held.back()
+    match move pushed {
         .Queued => f.seats[at].sending = true,
         .Full { buf } => {
             f.seats[at].conn.tx = move buf
@@ -515,24 +523,27 @@ priv fn Front.sent(mut f: Front, mut ring: std.sys.Uring, rules: Rules, at: u64,
         f.seats[at].conn.sent = 0
         http.wrote(mut f.seats[at].conn, 0, rules.config, f.now.ms)
     } else { http.wrote(mut f.seats[at].conn, res.to_u64(), rules.config, f.now.ms) }
-    if f.seats[at].conn.phase() is .Closing { .. } { shut_down(f.seats[at].fd) }
+    if f.seats[at].conn.phase() is .Closing { .. } { shut_down(f.seats[at].socket) }
     f.pump(mut ring, rules, at)
 }
 
 /// Says that nothing more will come, so the client reads the last answer before the end.
-priv fn shut_down(raw: i32) needs { std.sys.Net } {
-    let fd: std.os.Fd = std.os.from_raw(raw)
-    std.sys.Net.shutdown_write(fd) ?? ()
-    let _ = std.os.into_raw(move fd)
+priv fn shut_down(socket: Socket) needs { std.sys.Net } {
+    let .Some(held) = socket.lift() else { return }
+    std.sys.Net.shutdown_write(held.fd) ?? ()
+    held.back()
 }
 
 /// Starts to let a client go. What the kernel holds is called back first.
 priv fn Front.leave(mut f: Front, mut ring: std.sys.Uring, at: u64) needs { std.sys.Net } {
-    if f.seats[at].fd < 0 || f.seats[at].leaving { return }
+    if !f.seats[at].socket.is_open() || f.seats[at].leaving { return }
     f.seats[at].leaving = true
     f.seats[at].owed = .None
     if f.seats[at].sending {
-        http.uring.shutdown_rdwr(ring, f.seats[at].fd)
+        if f.seats[at].socket.lift() is .Some(held) {
+            http.uring.shutdown_rdwr(ring, held.fd.borrow())
+            held.back()
+        }
         let word = f.word(http.uring.TAG_SEND, at)
         http.uring.push_cancel(mut ring, mut f.cancels, word)
     }
@@ -545,8 +556,7 @@ priv fn Front.leave(mut f: Front, mut ring: std.sys.Uring, at: u64) needs { std.
 
 priv fn Front.finish(mut f: Front, at: u64) needs { std.sys.Net } {
     if f.seats[at].polling || f.seats[at].sending { return }
-    close_raw(f.seats[at].fd)
-    f.seats[at].fd = -1
+    f.seats[at].socket.close()
     f.seats[at].leaving = false
     f.seats[at].owed = .None
     f.seats[at].conn.rx = std.bytes.Bytes.new()
@@ -563,7 +573,7 @@ priv fn Front.tick(mut f: Front, mut ring: std.sys.Uring, rules: Rules) needs { 
     let cancels = std.mem.take(mut f.cancels)
     for word in cancels { http.uring.push_cancel(mut ring, mut f.cancels, word) }
     for at in 0..f.seats.len() {
-        if f.seats[at].fd < 0 || f.seats[at].leaving || f.seats[at].owed is .Some(_) { continue }
+        if !f.seats[at].socket.is_open() || f.seats[at].leaving || f.seats[at].owed is .Some(_) { continue }
         if f.until is .Some(_) && f.is_resting(at) {
             f.leave(mut ring, at)
             continue
@@ -605,15 +615,15 @@ fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options
         .Some(native) => (std.sys.Uring.open(native), std.sys.UringWake.open(native)),
         .None => (.None, .None),
     }
-    let listener = std.os.into_raw(move listening)
+    let listener = Socket.keep(move listening)
     let .Some(ring) = move opened else {
         if move made is .Some(bell) { bell.close() }
-        close_raw(listener)
+        listener.close()
         return .None
     }
     let .Some(bell) = move made else {
         ring.close()
-        close_raw(listener)
+        listener.close()
         return .None
     }
     let mine = std.mem.replace(mut shard, Shard.empty())
@@ -632,8 +642,8 @@ fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options
     // The kernel lets go of everything first.
     ring.close()
     bell.close()
-    for at in 0..f.seats.len() { if f.seats[at].fd >= 0 { close_raw(f.seats[at].fd) } }
-    if f.listener >= 0 { close_raw(f.listener) }
+    for at in 0..f.seats.len() { f.seats[at].socket.close() }
+    f.listener.close()
     tell_cut(f.shard.unfinished())
     for at in 0..f.shard.links.len() { f.shard.links[at].hang_up(0) }
     .Some(reason)

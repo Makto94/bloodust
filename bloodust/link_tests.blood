@@ -104,41 +104,44 @@ test "a steady load gives back the questions that have left, and only those" {
 
 /// The far end of a link: a socket on this machine that says what PostgreSQL would.
 @derive(Copy)
-struct Peer { listener: i32, port: u16 }
+struct Peer { listener: Socket, port: u16 }
 
 fn Peer.open() -> Peer needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
-    Peer { listener: std.os.into_raw(move fd), port }
+    Peer { listener: Socket.keep(move fd), port }
 }
 
 /// Takes the next connection and says `script`. Returns the connection.
-fn Peer.say(p: Peer, script: std.bytes.Bytes) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener: std.os.Fd = std.os.from_raw(p.listener)
-    let taken = try std.sys.Net.accept(listener)
-    let _ = std.os.into_raw(move listener)
+fn Peer.say(p: Peer, script: std.bytes.Bytes) -> Socket needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(held) = p.listener.lift() else { fail std.sys.io_of(std.os.EBADF, "listener") }
+    let taken = try std.sys.Net.accept(held.fd)
+    held.back()
     match move taken {
         .Err(e) => fail e,
         .Ok(fd) => {
             let sent = try std.sys.Net.send(fd, script.view_of())
-            let raw = std.os.into_raw(move fd)
+            let near = Socket.keep(move fd)
             if sent is .Err(e) { fail e }
-            raw
+            near
         }
     }
 }
 
-fn say_on(raw: i32, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.os.from_raw(raw)
-    let sent = try std.sys.Net.send(fd, bytes.view_of())
-    let _ = std.os.into_raw(move fd)
+fn say_on(near: Socket, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(held) = near.lift() else { fail std.sys.io_of(std.os.EBADF, "peer") }
+    let sent = try std.sys.Net.send(held.fd, bytes.view_of())
+    held.back()
     if sent is .Err(e) { fail e }
 }
 
 /// Lets the other end of a socket catch up.
 fn a_moment() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
 
-fn shut(raw: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
+fn shut(s: Socket) needs { std.sys.Net } {
+    let last = s
+    last.close()
+}
 
 fn over_tcp(port: u16) -> Target {
     Target {

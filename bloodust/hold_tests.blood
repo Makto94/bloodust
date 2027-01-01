@@ -21,8 +21,8 @@ fn holding(route: u32) -> Shard needs { App, std.sys.Net, std.sys.Unix } {
     // A connection nobody speaks on. Both ends stay open until the tests end.
     let ends = try std.sys.Unix.pair_nonblocking()
     if move ends is .Ok((ours, theirs)) {
-        s.links[1].fd = std.os.into_raw(move ours)
-        let _ = std.os.into_raw(move theirs)
+        s.links[1].socket = Socket.keep(move ours)
+        let _ = Socket.keep(move theirs)
     }
     s.questions = asking(1)
     s.links[1].phase = .Ready

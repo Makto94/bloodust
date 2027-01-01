@@ -2,7 +2,7 @@
 
 Read this page. To start, copy the folder [`template`](template), run `blood pkg lock` and `blood test`, and take the code you need from
 [`examples/library`](examples/library). Do not copy the folder of the example: its `package.blood` points inside this repository. To name
-something of the engine, such as `bloodust.Options` or `bloodust.on_one_line`, add its `Dep` as the [README](README.md#your-own-project) shows.
+something of the engine, such as `bloodust.Options` or `bloodust.on_one_line`, add its `Dep` as [Your own project](docs/your-project.md) shows.
 You should not need the source of the framework.
 
 **Is it the right tool?** Yes for a web application in Blood on PostgreSQL. No if it needs WebSockets, streaming or `multipart` uploads,

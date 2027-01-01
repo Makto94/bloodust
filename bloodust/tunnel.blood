@@ -68,7 +68,7 @@ fn tunnel_for(target: Target, roots_pem: str, dialer: Dialer)
         }
         .Err(e) => loop {
             let at = dialer.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
-            if !dialer.hand_over(Dialed { at, fd: -1, trouble: e.reason.clone() }) { return }
+            if !dialer.hand_over(Dialed { at, socket: Socket {}, trouble: e.reason.clone() }) { return }
         },
     }
 }
@@ -80,16 +80,16 @@ priv fn open_all(target: Target, client: tls.Client, dialer: Dialer)
         let limit = std.sys.Clock.now() + target.connect_ms * 1_000_000
         let opened: Result<FarEnd, Trouble> = try open_far(target, client, limit)
         match move opened {
-            .Err(e) => { if !dialer.hand_over(Dialed { at, fd: -1, trouble: e.text.clone() }) { return } }
+            .Err(e) => { if !dialer.hand_over(Dialed { at, socket: Socket {}, trouble: e.text.clone() }) { return } }
             .Ok(far) => {
                 let ends = try std.sys.Unix.pair_nonblocking()
                 match move ends {
                     .Err(e) => {
                         far.close()
-                        if !dialer.hand_over(Dialed { at, fd: -1, trouble: std.text.show(e) }) { return }
+                        if !dialer.hand_over(Dialed { at, socket: Socket {}, trouble: std.text.show(e) }) { return }
                     }
                     .Ok((near, given)) => {
-                        let taken = dialer.hand_over(Dialed { at, fd: std.os.into_raw(move given), trouble: "" })
+                        let taken = dialer.hand_over(Dialed { at, socket: Socket.keep(move given), trouble: "" })
                         carry(move near, move far)
                         if !taken { return }
                     }

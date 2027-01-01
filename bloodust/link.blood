@@ -51,7 +51,7 @@ struct Link {
     timeout_ms: u64,
     /// Carries one request at a time, in a transaction: see `hold.blood`.
     held: bool,
-    fd: i32,
+    socket: Socket,
     phase: Phase,
     retry_at: u64,
     /// When a handshake that is still running has failed.
@@ -91,7 +91,7 @@ struct Link {
 
 fn Link.new(timeout_ms: u64, held: bool) -> Link {
     Link {
-        timeout_ms, held, fd: -1, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
+        timeout_ms, held, socket: Socket {}, phase: .Down, retry_at: 0, give_up_at: 0, hello: std.bytes.Bytes.new(), hello_at: 0, scram: .None, edition: 0,
         ask: std.bytes.Bytes.with_capacity(32_768), ask_at: 0, answers: Answers.new(), entries: std.VecDeque.new<Entry>(),
         lost: 0, timed_out: false, given_up: 0, head_by: 0, leaving: false, owed: 0, later: std.bytes.Bytes.new(), kept: .None, hold: .No, used_at: 0, far: false, trouble: "", told: "",
     }
@@ -152,10 +152,7 @@ fn Link.drop_all(mut l: Link, now: u64) {
 }
 
 fn Link.hang_up(mut l: Link, now: u64) needs { std.sys.Net } {
-    if l.fd >= 0 {
-        std.sys.Net.close(std.os.from_raw(l.fd)) ?? ()
-        l.fd = -1
-    }
+    l.socket.close()
     l.drop_all(now)
 }
 
@@ -164,10 +161,13 @@ struct Trouble { text: str }
 
 fn of_io(e: std.sys.IoError) -> Trouble { Trouble { text: std.text.show(e) } }
 
+/// There was no memory to keep a socket, which is closed.
+priv fn no_room() -> Trouble { Trouble { text: "no memory for a connection" } }
+
 priv fn of_pg(e: pg.Error, asked: str) -> Trouble { Trouble { text: explain(e, asked) } }
 
 /// A connected socket for link `at`, from [[dial_for]] or [[tunnel_for]], or why there is none.
-struct Dialed { at: u64, fd: i32, trouble: str }
+struct Dialed { at: u64, socket: Socket, trouble: str }
 
 /// Where a reactor asks for sockets, and where they come back.
 struct Dialer { wanted: std.sync.Channel<u64>, made: std.sync.Channel<Dialed>, hands: Hands }
@@ -180,7 +180,7 @@ fn Dialer.close(move d: Dialer) needs { std.sys.Net } {
     let Dialer { wanted, made, hands } = move d
     hands.close()
     wanted.release()
-    while made.try_recv() is .Ok(dialed) { if dialed.fd >= 0 { std.sys.Net.close(std.os.from_raw(dialed.fd)) ?? () } }
+    while made.try_recv() is .Ok(dialed) { dialed.socket.close() }
     made.release()
 }
 
@@ -190,26 +190,26 @@ fn dial_for(path: str, dialer: Dialer) needs { std.sys.Unix, std.sys.Net } {
         let at = dialer.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
         let dialed: Dialed = try {
             let fd = std.sys.Unix.connect(path)?
-            Dialed { at, fd: std.os.into_raw(move fd), trouble: "" }
-        } catch { e => Dialed { at, fd: -1, trouble: std.text.show(e) } }
+            Dialed { at, socket: Socket.keep(move fd), trouble: "" }
+        } catch { e => Dialed { at, socket: Socket {}, trouble: std.text.show(e) } }
         if !dialer.hand_over(move dialed) { return }
     }
 }
 
 /// Gives a socket to the reactor. `false` when it is not there any more; the socket is closed.
 fn Dialer.hand_over(d: Dialer, move dialed: Dialed) -> bool needs { std.sys.Net } {
-    let fd = dialed.fd
+    let socket = dialed.socket
     if d.made.send(move dialed) is .Ok(_) { return true }
-    if fd >= 0 { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+    socket.close()
     false
 }
 
 /// Goes on with the socket the dialer made.
 fn Link.adopt(mut l: Link, target: Target, dialed: Dialed, now: u64) needs { std.sys.Net } {
-    l.fd = dialed.fd
+    l.socket = dialed.socket
     l.give_up_at = now + target.connect_ms * 1_000_000
     try {
-        if dialed.fd < 0 { fail Trouble { text: dialed.trouble.clone() } }
+        if !dialed.socket.is_open() { fail Trouble { text: dialed.trouble.clone() } }
         l.keep(target)?
     } catch {
         e => {
@@ -221,9 +221,9 @@ fn Link.adopt(mut l: Link, target: Target, dialed: Dialed, now: u64) needs { std
 
 /// Makes the socket non-blocking and says hello.
 fn Link.keep(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble } {
-    let fd: std.os.Fd = std.os.from_raw(l.fd)
-    let ready = try std.sys.Net.set_nonblocking(fd, true)
-    let _ = std.os.into_raw(move fd)
+    let .Some(held) = l.socket.lift() else { fail no_room() }
+    let ready = try std.sys.Net.set_nonblocking(held.fd, true)
+    held.back()
     if ready is .Err(e) { fail of_io(e) }
     l.greet(target)?
 }
@@ -243,15 +243,16 @@ fn Link.open(mut l: Link, target: Target) needs { std.sys.Net } fails { Trouble 
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(target.ip), target.config.port)
     let started = std.sys.Net.connect_start(address) catch { e => fail of_io(e) }
     match move started {
-        .Connected { fd } => l.fd = std.os.into_raw(move fd),
+        .Connected { fd } => l.socket = Socket.keep(move fd),
         .InProgress { fd } => {
             // Linux and macOS answer "would block" to a send on a socket still connecting, so nobody has to watch
             // for the moment it is ready. This call only turns Nagle's delay off.
             let checked = try std.sys.Net.connect_finish(fd)
-            l.fd = std.os.into_raw(move fd)
+            l.socket = Socket.keep(move fd)
             if checked is .Err(e) { fail of_io(e) }
         }
     }
+    if !l.socket.is_open() { fail no_room() }
     l.greet(target)?
 }
 
@@ -299,16 +300,20 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
         l.timed_out = true
         return true
     }
-    let fd: std.os.Fd = std.os.from_raw(l.fd)
-    let moved = try { l.exchange(fd, target, mut questions)? } catch {
+    let .Some(held) = l.socket.lift() else {
+        l.trouble = no_room().text
+        l.hang_up(now)
+        return true
+    }
+    let moved = try { l.exchange(held.fd, target, mut questions)? } catch {
         e => {
             l.trouble = e.text.clone()
-            let _ = std.os.into_raw(move fd)
+            held.back()
             l.hang_up(now)
             return true
         }
     }
-    let _ = std.os.into_raw(move fd)
+    held.back()
     if moved { l.used_at = now }
     moved
 }
@@ -392,9 +397,9 @@ fn Link.look_alive(mut l: Link, now: u64) needs { std.sys.Net } {
         l.hang_up(now)
         return
     }
-    let fd: std.os.Fd = std.os.from_raw(l.fd)
-    let closed = try { std.sys.Net.recv_upto(fd, mut l.answers.data, READ_MAX)? == 0 } catch { e => !would_block(e) }
-    let _ = std.os.into_raw(move fd)
+    let .Some(held) = l.socket.lift() else { return }
+    let closed = try { std.sys.Net.recv_upto(held.fd, mut l.answers.data, READ_MAX)? == 0 } catch { e => !would_block(e) }
+    held.back()
     l.answers.skip_notices()
     if closed || l.has_stray_reply() {
         l.trouble = "PostgreSQL closed the connection"

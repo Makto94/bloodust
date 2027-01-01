@@ -25,3 +25,19 @@ test "neither does an unusual GET" {
     assert path == "/a"
     assert left == next.len()
 }
+
+test "a request refused for its size is counted, one refused for another reason is not" {
+    let now = http.Now { ms: 0, date: http.date_header(std.time.Timestamp { ns: 1793661304000000000 }) }
+    let config = http.Config { max_head: 200, max_headers: 3, max_body: 10 }
+    let long = std.text.repeat("a", 300)
+    let cases: [(str, bool)] = [("GET /$long HTTP/1.1\r\nhost: a\r\n\r\n", true), ("GET / HTTP/1.1\r\nhost: a\r\ncookie: $long\r\n\r\n", true),
+        ("GET / HTTP/1.1\r\nhost: a\r\na: 1\r\nb: 1\r\nc: 1\r\n\r\n", true), ("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 11\r\n\r\n", true),
+        ("GET  / HTTP/1.1\r\nhost: a\r\n\r\n", false), ("GET / HTTP/1.1\r\nhost: a\r\n\r\n", false)]
+    for (raw, large) in cases {
+        let c = http.Conn.open(config, 0)
+        c.rx.push_str(raw)
+        let h = Catch { req: .None, close: false }
+        http.received_with(mut c, mut h, config, now)
+        assert is_too_large(c.tx.view_of()) == large
+    }
+}

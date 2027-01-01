@@ -176,13 +176,16 @@ struct Front {
     busy_ms: u64,
     now: http.Now,
     trouble: str,
+    /// Requests over a limit of [[Options.http]] that nobody has been told of, and when the next line about them may come.
+    too_large: u64,
+    tell_at: u64,
 }
 
 fn Front.new(move shard: Shard, move router: http.Router, listener: Socket, now: http.Now) -> Front {
     Front {
         seats: Vec.new(), free: Vec.new(), open: 0, shard, router, spans: [http.ParamSpan { off: 0, len: 0 }; 16],
         catch_one: Catch { req: .None, close: false }, again: Vec.new(), cancels: Vec.new(), rooms: Vec.new(), spare: Vec.new(), listener, accepts: 0,
-        watched: false, napping: false, until: .None, busy_ms: 0, now, trouble: "",
+        watched: false, napping: false, until: .None, busy_ms: 0, now, trouble: "", too_large: 0, tell_at: 0,
     }
 }
 
@@ -423,11 +426,20 @@ priv fn Front.answer_some(mut f: Front, mut ring: std.sys.Uring, rules: Rules, a
     answered
 }
 
+/// Whether `pkg/http` has just refused a request for its size: the application never sees it.
+fn is_too_large(tx: [u8]) -> bool {
+    for status in ["413", "414", "431"] { if std.bytes.starts_with(tx, std.bytes.of_str("HTTP/1.1 $status ")) { return true } }
+    false
+}
+
 /// Hands the buffer to `pkg/http`. Returns whether something happened.
 priv fn Front.ask_http(mut f: Front, rules: Rules, at: u64) -> bool needs { App, std.sys.Net, std.sys.Clock } {
     f.catch_one.req = .None
     http.received_with(mut f.seats[at].conn, mut f.catch_one, rules.config, f.now)
-    let .Some(req) = f.catch_one.req.take() else { return !(f.seats[at].conn.phase() is .Reading { .. }) }
+    let .Some(req) = f.catch_one.req.take() else {
+        if is_too_large(f.seats[at].conn.tx.view_of()) { f.too_large += 1 }
+        return !(f.seats[at].conn.phase() is .Reading { .. })
+    }
     // Begins anew behind it: `pkg/http` would remember a blank line that it skipped, and refuse the next one.
     let rest = http.uring.take_bytes(mut f.seats[at].conn.rx)
     rest.consume(f.seats[at].conn.at)
@@ -568,8 +580,14 @@ priv fn Front.finish(mut f: Front, at: u64) needs { std.sys.Net } {
 }
 
 /// Deadlines, and whatever the ring had no room for.
-priv fn Front.tick(mut f: Front, mut ring: std.sys.Uring, rules: Rules) needs { std.sys.Net } {
+priv fn Front.tick(mut f: Front, mut ring: std.sys.Uring, rules: Rules) needs { App, std.sys.Net } {
     f.accept_more(mut ring)
+    // A count now and then: whoever sends them must not fill the log.
+    if f.too_large > 0 && f.now.ms >= f.tell_at {
+        App.trouble("${f.too_large} requests over the limits of `Options.http` got 413, 414 or 431")
+        f.too_large = 0
+        f.tell_at = f.now.ms + 60_000
+    }
     let cancels = std.mem.take(mut f.cancels)
     for word in cancels { http.uring.push_cancel(mut ring, mut f.cancels, word) }
     for at in 0..f.seats.len() {

@@ -328,6 +328,39 @@ test "a handshake outlives the requests that gave up on it" {
     }
 }
 
+test "a connection that prepares behind a locked table is not left there for another one" {
+    provide { std.sys.Host, crypto.Unaudited, Mute } {
+        let peer = Peer.open()?
+        let target = over_tcp(peer.port)
+        target.connect_ms = 1000
+        let dialer = Dialer.new(1)
+        defer dialer.close()
+        let s = Shard.new(Options { links: 1, held_links: 0, timeout_ms: 5000 })
+        s.waiting = 1
+        let _ = s.turn(target, dialer, PACE, 0)
+        let far = peer.say(std.bytes.Bytes.new())?
+        let second: u64 = 1_000_000_000
+        // PostgreSQL has let it in, and says nothing of the statements.
+        s.links[0].phase = .Learning
+        for now in [second, 6 * second] {
+            let _ = s.turn(target, dialer, PACE, now)
+            assert s.links[0].phase == .Learning
+        }
+        // By now `statement_timeout` has ended it there.
+        let _ = s.turn(target, dialer, PACE, 6 * second + GRACE_MS * 1_000_000)
+        assert s.links[0].phase == .Down
+        // One that is not let in has `connect_ms` and no more.
+        let again = s.turn(target, dialer, PACE, 7 * second)
+        let other = peer.say(std.bytes.Bytes.new())?
+        assert again && s.links[0].phase == .Greeting
+        let _ = s.turn(target, dialer, PACE, 8 * second)
+        assert s.links[0].phase == .Down
+        shut(far)
+        shut(other)
+        shut(peer.listener)
+    }
+}
+
 test "a connection to another machine is not trusted after a long rest, also while others are busy" {
     provide { std.sys.Host, crypto.Unaudited, Mute } {
         let peer = Peer.open()?

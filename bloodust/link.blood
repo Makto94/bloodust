@@ -295,7 +295,7 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
         l.timed_out = true
     }
     if l.phase == .Dialing { return false }
-    if l.phase != .Ready && now >= l.give_up_at {
+    if l.phase != .Ready && now >= l.give_up_at + l.learning_ns() {
         l.trouble = "PostgreSQL did not answer within ${target.connect_ms} ms"
         l.hang_up(now)
         return true
@@ -323,6 +323,10 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
     if moved { l.used_at = now }
     moved
 }
+
+/// How much longer a handshake may take while PostgreSQL prepares the statements: it may have to wait for a table that somebody has locked, until
+/// `statement_timeout` ends that. Hung up before, it would go on waiting there, and each new try would leave one more behind.
+priv fn Link.learning_ns(l: Link) -> u64 { if l.phase == .Learning { (l.timeout_ms + GRACE_MS) * 1_000_000 } else { 0 } }
 
 /// Whether a handshake is under way: it goes on even when nobody waits, or it would expire half way.
 fn Link.is_connecting(l: Link) -> bool { l.phase != .Ready && l.phase != .Down }

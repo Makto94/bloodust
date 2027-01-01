@@ -74,6 +74,18 @@ test "nobody uses up the tries of somebody else" {
     }
 }
 
+test "many addresses together do not fill the thread that checks passwords" {
+    provide { std.sys.Host, Library } {
+        let one: [Vec<Option<str>>] = [[.Some("1")]]
+        let cases: [(str, u16)] = [("100", 303), ("101", 429)]
+        for (hits, status) in cases {
+            let end = dust.Trial.post("/enter", "name=ada&password=x").header("x-forwarded-for", "1.2.3.4").told(["hits"], one).told(["hits"], one).told(["hits"], one)
+                .told(["hits"], [[.Some(hits.clone())]]).told(["id", "password"], []).did(.None).run()
+            assert end.status == status && end.asked[3].values[0] == bloodust.Value.Text("10 enter")
+        }
+    }
+}
+
 test "AWS-LC writes what Blood's own cryptography wrote" {
     let params = crypto.argon2.Params { mem_kib: 19_456, iterations: 2, parallelism: 1, variant: .Argon2id }
     let (hash, tag) = provide { crypto.Unaudited } { (crypto.argon2.hash(b"correct horse", b"0123456789abcdef", params)?, crypto.hmac.sha256(b"key", b"text")?) }

@@ -97,6 +97,10 @@ fn enter(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
     c.limit("enter ${c.address()} $name", 10, 60)?
     c.limit("from ${c.address()}", 60, 60)?
     c.limit("named $name", 100, 60)?
+    // And all together, or many addresses would fill the thread that checks passwords: 5 seconds of its work in 10. It is a trade: whoever has the
+    // addresses to fill it keeps everybody out, but for 10 seconds at a time, and one address alone, with its 60, cannot.
+    // Without a proxy everybody has the same address, none, and the limit by address is already one for all.
+    if c.address().len() > 0 { c.limit("enter", 100, 10)? }
     let found = c.maybe<Account>(BY_NAME, [.Text(name.clone())])?
     let saved: Option<str> = if found is .Some(a) { .Some(a.password.clone()) } else { .None }
     if !c.check_password(c.field("password"), saved)? {

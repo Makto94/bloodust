@@ -9,6 +9,9 @@ pub struct Settings {
     /// Without sessions no secret is needed.
     pub sessions: bool = true,
     pub session_days: u64 = 30,
+    /// Cookies signed by 0.2.2 or before still hold, so that an update signs nobody out. Turn it off when `session_days` have passed since
+    /// the update, and in a new project.
+    pub old_sessions: bool = true,
     /// Cookies only over HTTPS, and on `localhost`. Turn it off only to try the site from another machine without HTTPS.
     pub safe_cookies: bool = true,
     /// Other sites whose pages may send forms here, as `https://example.com`.
@@ -122,7 +125,7 @@ fn rules_of(settings: Settings, secret: str) -> Rules {
     if settings.policy.len() > 0 { headers.push(("content-security-policy", settings.policy.clone())) }
     Rules {
         // Without sessions nothing is signed, whatever SECRET holds.
-        secret: if settings.sessions { secret.clone() } else { "" }, safe_cookies: settings.safe_cookies, keep_s: (settings.session_days * 86_400).to_i64(),
+        secret: if settings.sessions { secret.clone() } else { "" }, old_sessions: settings.old_sessions, safe_cookies: settings.safe_cookies, keep_s: (settings.session_days * 86_400).to_i64(),
         friends: settings.friends.clone(), headers, log: settings.log,
     }
 }

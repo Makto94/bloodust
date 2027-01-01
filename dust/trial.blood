@@ -116,12 +116,14 @@ pub fn End.knows(e: End, name: str) -> Option<str> {
 }
 
 /// Runs it as the server would, one trip at a time.
-pub fn Trial.run(move t: Trial) -> End needs { Site } {
-    let rules = Rules { secret: SECRET.clone(), safe_cookies: true, keep_s: 86_400, friends: [], headers: [], log: .Nothing }
+pub fn Trial.run(move t: Trial) -> End needs { Site } { provide { crypto.Unaudited } { play_trial(move t) } }
+
+priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
+    let rules = Rules { secret: SECRET.clone(), old_sessions: false, safe_cookies: true, keep_s: 86_400, friends: [], headers: [], log: .Nothing }
     let end = End { status: 0, headers: "", body: "", asked: [], trips: 0, held: false, saved: false, why: "", words: t.words.clone() }
     let raw = "${t.method} ${t.path} HTTP/1.1\r\nhost: test\r\n${t.headers}"
     if t.words.len() > 0 {
-        let signed = http.Cookie.sign(std.bytes.of_str(SECRET), std.json.encode(Saved { until: t.now + 1000, words: t.words.clone() }))
+        let signed = sign(SECRET, std.json.encode(Saved { until: t.now + 1000, words: t.words.clone() })) ?? ""
         raw.push("cookie: ${cookie_name(true)}=$signed\r\n")
     }
     raw.push("content-length: ${t.body.len()}\r\n\r\n${t.body}")
@@ -139,6 +141,7 @@ pub fn Trial.run(move t: Trial) -> End needs { Site } {
             let given: u64 = 0
             loop {
                 let ctx = new_ctx(bloodust.Kept { req: req.clone(), said: said.clone(), marks }, rules)
+                ctx.open_session()
                 let job: Option<str> = .None
                 if t.job is .Some((name, input)) {
                     job = .Some(name.clone())

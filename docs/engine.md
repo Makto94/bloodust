@@ -64,13 +64,15 @@ Package {
     deps: [
         Dep {
             name: "bloodust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.2", path: "bloodust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.3", path: "bloodust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
@@ -135,5 +137,5 @@ several requests at once, TLS servers that lie or stop talking. No request got s
 
 - It is a `WorkerLane` of Blood's own [`pkg/http`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/http): the place where requests
   normally leave for a pool of threads. Here they leave for PostgreSQL, on the same thread.
-- The wire format, SCRAM and the settings come from `pkg/pg`, TLS from `pkg/tls`. There is no C and no `unsafe`.
+- The wire format, SCRAM and the settings come from `pkg/pg`, TLS from what you `provide`: `tls.awslc`, or Blood's own `tls.Unaudited`. The engine itself has no C and no `unsafe`; AWS-LC is C.
 - An application is a `service`: your handlers cannot open files or sockets unless their signature says so.

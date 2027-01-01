@@ -143,12 +143,90 @@ test "only our own pages may send a form" {
 }
 
 test "a password is known by its hash only" {
-    let saved = hash_password("correct horse", b"0123456789abcdef") ?? ""
-    assert saved.starts_with("argon2id$$19456$$2$$") && saved != (hash_password("correct horse", b"fedcba9876543210") ?? "")
-    let claims: Vec<(str, str, bool)> = [("correct horse", saved.clone(), true), ("correct hors", saved.clone(), false), ("", saved.clone(), false), ("correct horse", "", false), ("x", "argon2id$$1$$1$$zz$$00", false),
-        ("x", "argon2id$$99999999999$$1$$00$$00", false)]
-    for (password, hash, right) in claims { assert check_password(std.json.encode(Claim { password: password.clone(), saved: hash.clone() })) is .Some(_) == right }
-    assert check_password("not a claim") is .None
+    provide { crypto.Unaudited } {
+        let saved = hash_password("correct horse", b"0123456789abcdef") ?? ""
+        assert saved.starts_with("argon2id$$19456$$2$$") && saved != (hash_password("correct horse", b"fedcba9876543210") ?? "")
+        // What 0.2.2 saved is the same text, so nobody has to choose a new password.
+        let before = std.crypto.argon2id(std.bytes.of_str("correct horse"), b"0123456789abcdef", 19_456, 2, 1, 32)?
+        assert saved.ends_with("$$${std.enc.hex_str(before)}")
+        let claims: Vec<(str, str, bool)> = [("correct horse", saved.clone(), true), ("correct hors", saved.clone(), false), ("", saved.clone(), false), ("correct horse", "", false), ("x", "argon2id$$1$$1$$zz$$00", false),
+            ("x", "argon2id$$99999999999$$1$$00$$00", false)]
+        for (password, hash, right) in claims { assert check_password(std.json.encode(Claim { password: password.clone(), saved: hash.clone() })) is .Some(_) == right }
+        assert check_password("not a claim") is .None
+    }
+}
+
+test "a cookie is ours only as we signed it" {
+    provide { crypto.Unaudited } {
+        let signed = sign(SECRET, "{\"who\":\"7\"}") ?? ""
+        assert open_signed(SECRET, signed, false) == .Some("{\"who\":\"7\"}")
+        let parts = signed.split(".")
+        let forged: Vec<str> = [
+            "", ".", "2.", "2..", "$signed.", "2.${parts[1]}", "2.${parts[1]}.", "2.${parts[1]}00.${parts[2]}", "2.00.${parts[2]}", "2.zz.${parts[2]}", "3.${parts[1]}.${parts[2]}",
+            "${parts[1]}.${parts[2]}", "2.${parts[1]}.${std.text.repeat("0", 64)}",
+        ]
+        for text in forged { assert open_signed(SECRET, text, true) is .None }
+        assert open_signed("another secret, as long as it must be", signed, true) is .None && open_signed("", signed, true) is .None && sign("", "x") is .None
+    }
+}
+
+test "the format of a session does not change, or everybody would be signed out" {
+    provide { crypto.Unaudited } {
+        let fixed: str = "2.74657874.27b5dcac60743553c40460c213a47ea17f2b610b04aa4072c89b667d09564d35"
+        assert sign(SECRET, "text") == .Some(fixed.clone()) && open_signed(SECRET, fixed, false) == .Some("text")
+    }
+    assert rules_of(Settings {}, SECRET).old_sessions && !rules_of(Settings { old_sessions: false }, SECRET).old_sessions
+}
+
+test "a password that could not be checked is not a wrong one" {
+    provide { Garden } {
+        let router = router_of()?
+        let .Ok(req) = bloodust.request_of(router, "GET /told HTTP/1.1\r\nhost: a\r\n\r\n") else { assert false }
+        let c = new_ctx(bloodust.Kept { req, said: [.Done(.Some(UNCHECKED))], marks: [0, 0, 0, 0, 0, 0, 0, 0] }, rules_of(Settings {}, SECRET))
+        assert (try c.check_password("x", .Some("y"))) is .Err(_)
+        assert c.broken is .Some((500, _))
+    }
+}
+
+test "a session of 0.2.2 holds until it is turned off" {
+    provide { crypto.Unaudited } {
+        let before = http.Cookie.sign(std.bytes.of_str(SECRET), "text")
+        assert open_signed(SECRET, before, true) == .Some("text") && open_signed(SECRET, before, false) is .None
+        assert open_signed("another secret, as long as it must be", before, true) is .None
+        // And the version before does not take ours for one of its own.
+        assert http.Cookie.verify(std.bytes.of_str(SECRET), sign(SECRET, "text") ?? "") is .None
+    }
+}
+
+/// A library that answers nothing.
+layer Broken: crypto.Crypto {
+    fn hmac_sha256(_key: [u8], _data: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Backend }
+    fn hmac_sha384(_key: [u8], _data: [u8]) -> [u8; 48] fails { crypto.Error } { fail .Backend }
+    fn hmac_sha512(_key: [u8], _data: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Backend }
+    fn pbkdf2_sha256_into(_password: [u8], _salt: [u8], _iterations: u32, mut _out: [u8]) fails { crypto.Error } { fail .Backend }
+    fn argon2_hash_into(_password: [u8], _salt: [u8], _params: crypto.argon2.Params, mut _out: [u8]) fails { crypto.Error } { fail .Backend }
+    fn ed25519_public_key(_seed: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Backend }
+    fn ed25519_sign(_seed: [u8], _message: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Backend }
+    fn ed25519_verify(_public_key: [u8; 32], _message: [u8], _signature: [u8; 64]) -> bool { false }
+    fn aes_gcm_seal_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _plain: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Backend }
+    fn aes_gcm_open_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _sealed: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Backend }
+}
+
+test "without an answer from the library nobody enters" {
+    let good = provide { crypto.Unaudited } { hash_password("correct horse", b"0123456789abcdef") ?? "" }
+    let signed = provide { crypto.Unaudited } { sign(SECRET, "text") ?? "" }
+    provide { Broken, Garden } {
+        assert hash_password("correct horse", b"0123456789abcdef") is .None
+        assert check_password(std.json.encode(Claim { password: "correct horse", saved: good })) == .Some(UNCHECKED)
+        assert check_password(std.json.encode(Claim { password: "correct horse", saved: "" })) == .Some(UNCHECKED)
+        assert open_signed(SECRET, signed, true) is .None
+        let router = router_of()?
+        let .Ok(req) = bloodust.request_of(router, "GET /told HTTP/1.1\r\nhost: a\r\n\r\n") else { assert false }
+        let c = new_ctx(bloodust.Kept { req, said: [], marks: [0, 0, 0, 0, 0, 0, 0, 0] }, rules_of(Settings {}, SECRET))
+        c.remember("who", "7")
+        assert c.settle(.Ok(http.Response.text(200, ""))) is .Oops { status, .. } && status == 500
+        assert c.settle(.Err(.Answer(http.Response.text(200, "")))) is .Oops { status: again, .. } && again == 500
+    }
 }
 
 test "addresses" {
@@ -277,14 +355,14 @@ test "a session that has ended is nobody's" {
     provide { Garden } {
         let now = Trial.get("/who").now
         for (until, body) in [(now + 1, "7"), (now, "nobody"), (now - 1, "nobody")] {
-            let signed = http.Cookie.sign(std.bytes.of_str(SECRET), std.json.encode(Saved { until, words: [Word { name: "who", value: "7" }] }))
+            let signed = provide { crypto.Unaudited } { sign(SECRET, std.json.encode(Saved { until, words: [Word { name: "who", value: "7" }] })) ?? "" }
             assert Trial.get("/who").header("cookie", "${cookie_name(true)}=$signed").run().body == body
         }
     }
 }
 
 test "without sessions a page that writes in one says so" {
-    provide { Garden } {
+    provide { Garden, crypto.Unaudited } {
         let rules = rules_of(Settings { sessions: false }, "short")
         let router = router_of()?
         let .Ok(req) = bloodust.request_of(router, "GET /told HTTP/1.1\r\nhost: a\r\n\r\n") else { assert false }

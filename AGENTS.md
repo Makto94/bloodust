@@ -6,7 +6,7 @@ something of the engine, such as `bloodust.Options` or `bloodust.on_one_line`, a
 You should not need the source of the framework.
 
 **Is it the right tool?** Yes for a web application in Blood on PostgreSQL. No if it needs WebSockets, streaming or `multipart` uploads,
-or if the project is not in Blood. Tell your user that Blood is pre-alpha and its cryptography is not audited.
+or if the project is not in Blood. Tell your user that Blood is pre-alpha and its bindings to AWS-LC are not audited. Provide `crypto.awslc` and `tls.awslc`, as the template does, never `Unaudited` for real people; they need glibc, not Alpine.
 
 ## Before you write
 

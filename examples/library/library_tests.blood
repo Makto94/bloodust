@@ -73,3 +73,11 @@ test "nobody uses up the tries of somebody else" {
         assert keys.len() == 6 && keys[5] != keys[0]
     }
 }
+
+test "AWS-LC writes what Blood's own cryptography wrote" {
+    let params = crypto.argon2.Params { mem_kib: 19_456, iterations: 2, parallelism: 1, variant: .Argon2id }
+    let (hash, tag) = provide { crypto.Unaudited } { (crypto.argon2.hash(b"correct horse", b"0123456789abcdef", params)?, crypto.hmac.sha256(b"key", b"text")?) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        assert crypto.argon2.hash(b"correct horse", b"0123456789abcdef", params)? == hash && crypto.hmac.sha256(b"key", b"text")? == tag
+    }
+}

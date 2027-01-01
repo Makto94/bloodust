@@ -8,16 +8,48 @@ struct Word { name: str, value: str }
 struct Saved { until: i64, words: Vec<Word> }
 
 /// `until` is when it ends, 0 for one that is not there yet.
-struct Session { read: bool, changed: bool, until: i64, words: Vec<Word> }
+struct Session {
+    changed: bool,
+    until: i64,
+    words: Vec<Word>,
+    /// What [[Ctx.seal]] wrote, for the cookie.
+    sealed: str,
+}
+
+/// How a cookie of ours begins. Those of 0.2.2 and before begin with their text.
+priv const MARK: str = "2."
+
+/// The signature of `text`: HMAC-SHA-256 under the secret, over our own name and then the text.
+priv fn signature(secret: str, text: str) -> Option<str> needs { crypto.Crypto } {
+    let tag = crypto.hmac.sha256(std.bytes.of_str(secret), std.bytes.of_str("dust session 2\n$text")) ?? return .None
+    .Some(std.enc.hex_str(tag))
+}
+
+/// `text` signed for a cookie: `2.`, its hex, a dot, the signature.
+fn sign(secret: str, text: str) -> Option<str> needs { crypto.Crypto } {
+    if secret.len() == 0 { return .None }
+    let .Some(tag) = signature(secret, text) else { return .None }
+    .Some("$MARK${std.enc.hex_str(std.bytes.of_str(text))}.$tag")
+}
+
+/// The text of a cookie that we signed. With `old`, also of one signed by 0.2.2 or before.
+fn open_signed(secret: str, signed: str, old: bool) -> Option<str> needs { crypto.Crypto } {
+    if secret.len() == 0 { return .None }
+    if !signed.starts_with(MARK) { return if old { http.Cookie.verify(std.bytes.of_str(secret), signed) } else { .None } }
+    let parts = signed.split(".")
+    if parts.len() != 3 { return .None }
+    let text = std.text.from_utf8(std.enc.hex_decode_vec(parts[1]) ?? return .None) ?? return .None
+    let .Some(tag) = signature(secret, text) else { return .None }
+    if std.crypto.ct_eq(std.bytes.of_str(tag), std.bytes.of_str(parts[2])) { .Some(text) } else { .None }
+}
 
 fn cookie_name(safe: bool) -> str { if safe { "__Host-dust" } else { "dust" } }
 
-fn Ctx.open_session(mut c: Ctx) {
-    if c.session.read { return }
-    c.session.read = true
+/// Reads the session before the handler runs: a handler cannot, as it has no cryptography of its own.
+fn Ctx.open_session(mut c: Ctx) needs { crypto.Crypto } {
     if c.secret.len() == 0 { return }
     let .Some(signed) = c.cookie(cookie_name(c.safe_cookies)) else { return }
-    let .Some(text) = http.Cookie.verify(std.bytes.of_str(c.secret), signed) else { return }
+    let .Some(text) = open_signed(c.secret, signed, c.old_sessions) else { return }
     let saved = std.json.decode<Saved>(text) ?? return
     if saved.until > c.now {
         c.session.words = saved.words.clone()
@@ -27,7 +59,6 @@ fn Ctx.open_session(mut c: Ctx) {
 
 /// A word of the session.
 pub fn Ctx.recall(mut c: Ctx, name: str) -> Option<str> {
-    c.open_session()
     for word in c.session.words { if word.name == name { return .Some(word.value.clone()) } }
     .None
 }
@@ -47,7 +78,6 @@ priv fn Ctx.put_word(mut c: Ctx, name: str, value: str) {
 
 /// Takes a word out of the session.
 pub fn Ctx.forget(mut c: Ctx, name: str) {
-    c.open_session()
     let left: Vec<Word> = []
     for word in c.session.words { if word.name != name { left.push(word.clone()) } }
     c.session.words = move left
@@ -55,7 +85,7 @@ pub fn Ctx.forget(mut c: Ctx, name: str) {
 }
 
 /// Empties the session, as when somebody signs out.
-pub fn Ctx.forget_all(mut c: Ctx) { c.session = Session { read: true, changed: true, until: 0, words: [] } }
+pub fn Ctx.forget_all(mut c: Ctx) { c.session = Session { changed: true, until: 0, words: [], sealed: "" } }
 
 /// Says `text` on the next page that calls [[Ctx.news]].
 pub fn Ctx.tell(mut c: Ctx, text: str) { c.put_word("news", text) }
@@ -67,14 +97,19 @@ pub fn Ctx.news(mut c: Ctx) -> Option<str> {
     news
 }
 
+/// Signs a session that changed, for [[Ctx.session_cookie]]. False when it cannot be signed.
+fn Ctx.seal(mut c: Ctx) -> bool needs { crypto.Crypto } {
+    if !c.session.changed || c.secret.len() == 0 || c.session.words.len() == 0 { return true }
+    let .Some(sealed) = sign(c.secret, std.json.encode(Saved { until: c.session.until, words: c.session.words.clone() })) else { return false }
+    c.session.sealed = sealed
+    true
+}
+
 /// The cookie to send, when the session changed.
 fn Ctx.session_cookie(c: Ctx) -> Option<str> {
-    if !c.session.changed { return .None }
+    if !c.session.changed || c.secret.len() == 0 { return .None }
     let gone = c.session.words.len() == 0
-    let text = if gone { "" } else {
-        http.Cookie.sign(std.bytes.of_str(c.secret), std.json.encode(Saved { until: c.session.until, words: c.session.words.clone() }))
-    }
-    http.Cookie.format(cookie_name(c.safe_cookies), text, http.CookieOptions {
+    http.Cookie.format(cookie_name(c.safe_cookies), if gone { "" } else { c.session.sealed.clone() }, http.CookieOptions {
         secure: c.safe_cookies, max_age: .Some(if gone { 0 } else { (c.session.until - c.now).to_u64() }),
     })
 }

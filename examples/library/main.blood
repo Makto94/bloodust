@@ -188,7 +188,7 @@ fn page(status: u16, title: str, news: Option<str>, body: html.Html) -> http.Res
 }
 
 fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Library } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, Library } {
         dust.run(dust.Settings { files: "examples/library/static" })
     }
 }

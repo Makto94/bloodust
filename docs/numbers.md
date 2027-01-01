@@ -1,6 +1,6 @@
 # The numbers
 
-Version 0.2.0, 31 December 2026; 0.2.1 and 0.2.2 correct defects and were not measured again. **In short:** when a page reads from PostgreSQL, BlooDust is about 3 times as fast as Blood's own server
+Version 0.2.0, 31 December 2026; 0.2.1, 0.2.2 and 0.2.3 were not measured again. These numbers were taken with Blood's own cryptography, not with AWS-LC. **In short:** when a page reads from PostgreSQL, BlooDust is about 3 times as fast as Blood's own server
 and client, level with Rust's axum or somewhat faster, and 1.3 to 2.9 times as fast as vortex. When a page asks PostgreSQL
 nothing, vortex wins.
 

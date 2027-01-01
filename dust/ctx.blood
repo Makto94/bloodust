@@ -56,6 +56,7 @@ pub struct Ctx {
     seed: [u64; 4],
     drawn: u64,
     secret: str,
+    old_sessions: bool,
     safe_cookies: bool,
     keep_s: i64,
     session: Session,

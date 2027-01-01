@@ -37,5 +37,5 @@ fn add(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
 }
 
 fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Notes } { dust.run(dust.Settings {}) }
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, Notes } { dust.run(dust.Settings { old_sessions: false }) }
 }

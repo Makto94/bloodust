@@ -98,9 +98,11 @@ fn failed_page(call: bloodust.Call, failure: bloodust.Failure, rules: Rules) -> 
 }
 
 /// Runs the handler, and turns what it wants into questions.
-fn play(move kept: bloodust.Kept, route: u32, rules: Rules, mut q: bloodust.Questions) -> bloodust.Next needs { Site, std.sys.Clock, std.sys.Stdio } {
+fn play(move kept: bloodust.Kept, route: u32, rules: Rules, mut q: bloodust.Questions) -> bloodust.Next needs { Site, std.sys.Clock, std.sys.Stdio, crypto.Crypto } {
     let marks = kept.marks
-    let r = Routes { want: .Some(route.to_u64()), job: .None, at: 0, all: [], jobs: [], ctx: .Some(new_ctx(move kept, rules)), ended: .None }
+    let begun = new_ctx(move kept, rules)
+    begun.open_session()
+    let r = Routes { want: .Some(route.to_u64()), job: .None, at: 0, all: [], jobs: [], ctx: .Some(move begun), ended: .None }
     Site.routes(mut r)
     let Routes { ctx, ended, .. } = move r
     let .Some(told) = move ended else { return .Undo(Site.oops(404)) }

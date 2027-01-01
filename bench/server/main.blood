@@ -188,7 +188,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     defer stop.close()
     // A build that records a profile writes it when it ends: STOP_AFTER_MS ends it.
     let lasts = env_u64("STOP_AFTER_MS", 0)
-    let ended = provide { std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, Bench(seed) } {
+    let ended = provide { std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, Bench(seed) } {
         scope {
             let clock = fork {
                 if lasts > 0 {

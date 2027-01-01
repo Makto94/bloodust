@@ -4,6 +4,8 @@ namespace dust
 /// What a turn needs to know of the settings.
 struct Rules {
     secret: str,
+    /// Whether the cookies of 0.2.2 and before still hold.
+    old_sessions: bool,
     safe_cookies: bool,
     keep_s: i64,
     friends: Vec<str>,
@@ -32,6 +34,7 @@ const MET: u64 = 1_000_000
 const HELD: u64 = 7
 
 const MAX_TRIPS: u64 = 100
+priv const UNSIGNED: str = "the session could not be signed"
 const SLOW_NS: u64 = 500_000_000
 
 /// What a turn ended with.
@@ -51,12 +54,12 @@ fn new_ctx(move kept: bloodust.Kept, rules: Rules) -> Ctx {
     Ctx {
         req, said, input: "", at: 0, wants: [], hold: .No, held_at: 0, slow: false, waiting: false, broken: .None, trip: 0, next_trip: 0, unread: [], now: marks[WALL].to_i64(), drawn: 0,
         seed: [marks[SEED], marks[SEED + 1], marks[SEED + 2], marks[SEED + 3]], secret: rules.secret.clone(), safe_cookies: rules.safe_cookies,
-        keep_s: rules.keep_s, session: Session { read: false, changed: false, until: 0, words: [] },
+        old_sessions: rules.old_sessions, keep_s: rules.keep_s, session: Session { changed: false, until: 0, words: [], sealed: "" },
     }
 }
 
 /// What the way a handler ended means.
-fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
+fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome needs { crypto.Crypto } {
     // Also when the handler went on, as after `c.one(..) ?? 0`: it comes back here with the answer.
     if c.broken is .Some((status, why)) { return .Oops { status, why: why.clone() } }
     if c.waiting { return c.leave() }
@@ -66,6 +69,7 @@ fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
             // A question whose answer nobody read was refused: what the handler believes it did, it did not.
             if c.unread.len() > 0 && c.said[c.unread[0]] is .Refused(why) { return failed(why) }
             if c.session.changed && c.secret.len() == 0 { return .Oops { status: 500, why: "it writes in the session, and `Settings.sessions` is false" } }
+            if !c.seal() { return .Oops { status: 500, why: UNSIGNED } }
             // A browser throws a larger one away without a word, and the visitor would be signed out.
             if c.session_cookie() is .Some(cookie) && cookie.len() > 4096 {
                 return .Oops { status: 500, why: "the session takes ${cookie.len()} bytes, and a browser keeps 4096" }
@@ -73,7 +77,7 @@ fn Ctx.settle(mut c: Ctx, move ended: Result<http.Response, Stop>) -> Outcome {
             .Answer(move response)
         }
         .Err(.Wait) => c.leave(),
-        .Err(.Answer(response)) => .Undo(move response),
+        .Err(.Answer(response)) => if c.seal() { .Undo(move response) } else { .Oops { status: 500, why: UNSIGNED } },
         .Err(.No { status, why }) => .Oops { status, why: move why },
         .Err(.Failed(why)) => failed(why),
     }

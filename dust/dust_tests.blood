@@ -273,6 +273,11 @@ test "a cookie is kept from scripts and from plain HTTP, and one too large is no
         assert large.status == 500 && !large.headers.contains("__Host-dust=") && large.why.contains("a browser keeps 4096")
     }
 }
+test "a command takes nothing after it" {
+    assert command_of([])? == "serve" && command_of(["migrate"])? == "migrate"
+    for args in [["migrate", "--dry-run"], ["serve", "--help"], ["routes", ""]] { assert (try command_of(args)) is .Err(_) }
+}
+
 
 test "only paths of this site" {
     for (path, there) in [("/a?b=1", "/a?b=1"), ("//evil.example", "/"), ("https://evil.example", "/"), ("/\\evil.example", "/"), ("", "/"), ("/a\r\nset-cookie: b", "/"), ("/a\0", "/"), ("/a\u{7f}", "/"), ("/perché", "/perché")] {

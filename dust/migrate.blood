@@ -46,14 +46,20 @@ fn migrate(database: pg.Config, roots_pem: str, steps: Vec<str>) needs { Dial, s
     if there > steps.len() { std.sys.Stdio.eprintln("dust: the database has $there steps and this program knows ${steps.len()}: it is older") }
 }
 
+/// After how many looks, five in a second, the log says what it waits for.
+priv const LOOKS: u64 = 15
+
 /// How many steps it ran, and how many the database had before.
-priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { Dial } fails { Wrong } {
+priv fn migrate_on(mut conn: pg.Conn, steps: Vec<str>) -> (u64, u64) needs { Dial, std.sys.Stdio } fails { Wrong } {
     // The lock goes with the connection.
     let _ = conn.simple_query("SET client_min_messages = warning") catch { e => fail told(e) }
     // Asked again and again: one who waits inside a statement blocks `CREATE INDEX CONCURRENTLY`.
+    let looks: u64 = 0
     loop {
         let got = conn.simple_query("SELECT pg_try_advisory_lock(4918402)") catch { e => fail told(e) }
         if text_of(got[0].rows[0][0]) == "t" { break }
+        looks += 1
+        if looks == LOOKS { std.sys.Stdio.eprintln("dust: another program is at the steps of the database, such as a `migrate`: waiting until it ends, and not serving yet") }
         std.sys.Clock.sleep(std.time.millis(200))
     }
     // Not when all is there: who serves may be a user of PostgreSQL that owns nothing.

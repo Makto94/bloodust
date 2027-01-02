@@ -149,15 +149,15 @@ test "when nearly every read is stopped, nobody hurries for ten seconds" {
     }
 }
 
-test "what a crowd lost is one line, with how many they were" {
+test "what a crowd lost is one line for each page, with how many they were" {
     provide { Again } {
         let s = Shard.new(Options { links: 1 })
-        for i in 0..27 { s.fail_to(http.RequestMeta {}.conn_id, Call { route: if i == 0 { 3 } else { 4 }, step: 0, carry: "" }, .Lost, "", i) }
+        for i in 0..27 { s.fail_to(http.RequestMeta {}.conn_id, Call { route: if i < 2 { 3 } else { 4 }, step: 0, carry: "" }, .Lost, "", i) }
         s.fail_to(http.RequestMeta {}.conn_id, Call { route: 5, step: 0, carry: "" }, .Busy, "PostgreSQL is away", 5)
-        assert s.losses.len() == 2 && s.losses[0].times == 27 && s.losses[0].route == 3 && s.losses[1].times == 1
+        assert s.losses.len() == 3 && s.losses[0].times == 2 && s.losses[0].route == 3 && s.losses[1].times == 25 && s.losses[2].times == 1
         // The loop stays awake until it has told them.
         assert s.has_work()
-        s.tell_losses(1_000_000_003)
+        s.tell_losses(1_000_000_004)
         assert s.losses.len() == 1 && s.losses[0].route == 5
         s.tell_losses(std.u64.MAX)
         assert !s.has_work()

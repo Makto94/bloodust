@@ -51,7 +51,7 @@ for quick in ("", "250"):
     lost = [x for x in said.splitlines() if "ended before the answer" in x and " trips: " not in x]; must("those who lost PostgreSQL are a line", len(lost) in (1, 2), str(lost))
     p, log = start(quick); got = ended(*together(30, "/sleep/400")); calm = ask("/sleep/400"); got2 = together(3, "/sleep/900"); time.sleep(.15); cut("true"); [x.join() for x in got2[1]]; code, said = stop(p, log); rests = said.count("`quick_ms` rests")
     must("when all is slow it stops asking twice, and says so" if on else "no word of it without the option", (rests == 1 and calm[1] < .64) if on else rests == 0, f"{got} then {calm}")
-    must("a stop tells of those who were lost just before it", "GET /sleep/{ms}: the connection to PostgreSQL ended before the answer: 503 to 3 requests in a second, this one first" in said, said[-300:])
+    must("a stop tells of those who were lost just before it", "GET /sleep/{ms}: the connection to PostgreSQL ended before the answer: 503 to 3 requests in a second" in said, said[-300:])
 p, log = start("250"); got = ask("/sleep/20"), ask("/up"); stop(p, log); must("a quick page is as it was", [s for s, _ in got] == [200, 200])
 q = subprocess.run([PROGRAM], capture_output=True, text=True, env={**os.environ, "SECRET": "s" * 40, "QUICK": "5000"}); must("a limit that is no shorter is refused at the start", q.returncode == 1 and "quick_ms" in q.stderr, q.stderr.strip())
 os.remove("quick.err"); sys.exit(bool(bad))

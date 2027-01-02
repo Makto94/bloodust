@@ -72,6 +72,8 @@ slow connections, where it has 30 seconds (`slow_timeout_ms`). All fifty-two pag
   counts once. When the connection ends, or the answer does not come, nothing is asked again: 503 or 504, as without it.
 - It opens two more connections for each reactor (`slow_links`, when you left it at 0): 9 by default, not 7. Without room for them in `max_connections` the pages that
   take longer than `quick_ms` are a 503.
+- Two things want `c.take_your_time()` in a GET, or the page is wrong with `quick_ms`: a function that catches the stop by itself (`EXCEPTION WHEN query_canceled`) and answers
+  something else, and `SET TRANSACTION` as the first question, which PostgreSQL then refuses.
 - A slow page takes `quick_ms` more than before. One that you know is slow says so with `c.take_your_time()`, and loses nothing.
 - Each trip of a GET costs PostgreSQL some 9 microseconds more of a processor, where the shortest read takes 33. With `quick_ms` at 0 nothing more is sent.
 - When PostgreSQL stops 18 of the last 20 there is hardly a quick page to protect, as when the whole database is slow: for ten seconds nothing is stopped, and the log says so.

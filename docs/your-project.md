@@ -13,7 +13,7 @@ Package {
     deps: [
         Dep {
             name: "dust"
-            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.6", path: "dust" }
+            source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.7", path: "dust" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "crypto", source: .Blood }
@@ -35,7 +35,7 @@ Package {
 To name something of the engine too, such as `bloodust.Options`, replace the first line of `grants` with this one in `deps`:
 
 ```blood
-Dep { name: "bloodust", source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.6", path: "bloodust" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "bloodust", source: .Git { url: "https://github.com/Makto94/bloodust.git", tag: "v0.2.7", path: "bloodust" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 A whole program is a layer and a `main`:

@@ -2,6 +2,16 @@
 
 # Upgrading
 
+## From 0.2.6 to 0.2.7
+
+Change the tag in `package.blood` to `v0.2.7`, then `BLOOD_TOOLCHAIN=local blood pkg update`, `blood check && blood test`. The database stays as it is, and so does the way back.
+
+- **New, and off until you ask for it**: with `quick_ms: 250` in `bloodust.Options` a few slow pages no longer stop the quick ones. Twelve reads of 3 seconds used to give 504 to
+  forty short pages out of forty; now all of them answer. Forms, payments, `c.hold()` and jobs are as before. Read [what it costs and when not to](production.md#slow-pages-beside-the-quick-ones)
+  first: it opens two more connections for each process.
+- **The log is shorter when PostgreSQL is away or the line is full**: one line a second for each page and reason, with how many requests had it, instead of one for each request. If
+  something of yours counts those lines, count the number in them.
+
 ## From 0.2.5 to 0.2.6
 
 Change the tag in `package.blood` to `v0.2.6`, then `BLOOD_TOOLCHAIN=local blood pkg update`, `blood check && blood test`. The database stays as it is, and so does the way back. What

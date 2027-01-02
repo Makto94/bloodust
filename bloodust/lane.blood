@@ -29,25 +29,30 @@ struct Shard {
     /// Answers that needed no database, waiting for the end of the turn.
     ready: Vec<http.OffloadResult<http.Outcome>>,
     waiting: u64,
-    /// Not before this moment is it told again that there are too many.
-    crowded_at: u64,
+    losses: Vec<Loss>,
+    /// How the last reads in a hurry ended, a bit each, 1 when PostgreSQL stopped them; and until when nobody hurries.
+    hurried: u64,
+    calm_until: u64,
     /// Turns in a row in which nothing arrived.
     idle: u64,
 }
 
+/// Requests that failed for the same reason, told in one line: `route` is the first of them.
+struct Loss { why: str, route: u32, times: u64, tell_at: u64 }
+
 fn Shard.new(options: Options) -> Shard {
-    let all: Vec<Link> = Vec.with_capacity(options.links + options.slow_links + options.held_links)
+    let all: Vec<Link> = Vec.with_capacity(options.links + options.slow() + options.held_links)
     for _ in 0..options.links { all.push(Link.new(options.timeout_ms, false)) }
-    for _ in 0..options.slow_links { all.push(Link.new(options.slow_timeout_ms, false)) }
+    for _ in 0..options.slow() { all.push(Link.new(options.slow_timeout_ms, false)) }
     let held_from = all.len()
     for _ in 0..options.held_links { all.push(Link.new(options.timeout_ms, true)) }
     Shard { links: all, held_from, line: std.VecDeque.new<Held>(), questions: Questions.new([]), jobs: Vec.new(), errands: std.VecDeque.new<Job>(), sums: std.VecDeque.new<Job>(), jobs_given: 0,
-        has_hands: options.hands > 0, has_sums: options.sum_hands > 0, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 }
+        has_hands: options.hands > 0, has_sums: options.sum_hands > 0, ready: Vec.new(), waiting: 0, losses: [], hurried: 0, calm_until: 0, idle: 0 }
 }
 
 /// A stand-in that owns nothing.
 fn Shard.empty() -> Shard { Shard { links: Vec.new(), held_from: 0, line: std.VecDeque.new<Held>(), questions: Questions.empty(), jobs: Vec.new(),
-        errands: std.VecDeque.new<Job>(), sums: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, has_sums: false, ready: Vec.new(), waiting: 0, crowded_at: 0, idle: 0 } }
+        errands: std.VecDeque.new<Job>(), sums: std.VecDeque.new<Job>(), jobs_given: 0, has_hands: false, has_sums: false, ready: Vec.new(), waiting: 0, losses: [], hurried: 0, calm_until: 0, idle: 0 } }
 
 /// A connection that rested may be dead, or hold a reply nobody asked for: only reading tells.
 fn Shard.wake_up(mut s: Shard, now: u64) needs { std.sys.Net } {
@@ -102,16 +107,48 @@ fn Shard.fail_to(mut s: Shard, conn: http.ConnId, call: Call, failure: Failure, 
     match failure {
         .Misasked => App.trouble("$route: $why"),
         .TimedOut => App.trouble("$route: ${if why.len() > 0 { why } else { "no answer in time" }}"),
-        .Lost => App.trouble("$route: the connection to PostgreSQL ended before the answer"),
-        .Busy => {
-            if now >= s.crowded_at {
-                s.crowded_at = now + 1_000_000_000
-                App.trouble("$route: too many requests are waiting, or PostgreSQL is away: 503")
-            }
-        }
+        // When PostgreSQL goes away this is everybody, and a line for each would fill the log.
+        .Lost => s.lose(call.route, "the connection to PostgreSQL ended before the answer", now),
+        .Busy => s.lose(call.route, why, now),
         .Refused { .. } => {}
     }
     s.reply(conn, App.failed(call, failure))
+}
+
+const TABLE_CHANGED: str = "a table changed meanwhile"
+
+priv fn Shard.lose(mut s: Shard, route: u32, why: str, now: u64) {
+    for at in 0..s.losses.len() {
+        if s.losses[at].why == why {
+            s.losses[at].times += 1
+            return
+        }
+    }
+    s.losses.push(Loss { why: why.clone(), route, times: 1, tell_at: now + 1_000_000_000 })
+}
+
+/// A line for each reason, a second after the first request that met it.
+fn Shard.tell_losses(mut s: Shard, now: u64) needs { App } {
+    if s.losses.len() == 0 { return }
+    let later: Vec<Loss> = []
+    for loss in std.mem.take(mut s.losses) {
+        if now < loss.tell_at { later.push(loss.clone()) }
+        else { App.trouble("${App.route_name(loss.route)}: ${loss.why}${if loss.times > 1 { ": ${loss.times} requests in a second, this one first" } else { "" }}") }
+    }
+    s.losses = move later
+}
+
+/// How many of the last 20 reads in a hurry PostgreSQL may stop, and for how long nobody hurries after that.
+priv const MOST_CUT: u64 = 17
+priv const CALM_NS: u64 = 10_000_000_000
+
+/// Counts a read in a hurry. When nearly all of them are stopped it is not the page that is slow but PostgreSQL, and to ask twice would only give
+/// it more to do.
+fn Shard.weigh(mut s: Shard, cut: bool, now: u64) needs { App } {
+    s.hurried = ((s.hurried << 1) | (if cut { 1 } else { 0 })) & 0xf_ffff
+    if !cut || now < s.calm_until || std.u64.popcount(s.hurried) <= MOST_CUT { return }
+    s.calm_until = now + CALM_NS
+    App.trouble("PostgreSQL stopped ${std.u64.popcount(s.hurried)} of the last 20 quick reads: it is slow for all, and for 10 seconds `quick_ms` rests")
 }
 
 /// Settles a request, or puts it in line. `link` is the line it already stood in, if any.
@@ -126,10 +163,11 @@ fn Shard.follow(mut s: Shard, conn: http.ConnId, route: u32, link: Option<u64>, 
                 else { .None }
             if trouble is .Some(failure) {
                 let call = Call { route, step: s.questions.step, carry: std.mem.take(mut s.questions.carry) }
-                s.fail_to(conn, call, failure, wrong, now)
+                s.fail_to(conn, call, failure, if wrong.len() > 0 { wrong } else { "too many requests are waiting" }, now)
             } else if s.questions.job.take() is .Some(job) { s.line_up_work(conn, route, move job, pace, now) }
             else if s.questions.held != .No { s.line_up(conn, route, now) } else {
                 let at = link ?? s.shortest(pace.quick, s.questions.slow)
+                s.questions.brief = s.questions.brief && at < pace.quick && s.questions.limit.len() > 0 && now >= s.calm_until
                 // PostgreSQL stops a slow query by itself. Only if it does not is the connection given up, with whoever is behind.
                 let due = now + (s.links[at].timeout_ms + GRACE_MS) * 1_000_000
                 s.links[at].owe(conn, route, due, mut s.questions)
@@ -157,7 +195,10 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
             }
         }
         let .Some(entry) = s.links[at].entries.pop_front() else { break }
+        let brief = entry.is_brief()
         let Entry { conn, call, kept, .. } = move entry
+        let cut = brief && !gone && s.links[at].answers.refused is .Some(.Refused { code, .. }) && code == "57014"
+        if brief && !gone { s.weigh(cut, now) }
         let told = s.links[at].given_up > 0
         if told { s.links[at].given_up -= 1 } else { s.waiting -= 1 }
         s.links[at].mind_head(now)
@@ -173,10 +214,13 @@ fn Shard.settle(mut s: Shard, at: u64, pace: Pace, now: u64) -> u64 needs { App,
             if outdated { s.links[at].leave("a table changed: its statements are prepared again", now) }
         } else if s.links[at].answers.refused is .Some(failure) {
             s.questions.kept = move kept
+            s.questions.cut = cut
             let next = App.refused(call, failure, mut s.questions)
             let outdated = s.links[at].answers.outdated
             s.links[at].answers.forget()
-            s.follow(conn, call.route, .Some(at), move next, pace, now)
+            // What was stopped goes elsewhere, where a connection that rested may be dead.
+            if cut { for other in pace.quick..s.held_from { s.links[other].look_alive(now) } }
+            s.follow(conn, call.route, if cut { .None } else { .Some(at) }, move next, pace, now)
             if outdated { s.links[at].leave("a table changed: its statements are prepared again", now) }
         } else {
             s.questions.kept = move kept
@@ -231,6 +275,7 @@ fn Shard.tell(mut s: Shard, at: u64) needs { App } {
 fn Shard.turn(mut s: Shard, target: Target, dialer: Dialer, pace: Pace, now: u64)
     -> bool needs { App, std.sys.Net, std.sys.Random, crypto.Crypto } {
     let moved = false
+    s.tell_losses(now)
     while dialer.made.try_recv() is .Ok(dialed) {
         s.links[dialed.at].adopt(target, dialed, now)
         moved = true
@@ -279,7 +324,7 @@ fn Shard.unfinished(s: Shard) -> Vec<(u32, u64)> {
 }
 
 fn Shard.has_work(s: Shard) -> bool {
-    if s.waiting > 0 { return true }
+    if s.waiting > 0 || s.losses.len() > 0 { return true }
     for at in 0..s.links.len() { if s.links[at].is_connecting() || s.links[at].entries.len() > 0 { return true } }
     false
 }
@@ -300,6 +345,7 @@ layer Lane(target: Target, dialer: Dialer, pace: Pace, shard: std.sync.Shared<st
     fn release_reactor(_reactor_id: u64) {
         let mine = take_shard(shard)
         for at in 0..mine.links.len() { mine.links[at].hang_up(0) }
+        mine.tell_losses(std.u64.MAX)
         give_shard(shard, move mine)
     }
     fn try_submit(_reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody)

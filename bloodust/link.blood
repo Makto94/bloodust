@@ -30,6 +30,11 @@ struct Entry {
     edition: u64,
 }
 
+fn Entry.is_brief(e: Entry) -> bool { e.asked.len() > 0 && e.asked[0] == BRIEF }
+
+/// How many statements PostgreSQL has to answer for it, each within `statement_timeout`. The limit in front takes no time.
+fn Entry.length(e: Entry) -> u64 { std.num.max<u64>(if e.is_brief() { e.asked.len() - 1 } else { e.asked.len() }, 1) }
+
 @derive(Copy, Eq, Show)
 enum Phase { Down, Dialing, Greeting, Learning, Ready }
 
@@ -357,13 +362,13 @@ fn Link.is_stuck(l: Link, now: u64) -> bool {
 /// The line is a whole `timeout_ms` behind: whoever stands in it now would be late too, and PostgreSQL would go on for nobody.
 fn Link.is_hopeless(l: Link, now: u64) -> bool {
     let .Some(oldest) = l.entries.front() else { return false }
-    std.u64.saturating_add(oldest.due, l.timeout_ms * std.num.max<u64>(oldest.asked.len(), 1) * 1_000_000) <= now
+    std.u64.saturating_add(oldest.due, l.timeout_ms * oldest.length() * 1_000_000) <= now
 }
 
 /// The oldest entry has its turn from now: `statement_timeout` holds for each of its statements.
 fn Link.mind_head(mut l: Link, now: u64) {
     let .Some(oldest) = l.entries.front() else { return }
-    l.head_by = now + (l.timeout_ms * std.num.max<u64>(oldest.asked.len(), 1) + GRACE_MS) * 1_000_000
+    l.head_by = now + (l.timeout_ms * oldest.length() + GRACE_MS) * 1_000_000
 }
 
 fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
@@ -525,6 +530,13 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
     }
     let more = std.num.max<u64>(q.asked.len(), 1) - 1
     if l.entries.len() == 0 { l.head_by = due + l.timeout_ms * more * 1_000_000 }
+    let asked: Vec<u32> = std.mem.take(mut q.asked)
+    if q.brief {
+        if l.leaving { l.later.push_str(q.limit) } else { l.ask.push_str(q.limit) }
+        let whole: Vec<u32> = [BRIEF]
+        for index in asked { whole.push(index) }
+        asked = move whole
+    }
     if l.leaving {
         l.later.push_bytes(q.bytes.view_of())
         l.later.push_str("S\0\0\0\x04")
@@ -533,7 +545,7 @@ fn Link.owe(mut l: Link, conn: http.ConnId, route: u32, due: u64, mut q: Questio
         l.ask.push_str("S\0\0\0\x04")
     }
     l.entries.push_back(Entry {
-        conn, due, edition: q.edition, kept: q.kept.take(), asked: std.mem.take(mut q.asked),
+        conn, due, edition: q.edition, kept: q.kept.take(), asked: move asked,
         call: Call { route, step: q.step, carry: std.mem.take(mut q.carry) },
     })
     q.reset()

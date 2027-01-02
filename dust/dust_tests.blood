@@ -27,6 +27,7 @@ layer Garden: Site {
         r.job("trips") { c => try ask_often_later(mut c) }
         r.post("/two") { c => try eat_two(mut c) }
         r.job("loose") { c => try eat_loose(mut c) }
+        r.get("/rest/{kind}") { c => try rest_of(mut c) }
         r.get("/who") { c => .Ok(http.Response.text(200, c.recall("who") ?? "nobody")) }
     }
     fn statements() -> Vec<str> { [FRUIT.clone(), EAT.clone()] }
@@ -102,6 +103,18 @@ fn limited(mut c: Ctx) -> http.Response fails { Stop } {
     c.hold()?
     c.limit("pin", 3, 60)?
     http.Response.text(200, "in")
+}
+
+/// Counts itself, and then reads in the way that `kind` says.
+fn rest_of(mut c: Ctx) -> http.Response fails { Stop } {
+    let kind = c.path<str>("kind")?
+    if kind == "slow" { c.take_your_time() }
+    c.limit("rest", 3, 60)?
+    if kind == "work" { let _ = c.work("any", "")? }
+    if kind == "held" { c.hold()? }
+    let first = c.ask(PING, [])
+    let second = c.ask(PING, [])
+    http.Response.text(200, "${c.rows<i64>(first)?[0] + c.rows<i64>(second)?[0]}")
 }
 
 fn words_of(mut c: Ctx) -> http.Response fails { Stop } {
@@ -426,6 +439,29 @@ test "a trial begins the transaction again when it meets another, as the server 
         for _ in 0..99 { late = (move late).changed(1) }
         late = (move late).refused("40001").changed(1)
         assert (move late).run().status == 200
+    }
+}
+
+/// A page that has counted itself.
+fn counted(kind: str) -> Trial { Trial.get("/rest/$kind").told(["hits"], [[.Some("1")]]) }
+
+test "a page that is only read asks again what was stopped early, and nothing else" {
+    provide { Garden } {
+        // Its count came before and stays; both questions of the trip are asked again.
+        let end = counted("plain").refused("57014").quick().told(["n"], [[.Some("2")]]).told(["n"], [[.Some("3")]]).run()
+        assert end.status == 200 && end.body == "5" && end.trips == 3 && end.asked.len() == 5
+        assert end.asked.filter({ one => one.sql == COUNT_HIT }).len() == 1
+        // Without the option, and the second time, it is a 504.
+        assert counted("plain").refused("57014").run().status == 504
+        let again = counted("plain").quick().refused("57014").refused("57014").run()
+        assert again.status == 504 && again.trips == 3
+        // Stopped at its count, it counts again: that one was undone. But only once in the whole page.
+        let twice = Trial.get("/rest/plain").quick().refused("57014").told(["hits"], [[.Some("1")]]).refused("57014").run()
+        assert twice.status == 504 && twice.trips == 3
+        // Not after work, nor in a transaction, nor on the slow connections, nor for a form.
+        assert counted("work").quick().did(.None).refused("57014").run().status == 504
+        for kind in ["held", "slow"] { assert counted(kind).quick().refused("57014").run().status == 504 }
+        assert Trial.post("/eat/fig", "").quick().refused("57014").run().status == 504
     }
 }
 

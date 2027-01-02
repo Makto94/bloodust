@@ -8,6 +8,7 @@ const NOTE: str = "INSERT INTO moved (id, note) VALUES ($$1, $$2)"
 const SEATS: str = "SELECT count(*) FROM seat"
 const SIT: str = "INSERT INTO seat (who) VALUES ($$1)"
 const SLEEP: str = "SELECT 1::bigint FROM pg_sleep($$1::float8 / 1000)"
+const AT_ONCE: str = "WITH new AS (INSERT INTO moved (id, note) VALUES ($$1, 'at once') RETURNING id) SELECT id FROM new, pg_sleep($$2::float8 / 1000)"
 const DONE: str = "INSERT INTO done (id) VALUES ($$1) ON CONFLICT (id) DO UPDATE SET times = done.times + 1"
 const LATE: str = "INSERT INTO late (n) VALUES ($$1)"
 
@@ -46,10 +47,15 @@ layer Lab(more: str): dust.Site needs { std.sys.Clock, std.sys.Stdio } {
         r.post("/token") { c => try token(mut c) }
         r.get("/session/{word}") { c => try session(mut c) }
         r.post("/hidden/{id}") { c => try hidden(mut c) }
+        r.get("/count/{ms}") { c => try count(mut c) }
+        r.get("/write/{id}/{ms}") { c => try write_and_wait(mut c) }
+        r.get("/at-once/{id}/{ms}") { c => try write_at_once(mut c) }
+        r.get("/held/{ms}") { c => try held(mut c) }
+        r.get("/after-work/{ms}") { c => try after_work(mut c) }
         r.health("/up")
     }
     fn statements() -> Vec<str> {
-        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone(), ODD.clone(), TALLY.clone(), SET_TALLY.clone()]
+        [MONEY.clone(), TAKE.clone(), GIVE.clone(), NOTE.clone(), SEATS.clone(), SIT.clone(), SLEEP.clone(), DONE.clone(), LATE.clone(), ODD.clone(), TALLY.clone(), SET_TALLY.clone(), AT_ONCE.clone()]
     }
     fn migrations() -> Vec<str> {
         let all: Vec<str> = ["""
@@ -200,6 +206,33 @@ fn late(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
 
 fn sleep(mut c: dust.Ctx) -> http.Response fails { dust.Stop } { http.Response.text(200, "${c.one<i64>(SLEEP, [.Int(c.path<i64>("ms")?)])?}\n") }
 
+/// Counts itself before it reads slowly.
+fn count(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.limit("count", 1000, 86_400)?
+    sleep(mut c)?
+}
+
+/// A page that writes, in a trip before the slow one.
+fn write_and_wait(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = c.run(NOTE, [.Int(c.path<i64>("id")?), .Text("written")])?
+    sleep(mut c)?
+}
+
+/// And one that writes in the slow question itself.
+fn write_at_once(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    http.Response.text(200, "${c.one<i64>(AT_ONCE, [.Int(c.path<i64>("id")?), .Int(c.path<i64>("ms")?)])?}\n")
+}
+
+fn held(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    c.hold()?
+    sleep(mut c)?
+}
+
+fn after_work(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
+    let _ = c.work("sleep", "10")?
+    sleep(mut c)?
+}
+
 fn work(mut c: dust.Ctx) -> http.Response fails { dust.Stop } { http.Response.text(200, c.work("sleep", "${c.path<i64>("ms")?}")? ?? "gave up") }
 
 fn endless(mut c: dust.Ctx) -> http.Response fails { dust.Stop } {
@@ -236,7 +269,11 @@ fn main() -> u8 {
         let more = std.sys.Env.var("MORE") ?? ""
         let held = std.num.parse_u64(std.sys.Env.var("HELD") ?? "4") ?? 4
         let drain = std.num.parse_u64(std.sys.Env.var("DRAIN") ?? "") ?? (bloodust.Options {}).drain_ms
+        let usual = bloodust.Options {}
+        let reactors = std.num.parse_u64(std.sys.Env.var("REACTORS") ?? "2") ?? 2
+        let timeout_ms = std.num.parse_u64(std.sys.Env.var("TO") ?? "") ?? usual.timeout_ms
+        let quick_ms = std.num.parse_u64(std.sys.Env.var("QUICK") ?? "") ?? usual.quick_ms
         let front: bloodust.Front.Kind = if std.sys.Env.var("LEAN") == .Some("1") { .Lean } else { .Standard }
-        provide { Lab(more) } { dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors: 2, drain_ms: drain, roots_pem: std.sys.Env.var("ROOTS_PEM") ?? "" } }) }
+        provide { Lab(more) } { dust.run(dust.Settings { engine: bloodust.Options { held_links: held, hands: 2, front, reactors, timeout_ms, quick_ms, drain_ms: drain, roots_pem: std.sys.Env.var("ROOTS_PEM") ?? "" } }) }
     }
 }

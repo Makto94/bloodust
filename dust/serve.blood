@@ -48,6 +48,10 @@ layer Bridge(rules: Rules, files: Vec<File>, database: pg.Config, roots_pem: str
             }
             kept.marks[TRIPS] = trips
             if kept.marks[HELD] > 0 { while kept.said.len() > kept.marks[HELD] - 1 { let _ = kept.said.pop() ?? break } }
+        } else if q.was_cut() {
+            // Only this trip is asked again, and it is not one more: what the trips before have written stays written once.
+            kept.marks[TRIPS] -= 1
+            q.take_your_time()
         } else {
             // The end of a transaction was refused: there is no question to pin it on.
             if call.step == 0 {
@@ -155,6 +159,7 @@ fn finish(move c: Ctx, marks: [u64; 8], route: u32, move outcome: Outcome, rules
             }
             q.remember(asked, "")
             if c.slow { q.take_your_time() }
+            if c.may_hurry() { q.hurry() }
             match hold {
                 .No => {}
                 .Plain => q.hold(),

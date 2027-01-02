@@ -1,0 +1,165 @@
+/// Reads in a hurry: stopped early, asked again elsewhere, and never when it is not certain that nothing was saved.
+namespace bloodust
+
+/// Asks again what was stopped.
+layer Again: App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn statements() -> Vec<str> { [] }
+    fn ask(_req: http.Request, mut _q: Questions) -> Next { .Wait }
+    fn answer(call: Call, rows: Answers, mut q: Questions) -> Next {
+        if call.route == 2 {
+            q.ask(0, [.Int(2)])
+            q.hurry()
+            return .Wait
+        }
+        .Reply(http.Response.status(if rows.parts() == 1 && rows.int(0, 0, 0) == .Some(7) { 200 } else { 500 }))
+    }
+    fn failed(_call: Call, failure: Failure) -> http.Response { plain_failure(failure) }
+    fn trouble(_what: str) {}
+    fn inline(_req: http.Request) -> http.Response { http.Response.status(404) }
+    fn refused(_call: Call, failure: Failure, mut q: Questions) -> Next {
+        if !q.was_cut() { return .Reply(plain_failure(failure)) }
+        q.ask(0, [.Int(1)])
+        q.hurry()
+        q.take_your_time()
+        .Wait
+    }
+}
+
+const ONE_QUICK: Pace = Pace { quick: 1, max_waiting: 100, nap_step_ns: 1, nap_max_ns: 1, work_ms: 1000 }
+
+/// A quick link and a slow one, both ready, and a request of `route` in a hurry.
+fn hurrying(route: u32) -> Shard needs { App } {
+    let s = Shard.new(Options { links: 1, slow_links: 1, held_links: 0, quick_ms: 250 })
+    s.questions = asking(1)
+    s.questions.limit = limit_at(1)
+    for at in 0..2 {
+        s.links[at].phase = .Ready
+        s.links[at].edition = 1
+        s.links[at].answers.known = s.questions.known.clone()
+    }
+    s.questions.hurry()
+    s.follow(http.RequestMeta {}.conn_id, route, .None, .Wait, ONE_QUICK, 1)
+    s
+}
+
+/// What its link still owes the request that came last on `at`.
+fn Shard.newest(s: Shard, at: u64) -> (bool, u64, u64) {
+    let .Some(entry) = s.links[at].entries.get(s.links[at].entries.len() - 1) else { return (false, 0, 0) }
+    (entry.is_brief(), entry.length(), entry.due)
+}
+
+/// Whether one more read in a hurry, at this moment, gets its limit.
+fn Shard.hurries(mut s: Shard, now: u64) -> bool needs { App } {
+    s.questions.ask(0, [.Int(1)])
+    s.questions.hurry()
+    s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, ONE_QUICK, now)
+    s.newest(0).0
+}
+
+/// What PostgreSQL answers on link `at`: to the limit when it was `brief`, and then a row with 7, or a refusal.
+fn hears_back(mut s: Shard, at: u64, brief: bool, refusal: str) {
+    let wire = std.bytes.Bytes.new()
+    if brief {
+        frame(mut wire, '2', b"")
+        frame(mut wire, 'D', b"\0\x01\0\0\0\x05250ms")
+        frame(mut wire, 'C', b"SELECT 1\0")
+    }
+    frame(mut wire, '2', b"")
+    if refusal.len() > 0 { frame(mut wire, 'E', std.bytes.of_str("C$refusal\0Mstopped\0\0")) } else {
+        frame(mut wire, 'D', b"\0\x01\0\0\0\x04\0\0\0\x07")
+        frame(mut wire, 'C', b"SELECT 1\0")
+    }
+    frame(mut wire, 'Z', b"I")
+    s.links[at].answers.data.push_bytes(wire.view_of())
+}
+
+test "without `quick_ms` nothing more travels to PostgreSQL" {
+    provide { std.sys.Net.Live, Again } {
+        let plain = Link.new(5000, false)
+        let q = asking(1)
+        plain.owe(http.RequestMeta {}.conn_id, 1, 50, mut q)
+        let s = Shard.new(Options { links: 1 })
+        s.questions = asking(1)
+        s.questions.hurry()
+        s.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, ONE_QUICK, 1)
+        assert s.links[0].ask.view_of() == plain.ask.view_of() && !s.newest(0).0
+        assert Options { quick_ms: 250 }.slow() == 2 && Options { quick_ms: 250, slow_links: 1 }.slow() == 1 && (Options {}).slow() == 0
+        assert Options { quick_ms: 5000 }.problem() is .Some(_) && Options { quick_ms: 4999 }.problem() is .None
+    }
+}
+
+test "the limit goes in front, and its answer is nobody's" {
+    provide { std.sys.Net.Live, Again } {
+        let s = hurrying(1)
+        assert s.links[0].ask.view_of().starts_with(b"B\0\0\0\x0e\0s1\0\0\0\0\0\0\0E\0\0\0\t\0\0\0\0\0B")
+        // It gives the line no more time than it had.
+        assert s.newest(0).1 == 1
+        hears_back(mut s, 0, true, "")
+        assert s.settle(0, ONE_QUICK, 2) == 1 && s.last_status() == 200 && s.waiting == 0
+    }
+}
+
+test "a read that PostgreSQL stopped is asked once more, on a slow link and without the limit" {
+    provide { std.sys.Net.Live, Again } {
+        for second in ["", "57014"] {
+            let s = hurrying(1)
+            hears_back(mut s, 0, true, "57014")
+            assert s.settle(0, ONE_QUICK, 2) == 1
+            assert s.ready.len() == 0 && s.waiting == 1 && s.links[0].entries.len() == 0 && s.links[1].entries.len() == 1
+            assert !s.newest(1).0 && s.newest(1).2 > 30_000_000_000
+            hears_back(mut s, 1, false, second)
+            assert s.settle(1, ONE_QUICK, 3) == 1 && s.waiting == 0
+            assert s.last_status() == (if second.len() > 0 { 504 } else { 200 })
+        }
+    }
+}
+
+test "what may have been saved is not asked again" {
+    provide { std.sys.Net.Live, Again } {
+        // The connection ended before the answer.
+        let s = hurrying(1)
+        s.links[0].hang_up(2)
+        assert s.settle(0, ONE_QUICK, 2) == 1 && s.last_status() == 503 && s.links[1].entries.len() == 0
+        // Whoever has had a 504 is not asked for again either.
+        let late = hurrying(1)
+        late.give_up_late(0, std.u64.MAX)
+        hears_back(mut late, 0, true, "57014")
+        assert late.settle(0, ONE_QUICK, 2) == 1 && late.ready.len() == 1 && late.last_status() == 504 && late.links[1].entries.len() == 0
+        // Another refusal is an answer, and so is the same one without the limit.
+        let other = hurrying(1)
+        hears_back(mut other, 0, true, "42501")
+        assert other.settle(0, ONE_QUICK, 2) == 1 && other.last_status() == 500
+        other.questions.ask(0, [.Int(1)])
+        other.follow(http.RequestMeta {}.conn_id, 1, .None, .Wait, ONE_QUICK, 3)
+        hears_back(mut other, 0, false, "57014")
+        assert other.settle(0, ONE_QUICK, 4) == 1 && other.last_status() == 504 && other.links[1].entries.len() == 0
+    }
+}
+
+test "when nearly every read is stopped, nobody hurries for ten seconds" {
+    provide { std.sys.Net.Live, Again } {
+        let s = hurrying(1)
+        for i in 0..30 { s.weigh(i % 5 != 0, 2) }
+        // Four in five is a slow page beside quick ones.
+        assert s.calm_until == 0
+        for _ in 0..20 { s.weigh(true, 2) }
+        assert s.calm_until == 2 + CALM_NS
+        assert !s.hurries(3) && s.hurries(2 + CALM_NS)
+    }
+}
+
+test "what a crowd lost is one line, with how many they were" {
+    provide { Again } {
+        let s = Shard.new(Options { links: 1 })
+        for i in 0..27 { s.fail_to(http.RequestMeta {}.conn_id, Call { route: if i == 0 { 3 } else { 4 }, step: 0, carry: "" }, .Lost, "", i) }
+        s.fail_to(http.RequestMeta {}.conn_id, Call { route: 5, step: 0, carry: "" }, .Busy, "PostgreSQL is away", 5)
+        assert s.losses.len() == 2 && s.losses[0].times == 27 && s.losses[0].route == 3 && s.losses[1].times == 1
+        // The loop stays awake until it has told them.
+        assert s.has_work()
+        s.tell_losses(1_000_000_003)
+        assert s.losses.len() == 1 && s.losses[0].route == 5
+        s.tell_losses(std.u64.MAX)
+        assert !s.has_work()
+    }
+}

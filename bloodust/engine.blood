@@ -108,6 +108,10 @@ pub struct Options {
     /// Extra connections per reactor for the requests that call [[Questions.take_your_time]], and their own limit.
     pub slow_links: u64 = 0,
     pub slow_timeout_ms: u64 = 30_000,
+    /// With a number here, such as 250, a page that is slow no longer holds up the quick ones: PostgreSQL stops a statement of a GET of `dust`
+    /// that takes longer, and the GET asks it again on the slow links, which are two when `slow_links` is 0. The time in line does not count.
+    /// It must be less than `timeout_ms`, which still holds for everything else. 0 does nothing.
+    pub quick_ms: u64 = 0,
     /// Extra connections per reactor for the requests that call [[Questions.hold]]: how many transactions one reactor
     /// may have open at once. The others wait in line, as long as `timeout_ms`.
     pub held_links: u64 = 4,
@@ -149,10 +153,14 @@ fn Options.problem(o: Options) -> Option<str> {
     for ms in [o.timeout_ms, o.slow_timeout_ms, o.connect_ms, o.work_ms] {
         if ms == 0 || ms > 2_147_483_647 { return .Some("timeout_ms, slow_timeout_ms, connect_ms and work_ms must be from 1 to 2147483647") }
     }
+    if o.quick_ms > 0 && o.quick_ms >= o.timeout_ms { return .Some("quick_ms must be less than timeout_ms, or 0") }
     if o.nap_step_ns > 1_000_000_000 || o.nap_max_ns > 1_000_000_000 { return .Some("nap_step_ns and nap_max_ns must be at most a second") }
     if o.drain_ms > 2_147_483_647 { return .Some("drain_ms must be at most 2147483647") }
     .None
 }
+
+/// What is stopped after `quick_ms` needs somewhere to go.
+fn Options.slow(o: Options) -> u64 { if o.quick_ms > 0 && o.slow_links == 0 { 2 } else { o.slow_links } }
 
 /// How many clients one reactor of the lean front takes. Each socket has a box of `std.hot`, which has 65,536 for the whole
 /// process: some must be left for PostgreSQL.
@@ -222,8 +230,11 @@ pub fn serve_until(move database: pg.Config, options: Options, stop: std.sync.Wa
     let secure = secure_for(database)
     let path = if database.host.starts_with("/") { "${database.host}/.s.PGSQL.${database.port}" } else { "" }
     let ip = if path.len() > 0 { 0 } else { address_of(database.host)? }
+    let statements = App.statements()
+    // The last one is the engine's own.
+    if options.quick_ms > 0 { statements.push("SELECT set_config('statement_timeout', '${options.quick_ms}', true)") }
     let target = Target {
-        config: move database, path, ip, secure, statements: App.statements(), connect_ms: options.connect_ms, max_answer: options.max_answer,
+        config: move database, path, ip, secure, statements, connect_ms: options.connect_ms, max_answer: options.max_answer,
     }
     let over = std.sync.WaitFlag.new()
     defer over.close()
@@ -281,10 +292,12 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     needs { App, System, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { Stopped } {
     let shard = Shard.new(options)
     shard.questions.texts = target.statements.clone()
-    let dialer = Dialer.new(shard.links.len())
+    if options.quick_ms > 0 { shard.questions.limit = limit_at(target.statements.len() - 1) }
+    let shard_links = shard.links.len()
+    let dialer = Dialer.new(shard_links)
     defer dialer.close()
     scope {
-        let dialing = fork { dial_all(target, options.roots_pem, dialer, options.links + options.slow_links + options.held_links) }
+        let dialing = fork { dial_all(target, options.roots_pem, dialer, shard_links) }
         let working = fork { work_all(dialer.hands, false, options.hands) }
         let reckoning = fork { work_all(dialer.hands, true, options.sum_hands) }
         let outcome = try run_loop(move shard, target, options, dialer, stop, over)

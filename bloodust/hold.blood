@@ -9,6 +9,8 @@ namespace bloodust
 const OPENING: u32 = 0xffff_fffe
 const COMMITTING: u32 = 0xffff_fffd
 const UNDOING: u32 = 0xffff_fffc
+/// The same on a quick link: the limit that travels in front of a trip that called [[Questions.hurry]].
+const BRIEF: u32 = 0xffff_fffb
 
 /// How a request wants its rounds.
 @derive(Copy, Eq, Show)
@@ -60,14 +62,15 @@ fn Shard.start_held(mut s: Shard, now: u64) -> bool needs { App, std.sys.Net } {
     let moved = false
     let away = s.held_are_away(now)
     while s.line.front() is .Some(first) {
-        let hopeless = away || first.due <= now || first.edition != s.questions.edition
+        let changed = first.edition != s.questions.edition
+        let hopeless = away || first.due <= now || changed
         let free: Option<u64> = if hopeless { .None } else { s.free_held() }
         if !hopeless && free is .None { break }
         let .Some(held) = s.line.pop_front() else { break }
         moved = true
         if free is .Some(at) { s.links[at].begin(move held, now) } else {
             s.waiting -= 1
-            s.fail_to(held.conn, held.call, .Busy, "", now)
+            s.fail_to(held.conn, held.call, .Busy, if away { "PostgreSQL is away" } else if changed { TABLE_CHANGED } else { "none of the `held_links` was free in time" }, now)
         }
     }
     moved
@@ -195,7 +198,7 @@ priv fn Shard.follow_held(mut s: Shard, at: u64, conn: http.ConnId, route: u32, 
                 else if s.questions.edition != s.links[at].edition { .Some(.Busy) }
                 else { .None }
             if trouble is .Some(failure) {
-                s.fail_to(conn, call, failure, wrong, now)
+                s.fail_to(conn, call, failure, if wrong.len() > 0 { wrong } else { TABLE_CHANGED }, now)
                 s.undo(at, conn, move call, now)
             } else {
                 s.links[at].ask.push_bytes(s.questions.bytes.view_of())

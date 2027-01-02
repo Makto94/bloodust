@@ -55,10 +55,15 @@ pub struct Questions {
     texts: Vec<str>,
     /// What is wrong with a question that could not be asked.
     wrong: str,
+    /// Asks for `Options.quick_ms`, as it travels in front of a trip: see [[limit_at]]. Empty without that option.
+    limit: str,
+    /// See [[Questions.hurry]] and [[Questions.was_cut]].
+    brief: bool,
+    cut: bool,
 }
 
 pub fn Questions.new(known: Vec<Statement>) -> Questions {
-    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new(), wrong: "" }
+    Questions { known: known.clone(), edition: 1, bytes: std.bytes.Bytes.with_capacity(1024), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new(), wrong: "", limit: "", brief: false, cut: false }
 }
 
 /// How many questions have been asked since the last request.
@@ -73,6 +78,26 @@ pub fn Questions.remember(mut q: Questions, step: u32, move carry: str) {
 /// Sends this request to the slow links, if there are any: a query that may take long must not stand in front of the
 /// quick ones. It counts on the first ask only; what [[App.answer]] asks stays on the same link.
 pub fn Questions.take_your_time(mut q: Questions) { q.slow = true }
+
+/// With `Options.quick_ms`, PostgreSQL stops what is asked now when a statement takes longer than that, unless it goes to the slow links.
+/// [[App.refused]] then learns it from [[Questions.was_cut]]. Say it at each ask, and not for what must have all its time at once, such as a write.
+pub fn Questions.hurry(mut q: Questions) { q.brief = true }
+
+/// In [[App.refused]]: whether the questions were stopped because of [[Questions.hurry]]. PostgreSQL said so, and nothing of their trip was
+/// saved: they can be asked again with [[Questions.take_your_time]].
+pub fn Questions.was_cut(q: Questions) -> bool { q.cut }
+
+/// Bind and Execute of statement `index`, which sets the limit until the next `Sync`. In front of the others it also makes one block of the trip:
+/// not even a procedure can save a part of it.
+fn limit_at(index: u64) -> str {
+    let name = "s$index"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('B')
+    out.push_u32_be((name.len() + 12).to_u32())
+    out.push_str("\0$name\0\0\0\0\0\0\0")
+    out.push_str("E\0\0\0\t\0\0\0\0\0")
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
 
 /// What a request takes along from one round to the next, beside `step` and `carry`: itself, what it was told, and
 /// eight numbers of your own.
@@ -160,6 +185,8 @@ fn Questions.reset(mut q: Questions) {
     q.job = .None
     q.kept = .None
     q.wrong = ""
+    q.brief = false
+    q.cut = false
 }
 
 priv fn in_binary(oid: u32, value: Value) -> bool {
@@ -226,5 +253,5 @@ priv fn close_frame(mut out: std.bytes.Bytes, at: u64) {
 
 /// A stand-in that owns no memory.
 fn Questions.empty() -> Questions {
-    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new(), wrong: "" }
+    Questions { known: Vec.new(), edition: 0, bytes: std.bytes.Bytes.new(), asked: Vec.new(), step: 0, carry: "", slow: false, held: .No, job: .None, kept: .None, texts: Vec.new(), wrong: "", limit: "", brief: false, cut: false }
 }

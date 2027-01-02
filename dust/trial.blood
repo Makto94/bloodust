@@ -9,7 +9,7 @@
 namespace dust
 
 /// A request to try, and the answers it will get, in order.
-pub struct Trial { method: str, path: str, headers: str, body: str, words: Vec<Word>, said: Vec<bloodust.Said>, now: i64, job: Option<(str, str)> }
+pub struct Trial { method: str, path: str, headers: str, body: str, words: Vec<Word>, said: Vec<bloodust.Said>, now: i64, job: Option<(str, str)>, quick: bool }
 
 pub struct Asked { pub sql: str, pub values: Vec<bloodust.Value> }
 
@@ -34,7 +34,7 @@ pub struct End {
 priv const SECRET: str = "a secret for tests, long as it must be"
 
 pub fn Trial.new(method: str, path: str) -> Trial {
-    Trial { method: method.clone(), path: path.clone(), headers: "", body: "", words: [], said: [], now: 1_800_000_000, job: .None }
+    Trial { method: method.clone(), path: path.clone(), headers: "", body: "", words: [], said: [], now: 1_800_000_000, job: .None, quick: false }
 }
 
 pub fn Trial.get(path: str) -> Trial { Trial.new("GET", path) }
@@ -94,6 +94,14 @@ pub fn Trial.refused(move t: Trial, code: str) -> Trial {
     own
 }
 
+/// Runs it as with `quick_ms` in [[bloodust.Options]]: the first time that `.refused("57014")` stops a page that is only read, it asks the same again, and
+/// what follows answers that.
+pub fn Trial.quick(move t: Trial) -> Trial {
+    let own = move t
+    own.quick = true
+    own
+}
+
 /// The next work ends with this.
 pub fn Trial.did(move t: Trial, output: Option<str>) -> Trial {
     let own = move t
@@ -143,6 +151,8 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
             // How often it met another transaction, and its trips since then: `end.trips` counts them all.
             let met: u64 = 0
             let trips: u64 = 0
+            // Whether it is still on the quick connections.
+            let quick = t.quick
             // The last of the 100 runs of a job has to end it.
             let most = if t.job is .Some(_) { MAX_TRIPS - 1 } else { MAX_TRIPS }
             loop {
@@ -193,6 +203,12 @@ priv fn play_trial(move t: Trial) -> End needs { Site, crypto.Crypto } {
                             }
                         }
                         if end.why.len() > 0 { return end }
+                        if trips == 1 && c.slow { quick = false }
+                        if no is .Some(.Refused { code, .. }) && code == "57014" && quick && c.may_hurry() {
+                            quick = false
+                            trips -= 1
+                            continue
+                        }
                         if no is .Some(why) {
                             // A job tries again only what it asks in a transaction, and its last questions are in one.
                             let again = may_retry(why) && (t.job is .None || hold != .No || last)

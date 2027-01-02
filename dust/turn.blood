@@ -115,6 +115,9 @@ fn after_meeting(trips: u64) -> Option<u64> { if trips / MET >= MEETINGS { .None
 
 fn met_too_often() -> str { "it met other transactions ${MEETINGS + 1} times" }
 
+/// Whether what it asks now may be stopped early and asked again: a page that is only read, before a transaction or work done elsewhere.
+fn Ctx.may_hurry(c: Ctx) -> bool { c.req.method() is .Get && c.hold == .No && !c.said.any({ one => one is .Done(_) }) }
+
 fn may_retry(why: bloodust.Failure) -> bool {
     match why {
         .Refused { code, .. } => code == "40001" || code == "40P01",

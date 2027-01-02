@@ -219,6 +219,7 @@ enum Reading { NotYet, Whole, Broken }
 /// Reads on from where it stopped until `ReadyForQuery`. `asked` are the statements the oldest request asked.
 /// `held` says that they belong to a transaction of their own: then `ReadyForQuery` must still find it open, until its end.
 fn Answers.read_on(mut a: Answers, asked: [u32], held: bool) -> Reading {
+    let brief = asked.len() > 0 && asked[0] == BRIEF
     let inside = held && asked[0] != COMMITTING && asked[0] != UNDOING
     loop {
         let start = a.next
@@ -262,7 +263,7 @@ fn Answers.read_on(mut a: Answers, asked: [u32], held: bool) -> Reading {
                 // would take a held request out of its own.
                 if a.refused is .None && a.open != inside { return .Broken }
                 if a.open && !held { return .Broken }
-                if held && a.refused is .None && asked[0] == OPENING { a.parts = a.parts.slice(1, a.parts.len()) }
+                if a.refused is .None && (brief || (held && asked[0] == OPENING)) { a.parts = a.parts.slice(1, a.parts.len()) }
                 return .Whole
             }
             '1' if held => {}

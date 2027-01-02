@@ -662,6 +662,7 @@ fn serve_lean(mut shard: Shard, target: Target, dialer: Dialer, options: Options
     bell.close()
     for at in 0..f.seats.len() { f.seats[at].socket.close() }
     f.listener.close()
+    f.shard.tell_losses(std.u64.MAX)
     tell_cut(f.shard.unfinished())
     for at in 0..f.shard.links.len() { f.shard.links[at].hang_up(0) }
     .Some(reason)

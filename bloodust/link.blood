@@ -296,7 +296,7 @@ fn Link.turn(mut l: Link, at: u64, target: Target, dialer: Dialer, mut questions
     }
     if l.phase == .Dialing { return false }
     if l.phase != .Ready && now >= l.give_up_at + l.learning_ns() {
-        l.trouble = "PostgreSQL did not answer within ${target.connect_ms} ms"
+        l.trouble = "PostgreSQL did not answer within ${target.connect_ms + l.learning_ns() / 1_000_000} ms"
         l.hang_up(now)
         return true
     }

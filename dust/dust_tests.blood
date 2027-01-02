@@ -482,7 +482,7 @@ test "a form that is not UTF-8 is refused before its handler, and a lone percent
 }
 
 test "a byte that is not UTF-8 is refused as it travels too" {
-    assert !is_text(b"name=Jos\xe9&note=ok") && !is_text(b"\xc3%B2") && is_text(b"name=Jos\xc3\xa9&note=100%") && is_text(b"")
+    assert !is_text(b"name=Jos\xe9&note=ok") && !is_text(b"\xc3%B2") && is_text(b"name=Jos\xc3\xa9&note=100%") && is_text(b"a=%2") && is_text(b"a=%F") && is_text(b"%") && is_text(b"")
 }
 
 layer Shop: Site {

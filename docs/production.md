@@ -4,8 +4,8 @@
 
 - Build with `blood build --release -o out/notes`, then `out/notes migrate` and `out/notes`. `blood run` is for trying: it is much slower.
 - Put a proxy with HTTPS in front, and let it pass the `Host` header, against which forms are checked, and add the address of the visitor. In nginx:
-  `proxy_set_header Host $http_host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. `$host` leaves the port out, and on a port of its own
-  a site then refuses its own forms with 403. Whoever reaches the program without the proxy can write any address, and pass the limits that count by address.
+  `proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. `$host` leaves the port out: a site on a port of its own
+  writes `$host:$server_port`, or its own forms may get 403. Not `$http_host`, which is empty in HTTP/3. Whoever reaches the program without the proxy can write any address, and pass the limits that count by address.
 - A request may have 8 KiB of head, cookies included, in 32 lines at most (431, or 414 for a long address), and 1 MiB of body (413). Cookies of an old site on the same
   name, and the lines that a CDN adds, can go past that. Raise it in `main`, with the `Dep` of [`bloodust`](your-project.md):
   `dust.Settings { engine: bloodust.Options { http: http.Config { max_head: 32_768, max_headers: 100, max_body: 5_242_880 } } }`. nginx has limits of its own:
@@ -48,7 +48,8 @@
   the one at hand end. With workers it is cut 19 seconds after the stop, and done again later; without them the stop waits for it, however long.
 - The version before can be started again after a migration, as long as its statements still work.
 - While one program is at the steps of the database, the others that start wait for it, and do not serve yet: after 3 seconds their log says so. Do not restart the site during a long
-  migration. One that starts while a table is locked waits up to `timeout_ms` for it, then ends and says which statement waited.
+  migration. One that starts while a table is locked waits up to `timeout_ms` for it, then ends and says which statement waited;
+  with `WORKERS=2` or more its processes start again until the table is free.
 - A password costs about 50 ms of a processor. One thread checks them, about 20 a second (`sum_hands`): more are 504, for everybody. Limit who enters **and** who joins, by
   address and in all, as the example does. The limit in all is a trade: whoever has the addresses to reach it keeps everybody else out, so it must be more than one address
   may use, and for entering it lasts 10 seconds and not a minute.

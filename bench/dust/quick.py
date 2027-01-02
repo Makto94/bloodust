@@ -23,6 +23,7 @@ def stop(p, log): p.send_signal(signal.SIGTERM); code = p.wait(40); log.seek(0);
 def locked(table, seconds): p = subprocess.Popen([*PSQL, f"BEGIN; LOCK {table}; SELECT pg_sleep({seconds}); COMMIT"], stdout=subprocess.DEVNULL); time.sleep(.3); return p
 def quiet():
     while ask("/sleep/5")[1] > .2: time.sleep(.1)
+def cut(which): sql(f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' AND {which}")
 sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public"); ids = iter(range(100, 1 << 40, 100))
 for quick in ("", "250"):
     print(f"--- quick_ms {quick or 'off'}"); on = quick != ""; p, log = start(quick); base = next(ids)
@@ -38,17 +39,19 @@ for quick in ("", "250"):
     got = ask("/held/600"), ask("/after-work/600"); must("in a transaction and after work nothing is stopped", all(s == 200 and t < .84 for s, t in got), str(got))
     one = socket.create_connection(("127.0.0.1", 8080)); one.sendall(f"GET /write/{base + 5}/1500 HTTP/1.1\r\nHost: a\r\n\r\n".encode()); time.sleep(.5); one.close(); time.sleep(1.5)
     must("a visitor who leaves changes nothing for the others", ask("/sleep/5")[0] == 200 and sql(f"SELECT count(*) FROM moved WHERE id = {base + 5}") == "1")
+    got = together(1, "/sleep/700"); time.sleep(.12); cut("state = 'idle'"); got = ended(*got); must("the slow connections may have died while they rested", got[0] == {200: 1}, str(got))
     got = together(5, f"/write/{base + 1}N/2000"); time.sleep(.9 if on else .4); began = time.time()
     if RESTART: subprocess.run(RESTART, shell=True, check=True, stdout=subprocess.DEVNULL)
-    else: sql("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'")
+    else: cut("true")
     got = ended(*got); rows = sql(f"SELECT count(*), count(DISTINCT id) FROM moved WHERE id BETWEEN {base + 1}0 AND {base + 1}4"); must("PostgreSQL that restarts is a 503, and nothing is written twice", set(got[0]) <= {200, 503} and got[0].get(503, 0) > 0 and rows.split("|")[0] == rows.split("|")[1], f"{got} rows {rows}")
     for _ in range(100):
         if ask("/sleep/5")[0] == 200: break
         time.sleep(.05)
     got = together(1, "/sleep/1500"); time.sleep(.6); code, said = stop(p, log); got = ended(*got); must("a stop lets it end", got[0] == {200: 1} and code == 0 and "the stop cut" not in said, f"{got} exit {code}")
     lost = [x for x in said.splitlines() if "ended before the answer" in x and " trips: " not in x]; must("those who lost PostgreSQL are a line", len(lost) in (1, 2), str(lost))
-    p, log = start(quick); got = ended(*together(30, "/sleep/400")); calm = ask("/sleep/400"); code, said = stop(p, log); rests = said.count("`quick_ms` rests")
+    p, log = start(quick); got = ended(*together(30, "/sleep/400")); calm = ask("/sleep/400"); got2 = together(3, "/sleep/900"); time.sleep(.15); cut("true"); [x.join() for x in got2[1]]; code, said = stop(p, log); rests = said.count("`quick_ms` rests")
     must("when all is slow it stops asking twice, and says so" if on else "no word of it without the option", (rests == 1 and calm[1] < .64) if on else rests == 0, f"{got} then {calm}")
-p, log = start("250", MORE="") ; got = ask("/sleep/20"), ask("/up"); stop(p, log); must("a quick page is as it was", [s for s, _ in got] == [200, 200])
+    must("a stop tells of those who were lost just before it", "GET /sleep/{ms}: the connection to PostgreSQL ended before the answer: 503 to 3 requests in a second, this one first" in said, said[-300:])
+p, log = start("250"); got = ask("/sleep/20"), ask("/up"); stop(p, log); must("a quick page is as it was", [s for s, _ in got] == [200, 200])
 q = subprocess.run([PROGRAM], capture_output=True, text=True, env={**os.environ, "SECRET": "s" * 40, "QUICK": "5000"}); must("a limit that is no shorter is refused at the start", q.returncode == 1 and "quick_ms" in q.stderr, q.stderr.strip())
 os.remove("quick.err"); sys.exit(bool(bad))

@@ -48,7 +48,9 @@ layer Clubs: bloodust.App needs { std.sys.Stdio } {
 - **An answer can ask again**: return `.Wait` from `answer`, and keep what you need with `q.remember`. **That is a new
   transaction: the first round is already saved.** Two writes that belong together go in the same round, or in one statement:
   `WITH c AS (INSERT INTO club ... RETURNING id) INSERT INTO player SELECT id, $$2 FROM c`.
-- **Slow queries** can have connections of their own: set `Options.slow_links` and call `q.take_your_time()`.
+- **Slow queries** can have connections of their own: set `Options.slow_links` and call `q.take_your_time()`. With `Options.quick_ms` a round that called `q.hurry()` is stopped
+  when a statement takes longer: `App.refused` finds `q.was_cut()` true, nothing of that round was saved, and it can ask the same with `q.take_your_time()`. `dust` does it
+  [for every GET](production.md#slow-pages-beside-the-quick-ones).
 - **Statements are prepared at start.** A wrong one stops the start with PostgreSQL's reason, not the first visitor. A missing permission does not: PostgreSQL looks at it
   when the statement runs.
 
@@ -97,7 +99,8 @@ Package {
 - `App.beside` runs next to the reactors, for chores that repeat; a stop cancels it. `App.chores` is for what must not be cut half way: nothing
   cancels it, and it learns that a stop has begun.
 - `App.unserved` is the answer to a request that no route takes (404, 405).
-- `App.trouble` gets a line for each request that failed because of a mistake, a missing table, a limit of time or a lost connection.
+- `App.trouble` gets a line for each request that failed because of a mistake, a missing table or a limit of time. Those lost with a connection, or sent away because too many were waiting or PostgreSQL was
+  away, are one line a second for each reason, with how many they were and the route of the first.
   Values that PostgreSQL refused (400, 409) are the visitor's business and are not told.
 
 ## Trying it without a server

@@ -24,7 +24,7 @@
   RestartSec=2
   ```
 - Leave room in `max_connections`: it keeps `workers × (reactors × (links + slow_links + held_links) + 1)` connections, with `workers` at
-  least 1. By default that is 7, and 14 with `WORKERS=2`. Keep a few more free: while a table stays locked for longer than twice `timeout_ms`, the program closes the
+  least 1. By default that is 7, and 14 with `WORKERS=2`; with `quick_ms`, 9 and 18. Keep a few more free: while a table stays locked for longer than twice `timeout_ms`, the program closes the
   connections that stand still and opens others, and PostgreSQL takes up to `timeout_ms` to let the old ones go. We saw 9 and 18.
 - On `front: .Lean` a process takes 60,000 clients at most, all reactors together, even if `max_conns` says more. For more, add workers.
 - A process holds 4 transactions at once (`held_links`); the others wait, also those that touch other rows, and get 503 when it takes too long.
@@ -60,6 +60,23 @@
   Whenever there is TLS the certificate is checked, also with `require`: it must be known to the system or be in `roots_pem` of
   `bloodust.Options`, and the address must hold the name written in it.
 
+## Slow pages beside the quick ones
+
+With the settings of the start twelve pages that read for 3 seconds are enough to give 504 to forty quick ones that come with them. One number prevents it:
+`dust.Settings { engine: bloodust.Options { quick_ms: 250 } }`. PostgreSQL then stops a statement of a GET that takes longer than 250 ms, and `dust` asks it again on the
+slow connections, where it has 30 seconds (`slow_timeout_ms`). All fifty-two pages arrive. The handler does not notice.
+
+- **Only what can be asked again is stopped**: a GET, before `c.hold` and before `c.work`. Forms, payments, transactions and jobs keep `timeout_ms`, and so does the time in
+  line. Do not lower `timeout_ms` instead: it stops the writes too, and a payment that waits a second for a locked table is lost.
+- **Nothing is done twice.** Only the questions that PostgreSQL says it has stopped are asked again, and they were undone together; the answers of the earlier trips stay, so `c.limit`
+  counts once. When the connection ends, or the answer does not come, nothing is asked again: 503 or 504, as without it.
+- It opens two more connections for each reactor (`slow_links`, when you left it at 0): 9 by default, not 7. Without room for them in `max_connections` the pages that
+  take longer than `quick_ms` are a 503.
+- A slow page takes `quick_ms` more than before. One that you know is slow says so with `c.take_your_time()`, and loses nothing.
+- Each trip of a GET costs PostgreSQL some 9 microseconds more of a processor, where the shortest read takes 33. With `quick_ms` at 0 nothing more is sent.
+- When PostgreSQL stops 18 of the last 20 there is hardly a quick page to protect, as when the whole database is slow: for ten seconds nothing is stopped, and the log says so.
+- PostgreSQL's own log has a line for each statement it stops. A GET that calls a procedure with a `COMMIT` inside gets a 500 (`2D000`): it needs `c.take_your_time()`.
+
 ## What to know before you choose it
 
 - **A handler starts again for every trip**, so one that asks in a loop does the work of the earlier rounds again. Ask together
@@ -69,7 +86,7 @@
 - **A job may be done twice** if the server, or its connection to PostgreSQL, ends in the middle; what it writes in PostgreSQL after `c.hold()?` is not. Each process does one at a time.
 - Files under `/static/` are at most 2 MiB each: they are kept in memory. Let the proxy serve larger ones.
 - A slow query holds back the ones behind it on the same connection: set `slow_links` and call
-  `c.take_your_time()` first.
+  `c.take_your_time()` first, or have it done [by itself](#slow-pages-beside-the-quick-ones).
 - After changing the type of a column that you compare or write, restart the application.
 - `md5` passwords are refused, and so is a password in clear.
 - [What happens when something breaks](engine.md#what-happens-when-something-breaks), tried with real faults.

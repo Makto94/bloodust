@@ -293,11 +293,11 @@ priv fn run_shard(target: Target, options: Options, stop: std.sync.WaitFlag, ove
     let shard = Shard.new(options)
     shard.questions.texts = target.statements.clone()
     if options.quick_ms > 0 { shard.questions.limit = limit_at(target.statements.len() - 1) }
-    let shard_links = shard.links.len()
-    let dialer = Dialer.new(shard_links)
+    let links = shard.links.len()
+    let dialer = Dialer.new(links)
     defer dialer.close()
     scope {
-        let dialing = fork { dial_all(target, options.roots_pem, dialer, shard_links) }
+        let dialing = fork { dial_all(target, options.roots_pem, dialer, links) }
         let working = fork { work_all(dialer.hands, false, options.hands) }
         let reckoning = fork { work_all(dialer.hands, true, options.sum_hands) }
         let outcome = try run_loop(move shard, target, options, dialer, stop, over)

@@ -44,6 +44,7 @@ something random. The compiler refuses a clock, a file, a socket or a print in i
 |---|---|
 | read the path, query, form, JSON | `c.path<i64>("id")?`, `c.query<T>()?` and `c.form<T>()?` with `@derive(http.Query)`, `c.field("title")`, `c.json<T>()?` with `@derive(std.Json)`; also `c.req`. A checkbox for a `bool` needs `value="true"`, and a field of type `Option<bool>`: a browser sends nothing when it is not checked. A form with more than 1000 fields gets 413, one that is not UTF-8 400 |
 | ask | `c.one<T>` (404 without a row), `c.maybe<T>`, `c.all<T>`, `c.run` (how many rows changed), each with `(SQL, [values])?` |
+| a slow page | `c.take_your_time()` before the first question, with `slow_links` in `bloodust.Options`; or `quick_ms: 250` there, and every GET that turns out slow [moves by itself](docs/production.md#slow-pages-beside-the-quick-ones). `Trial.quick()` tries a page with it |
 | ask several at once | `let a = c.ask(SQL, [..])`, `let b = c.ask(..)`, then `c.rows<T>(a)?`, `c.changed(b)?` |
 | values | `.Int(i64)`, `.Text(str)`, `.Bool(bool)`, `.Bytes(Vec<u8>)`, `.Null`; dates, numerics and enums go as `.Text` |
 | rows | `@derive(dust.Row)`: fields named as the columns, of type `i64`, `str`, `bool`, `f64`, `Vec<u8>` or `Option` of these; a single `i64`, `str` or `bool` needs no struct. `sum` and `avg` are numerics: write `sum(cents)::bigint` |

@@ -133,7 +133,7 @@ fn Shard.tell_losses(mut s: Shard, now: u64) needs { App } {
     let later: Vec<Loss> = []
     for loss in std.mem.take(mut s.losses) {
         if now < loss.tell_at { later.push(loss.clone()) }
-        else { App.trouble("${App.route_name(loss.route)}: ${loss.why}${if loss.times > 1 { ": ${loss.times} requests in a second, this one first" } else { "" }}") }
+        else { App.trouble("${App.route_name(loss.route)}: ${loss.why}: 503${if loss.times > 1 { " to ${loss.times} requests in a second, this one first" } else { "" }}") }
     }
     s.losses = move later
 }
@@ -142,13 +142,13 @@ fn Shard.tell_losses(mut s: Shard, now: u64) needs { App } {
 priv const MOST_CUT: u64 = 17
 priv const CALM_NS: u64 = 10_000_000_000
 
-/// Counts a read in a hurry. When nearly all of them are stopped it is not the page that is slow but PostgreSQL, and to ask twice would only give
-/// it more to do.
+/// Counts a read in a hurry. When nearly all of them are stopped there are no quick ones to protect, and it is likely PostgreSQL that is slow: to ask
+/// twice would only give it more to do.
 fn Shard.weigh(mut s: Shard, cut: bool, now: u64) needs { App } {
     s.hurried = ((s.hurried << 1) | (if cut { 1 } else { 0 })) & 0xf_ffff
     if !cut || now < s.calm_until || std.u64.popcount(s.hurried) <= MOST_CUT { return }
     s.calm_until = now + CALM_NS
-    App.trouble("PostgreSQL stopped ${std.u64.popcount(s.hurried)} of the last 20 quick reads: it is slow for all, and for 10 seconds `quick_ms` rests")
+    App.trouble("PostgreSQL stopped ${std.u64.popcount(s.hurried)} of the last 20 quick reads: for 10 seconds `quick_ms` rests, or nearly all of them would be asked twice")
 }
 
 /// Settles a request, or puts it in line. `link` is the line it already stood in, if any.
